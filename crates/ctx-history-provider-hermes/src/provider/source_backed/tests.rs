@@ -1,9 +1,18 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    thread,
+};
 
 use ctx_history_capture_model::{
     ProviderCatalogSupport, ProviderImportSupport, ProviderSourceKind,
 };
 use ctx_history_core::CaptureProvider;
+use ctx_history_source_sqlite::SqliteSourceSnapshotStrategy;
 use rusqlite::Connection;
 
 use super::*;
@@ -663,4 +672,64 @@ fn concurrent_commit_cannot_mix_hermes_inventory_and_body_observations() {
         vec!["parent stable needle", "racing append"]
     );
     snapshot.finish().unwrap();
+}
+
+#[test]
+fn fresh_exhaustive_capture_succeeds_with_a_live_wal_writer() {
+    let temp = crate::test_support_paths::tempdir().unwrap();
+    let data_root = temp.path().join("data-root");
+    let database = temp.path().join("source/state.db");
+    create_fixture(&database);
+    let candidate = candidate(&data_root, &database);
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel(0);
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_stop = Arc::clone(&stop);
+    let writer_database = database.clone();
+    let writer = thread::spawn(move || {
+        let writer = Connection::open(writer_database).unwrap();
+        writer.pragma_update(None, "journal_mode", "wal").unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer
+            .execute(
+                "insert into messages
+                 (id, session_id, role, content, timestamp)
+                 values (99, 'parent-session', 'assistant', 'seed wal frame', 1782259299.0)",
+                [],
+            )
+            .unwrap();
+        ready_tx.send(()).unwrap();
+        thread::sleep(std::time::Duration::from_millis(100));
+        let mut id = 100_i64;
+        while !writer_stop.load(Ordering::Acquire) {
+            writer
+                .execute(
+                    "insert or replace into messages
+                     (id, session_id, role, content, timestamp)
+                     values (?1, 'parent-session', 'assistant', ?2, ?3)",
+                    (
+                        id,
+                        format!("live writer {id}"),
+                        1_782_259_300_f64 + id as f64,
+                    ),
+                )
+                .unwrap();
+            id += 1;
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
+    ready_rx.recv().unwrap();
+
+    let (_authority, snapshot) = open_root_authorized_snapshot(&data_root, &database).unwrap();
+    assert_eq!(
+        snapshot.strategy(),
+        SqliteSourceSnapshotStrategy::PinnedReadOnlyWal
+    );
+    let bodies = projected_bodies(&candidate, &snapshot, PARENT);
+    assert!(!bodies.is_empty());
+    assert_eq!(bodies[0], "parent stable needle");
+    snapshot.finish().unwrap();
+
+    stop.store(true, Ordering::Release);
+    writer.join().unwrap();
 }

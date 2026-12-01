@@ -431,6 +431,39 @@ impl SqliteSourceDirectoryAuthority {
         )
     }
 
+    /// Opens a coherent exhaustive view while preferring SQLite's pinned WAL
+    /// transaction.  A pinned view remains consistent while a provider writer
+    /// appends WAL frames.  Platforms or sources where that primitive is
+    /// unavailable fall back to the existing private-copy acquisition, which
+    /// retains the stable-copy identity and fail-closed revalidation rules.
+    pub fn open_exhaustive_snapshot_with_progress<E>(
+        &self,
+        database_name: &OsStr,
+        mut report_progress: impl FnMut(SqliteSourceProgress) -> Result<(), E>,
+    ) -> Result<SqliteSourceReadSnapshot, SqliteSourceProgressError<E>> {
+        let family = SqliteSourceFamily::open(self, database_name, || {})
+            .map_err(SqliteSourceProgressError::Source)?;
+        let evidence = family
+            .capture_revision_evidence()
+            .map_err(SqliteSourceProgressError::Source)?;
+        if !evidence.has_wal() {
+            return self.open_stable_snapshot_with_progress(database_name, report_progress);
+        }
+        match snapshot::open_root_handle_sqlite_source_snapshot_with_progress(
+            self,
+            database_name,
+            SqliteSourceSnapshotPolicy::PinnedReadOnlyWal,
+            SqliteSourceSnapshotLimits::default(),
+            &mut report_progress,
+        ) {
+            Ok(snapshot) => Ok(snapshot),
+            Err(SqliteSourceProgressError::Source(error)) if error.is_snapshot_unavailable() => {
+                self.open_stable_snapshot_with_progress(database_name, report_progress)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Opens one named provider DB/WAL view through SQLite's read-only SHM URI
     /// mode. The pinned transaction is coherent while WAL growth remains
     /// available to a successor refresh and provider bytes stay untouched.
