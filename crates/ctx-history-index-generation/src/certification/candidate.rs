@@ -1,4 +1,5 @@
 use super::*;
+use crate::is_generation_directory_name;
 
 pub(super) struct CertificationAliasAuthority {
     directories: HashSet<String>,

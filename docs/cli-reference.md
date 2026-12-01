@@ -1268,6 +1268,17 @@ credible estimate through verification and activation; otherwise it is
 `null`. It is not promised for every provider mix or refresh mode, and the
 legacy `eta_seconds` field remains unchanged.
 
+## Archive
+
+```bash
+ctx archive prune [--apply] --format json
+```
+
+`archive prune` operates only on an archive-owned root. Without `--apply` it
+reports verified eligible snapshot IDs and bytes. `--apply` reclaims those
+snapshots and reports the reclaimed IDs and counts. A staged `.prune` payload
+left by an interrupted apply is included in preview and recovery accounting.
+
 ## JSON Contract
 
 JSON output is intended for local scripts, harnesses, and exact field

@@ -10,21 +10,13 @@ use crate::retention::{
     ensure_generation_read_lease_coordinator, try_generation_directory_reclaim_authority,
 };
 use crate::{
-    sync_directory, ActiveGenerationPointer, GenerationRetentionLease, GenerationSlot, Result,
+    is_generation_directory_name, sync_directory, ActiveGenerationPointer,
+    GenerationRetentionLease, GenerationSlot, Result,
 };
 
 #[cfg(any(test, feature = "test-support"))]
 use super::load_current_pointer;
 use super::{CERTIFICATION_DIRECTORY, CERTIFICATION_SUFFIX};
-
-pub(super) fn is_generation_directory_name(name: &str) -> bool {
-    name.strip_prefix("generation-").is_some_and(|suffix| {
-        suffix.len() == 32
-            && suffix
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    })
-}
 
 pub(super) fn certification_file_name(slot: &GenerationSlot) -> String {
     format!("{}{CERTIFICATION_SUFFIX}", slot.directory())
