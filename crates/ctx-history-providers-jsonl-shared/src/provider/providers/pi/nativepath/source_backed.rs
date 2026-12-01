@@ -138,7 +138,7 @@ struct Binding {
     cwd: Option<String>,
     parent_session_id: Option<StableEntityId>,
     parent_session_claim_present: bool,
-    subagent_evidence: bool,
+    agent_scope: Option<AgentScope>,
     header_digest: [u8; 32],
     leading_rejected_records: u64,
 }
@@ -238,7 +238,7 @@ impl<R: JsonlProviderRuntime> JsonlFamilyAdapter for PiJsonlAdapter<R> {
             "Pi leading rejection diagnostics disagree with their count",
         )?;
         let session_id = session_identity(leaf.source(), &binding.native_session_id)?;
-        let agent_scope = pi_agent_scope(leaf.source_path(), binding.subagent_evidence);
+        let agent_scope = binding.agent_scope;
         Ok(Box::new(PiProjector::<R> {
             source: leaf.source().clone(),
             session_id,
@@ -528,33 +528,15 @@ fn parse_header_binding(
         cwd: value.get("cwd").and_then(Value::as_str).map(str::to_owned),
         parent_session_id,
         parent_session_claim_present: value.get("parentSession").is_some(),
-        subagent_evidence: header_has_subagent_evidence(&value),
+        agent_scope: None,
         header_digest: Sha256::digest(record.bytes()).into(),
         leading_rejected_records: 0,
     }))
 }
 
-fn header_has_subagent_evidence(value: &Value) -> bool {
-    value
-        .get("origin")
-        .and_then(Value::as_str)
-        .is_some_and(|origin| origin.eq_ignore_ascii_case("subagent"))
-        || value
-            .get("subagent")
-            .is_some_and(|value| value.as_bool() == Some(true) || value.is_object())
-        || value
-            .get("delegationDepth")
-            .and_then(Value::as_u64)
-            .is_some_and(|depth| depth > 0)
-        || value
-            .get("agentScope")
-            .and_then(Value::as_str)
-            .is_some_and(|scope| scope.eq_ignore_ascii_case("subagent"))
-}
-
-fn pi_agent_scope(path: &Path, subagent_evidence: bool) -> Option<AgentScope> {
-    if subagent_evidence
-        || path
+fn pi_agent_scope(path: &Path, has_parent_session: bool) -> Option<AgentScope> {
+    if has_parent_session
+        && path
             .parent()
             .and_then(Path::file_name)
             .and_then(|name| name.to_str())

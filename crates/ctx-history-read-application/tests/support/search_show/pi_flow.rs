@@ -1,4 +1,5 @@
 const PI_V10_PARSER_REVISION: &str = "pi-shared-jsonl-v10-child-local-lineage";
+const PI_V13_PARSER_REVISION: &str = "pi-shared-jsonl-v13-nested-tool-parent-evidence";
 const PI_CURRENT_PARSER_REVISION: &str = "pi-shared-jsonl-v14-agent-scope";
 const PI_V10_PARENT_SESSION_ID: &str = "pi-v10-parent";
 const PI_V10_CHILD_SESSION_ID: &str = "pi-session-docs-1";
@@ -17,7 +18,7 @@ fn pi_parser_revision(data_root: &Path) -> String {
         .to_owned()
 }
 
-fn publish_pi_v10_predecessor(data_root: &Path) -> String {
+fn publish_pi_predecessor(data_root: &Path, parser_revision: &str, strip_lineage: bool) -> String {
     let index_root = data_root.join("search/lexical");
     let (legacy_sources, routes) = {
         let index = ctx_history_index::VerifiedIndex::open_pinned(&index_root).unwrap();
@@ -30,7 +31,7 @@ fn publish_pi_v10_predecessor(data_root: &Path) -> String {
             .map(|current| {
                 assert_eq!(current.parser_revision(), PI_CURRENT_PARSER_REVISION);
                 let mut certificate = serde_json::to_value(current).unwrap();
-                certificate["parser_revision"] = json!(PI_V10_PARSER_REVISION);
+                certificate["parser_revision"] = json!(parser_revision);
                 (
                     current.observation().source().clone(),
                     serde_json::from_value(certificate).unwrap(),
@@ -46,16 +47,18 @@ fn publish_pi_v10_predecessor(data_root: &Path) -> String {
 
     let mut records = provider_core_records(data_root, "pi");
     for record in &mut records {
-        record.parser_revision = PI_V10_PARSER_REVISION.to_owned();
-        record.parent_session_id = None;
-        record.session_relationship = None;
-        record.content.structured_content = record
-            .content
-            .structured_content
-            .take()
-            .map(|mut value| value["entry"].take());
-        assert_eq!(record.root_session_id, None);
+        record.parser_revision = parser_revision.to_owned();
         record.agent_scope = None;
+        if strip_lineage {
+            record.parent_session_id = None;
+            record.session_relationship = None;
+            record.content.structured_content = record
+                .content
+                .structured_content
+                .take()
+                .map(|mut value| value["entry"].take());
+        }
+        assert_eq!(record.root_session_id, None);
         record.validate_contract().unwrap();
     }
 
@@ -87,12 +90,14 @@ fn publish_pi_v10_predecessor(data_root: &Path) -> String {
 
     let legacy = ctx_history_index::VerifiedIndex::open_pinned(&index_root).unwrap();
     assert_eq!(legacy.generation_id(), legacy_generation);
-    assert_eq!(pi_parser_revision(data_root), PI_V10_PARSER_REVISION);
+    assert_eq!(pi_parser_revision(data_root), parser_revision);
     for record in provider_core_records(data_root, "pi") {
-        assert_eq!(record.parent_session_id, None);
         assert_eq!(record.root_session_id, None);
-        assert_eq!(record.session_relationship, None);
         assert_eq!(record.agent_scope, None);
+        if strip_lineage {
+            assert_eq!(record.parent_session_id, None);
+            assert_eq!(record.session_relationship, None);
+        }
     }
 
     legacy_generation
@@ -143,7 +148,11 @@ fn pi_cli_import_search_flow() {
     assert_source_backed_search(&search, "pi", "provider metadata");
 
     drop(daemon);
-    let legacy_generation = publish_pi_v10_predecessor(&data_root(&temp));
+    let legacy_generation = publish_pi_predecessor(
+        &data_root(&temp),
+        PI_V10_PARSER_REVISION,
+        true,
+    );
     assert_ne!(legacy_generation, first_generation);
     assert_eq!(provider_core_counts(&data_root(&temp), "pi"), (2, 7));
     let _daemon = start_source_refresh_daemon(&temp);
@@ -164,10 +173,23 @@ fn pi_cli_import_search_flow() {
         second["sources"][0]["published_generation"], legacy_generation,
         "an unchanged Pi source must not reuse a v10 projection: {second:#}"
     );
-    assert_eq!(
-        pi_parser_revision(&data_root(&temp)),
-        PI_CURRENT_PARSER_REVISION
-    );
+    assert_eq!(pi_parser_revision(&data_root(&temp)), PI_CURRENT_PARSER_REVISION);
+
+    drop(_daemon);
+    let v13_generation = publish_pi_predecessor(&data_root(&temp), PI_V13_PARSER_REVISION, false);
+    assert_ne!(v13_generation, second["sources"][0]["published_generation"]);
+    let _daemon = start_source_refresh_daemon(&temp);
+    let v13_refresh = json_output(ctx(&temp).args([
+        "import",
+        "--provider",
+        "pi",
+        "--resume",
+        "--no-daemon",
+        "--format=json",
+    ]));
+    assert_authoritative_provider_publication(&v13_refresh);
+    assert_ne!(v13_refresh["sources"][0]["published_generation"], v13_generation);
+    assert_eq!(pi_parser_revision(&data_root(&temp)), PI_CURRENT_PARSER_REVISION);
 
     let records = provider_core_records(&data_root(&temp), "pi");
     assert_eq!(provider_core_counts(&data_root(&temp), "pi"), (2, 7));
@@ -246,7 +268,7 @@ fn pi_primary_filters_exclude_omp_subagent_transcripts() {
     let mut lines = fs::read_to_string(&subagent).unwrap();
     lines = lines.replacen(
         "\"cwd\":\"/workspace\"",
-        "\"cwd\":\"/workspace\",\"origin\":\"subagent\"",
+        "\"cwd\":\"/workspace\",\"parentSession\":\"pi-primary-scope\"",
         1,
     );
     fs::write(&subagent, lines).unwrap();

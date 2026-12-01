@@ -34,20 +34,19 @@ fn header_parent_presence_survives_unresolved_or_malformed_claims() {
 }
 
 #[test]
-fn pi_agent_scope_marks_omp_subagent_layout_and_evidence() {
-    let header =
-        r#"{"type":"session","id":"child","timestamp":"2026-01-01T00:00:00Z","origin":"subagent"}"#;
+fn pi_agent_scope_requires_omp_layout_and_parent_header() {
+    let header = r#"{"type":"session","id":"child","timestamp":"2026-01-01T00:00:00Z","parentSession":"parent"}"#;
     let binding = parse_header_binding(
         JsonlRecordRef::for_test(header.as_bytes(), 0),
         SourceAnchorScope::Unqualified,
     )
     .unwrap()
     .unwrap();
-    assert!(binding.subagent_evidence);
+    assert!(binding.parent_session_claim_present);
     assert_eq!(
         pi_agent_scope(
             Path::new("/sessions/2026-01-01T00-00-00-000Z_root/Worker.jsonl"),
-            false
+            true
         ),
         Some(AgentScope::Subagent)
     );
@@ -60,7 +59,7 @@ fn pi_agent_scope_marks_omp_subagent_layout_and_evidence() {
     );
     assert_eq!(
         pi_agent_scope(Path::new("/sessions/project.jsonl"), true),
-        Some(AgentScope::Subagent)
+        Some(AgentScope::Primary)
     );
 }
 

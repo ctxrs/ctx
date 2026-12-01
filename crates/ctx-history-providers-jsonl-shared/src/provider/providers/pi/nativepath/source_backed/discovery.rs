@@ -134,6 +134,8 @@ pub(super) fn discover<R>(
                             &binding.native_session_id,
                             adapter.source_anchor_scope,
                         )?;
+                        binding.agent_scope =
+                            pi_agent_scope(&path, binding.parent_session_id.is_some());
                         let binding_key =
                             TypedKey::bytes(serde_json::to_vec(&binding)?).map_err(contract)?;
                         Ok(Some((binding, source, binding_key)))
@@ -348,6 +350,8 @@ fn repeated_identity_dispositions(
         let mut candidates = indexes.to_vec();
         candidates
             .sort_by_key(|&index| std::cmp::Reverse(discovered[index].cached.observation.length()));
+        candidates
+            .retain(|index| !matches!(dispositions[*index], IdentityDisposition::Unreadable(_)));
         while let Some(admitted) = candidates.first().copied() {
             let mut conflicting = false;
             let mut admitted_error = None;
@@ -386,13 +390,19 @@ fn repeated_identity_dispositions(
                     }
                 }
                 candidates.remove(0);
+                candidates.retain(|index| {
+                    !matches!(dispositions[*index], IdentityDisposition::Unreadable(_))
+                });
                 continue;
             }
             if conflicting {
-                for (position, &index) in indexes.iter().enumerate() {
+                let diagnostic_owner = indexes.iter().copied().find(|index| {
+                    !matches!(dispositions[*index], IdentityDisposition::Unreadable(_))
+                });
+                for &index in indexes {
                     if !matches!(dispositions[index], IdentityDisposition::Unreadable(_)) {
                         dispositions[index] = IdentityDisposition::Conflicting {
-                            diagnostic_owner: position == 0,
+                            diagnostic_owner: Some(index) == diagnostic_owner,
                         };
                     }
                 }
