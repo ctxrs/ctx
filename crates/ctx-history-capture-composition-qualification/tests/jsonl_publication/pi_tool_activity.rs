@@ -170,8 +170,9 @@ fn pi_nested_and_flat_calls_join_native_result_blocks_to_a_real_commit() {
                     refresh_source_backed_generation(&index, &registry, writer_options()).unwrap();
                 assert!(migrated.failed_routes.is_empty());
                 assert_eq!(all_indexed_records(&index), records);
-                assert!(records.iter().all(|record| record.parser_revision
-                    == "pi-shared-jsonl-v13-nested-tool-parent-evidence"));
+                assert!(records
+                    .iter()
+                    .all(|record| record.parser_revision == "pi-shared-jsonl-v14-agent-scope"));
                 assert_eq!(
                     committed_oids(&all_indexed_records(&index)),
                     std::slice::from_ref(&oid)

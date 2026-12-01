@@ -346,7 +346,7 @@ fn assert_omp_direct_fork_claim(
         record.parent_session_id.is_some()
             && record.root_session_id.is_none()
             && record.session_relationship == Some(ProviderNativeSessionRelationship::Forked)
-            && record.agent_scope.is_none()
+            && record.agent_scope == Some(ctx_history_core::AgentScope::Primary)
     }));
     child
 }
@@ -358,7 +358,7 @@ fn assert_omp_no_lineage(records: &[CoreRecord], provider_session_id: &str) -> V
         record.parent_session_id.is_none()
             && record.root_session_id.is_none()
             && record.session_relationship.is_none()
-            && record.agent_scope.is_none()
+            && record.agent_scope == Some(ctx_history_core::AgentScope::Primary)
     }));
     session
 }
@@ -953,7 +953,10 @@ fn pi_parent_target_changes_do_not_affect_child_publication() {
     assert_eq!(child.parent_session_id, None);
     assert_eq!(child.root_session_id, None);
     assert_eq!(child.session_relationship, None);
-    assert_eq!(child.agent_scope, None);
+    assert_eq!(
+        child.agent_scope,
+        Some(ctx_history_core::AgentScope::Primary)
+    );
     assert!(super::has_literal_fact(
         &child,
         ctx_history_core::LiteralFactKind::SessionCwd,
