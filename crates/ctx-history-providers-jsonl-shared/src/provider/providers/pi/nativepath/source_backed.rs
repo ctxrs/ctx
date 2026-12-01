@@ -15,10 +15,10 @@ use ctx_history_capture_runtime::{
 };
 use ctx_history_core::{
     admit_optional_metadata_text, admit_optional_provider_call_id, admit_provider_declared_fact,
-    derive_event_id, derive_native_session_id, CaptureProvider, CoreRecord, EventIdentityInput,
-    EventType, LiteralFactKind, NativeItemKey, PositionStability, ProviderDeclaredFact,
-    ProviderNativeSessionRelationship, SourceAnchorScope, SourceKey, StableEntityId,
-    SubrecordSelector, TypedKey, MAX_CORE_CONTENT_BYTES,
+    derive_event_id, derive_native_session_id, AgentScope, CaptureProvider, CoreRecord,
+    EventIdentityInput, EventType, LiteralFactKind, NativeItemKey, PositionStability,
+    ProviderDeclaredFact, ProviderNativeSessionRelationship, SourceAnchorScope, SourceKey,
+    StableEntityId, SubrecordSelector, TypedKey, MAX_CORE_CONTENT_BYTES,
 };
 use ctx_history_jsonl::JsonlRecordRejections;
 use serde::{Deserialize, Serialize};
@@ -57,7 +57,7 @@ const NATIVE_EVENT_NAMESPACE: &str = "pi.entry";
 const LOGICAL_SESSION_KIND: &str = "pi-session";
 const LOGICAL_EVENT_KIND: &str = "pi-event";
 const SOURCE_SCHEMA_VARIANT: &str = "pi-nativepath-jsonl-v1";
-const PARSER_REVISION: &str = "pi-shared-jsonl-v13-nested-tool-parent-evidence";
+const PARSER_REVISION: &str = "pi-shared-jsonl-v14-agent-scope";
 const EVENT_IDENTITY_REVISION: &str = "pi-content-occurrence-v1";
 const FALLBACK_FINGERPRINT_DOMAIN: &[u8] = b"ctx.pi.fallback-event-fingerprint.v1\0";
 const MAX_TOUCHES_PER_RECORD: usize = 63;
@@ -138,6 +138,7 @@ struct Binding {
     cwd: Option<String>,
     parent_session_id: Option<StableEntityId>,
     parent_session_claim_present: bool,
+    subagent_evidence: bool,
     header_digest: [u8; 32],
     leading_rejected_records: u64,
 }
@@ -237,10 +238,12 @@ impl<R: JsonlProviderRuntime> JsonlFamilyAdapter for PiJsonlAdapter<R> {
             "Pi leading rejection diagnostics disagree with their count",
         )?;
         let session_id = session_identity(leaf.source(), &binding.native_session_id)?;
+        let agent_scope = pi_agent_scope(leaf.source_path(), binding.subagent_evidence);
         Ok(Box::new(PiProjector::<R> {
             source: leaf.source().clone(),
             session_id,
             binding,
+            agent_scope,
             fallback_identities: FallbackEventIdentityState::<R>::new(
                 leaf.source().clone(),
                 session_id,
@@ -263,6 +266,7 @@ impl<R: JsonlProviderRuntime> JsonlFamilyAdapter for PiJsonlAdapter<R> {
 struct PiProjector<R: JsonlProviderRuntime> {
     source: SourceKey,
     binding: Binding,
+    agent_scope: Option<AgentScope>,
     session_id: StableEntityId,
     fallback_identities: FallbackEventIdentityState<R>,
     leading_rejections: SourceBackedRecordRejectionDrafts,
@@ -365,6 +369,7 @@ impl<R: JsonlProviderRuntime> JsonlFamilyProjector for PiProjector<R> {
             )
             .map_err(contract)?;
             core.provider_session_id = Some(self.binding.native_session_id.clone());
+            core.agent_scope = self.agent_scope;
             if let Some(parent_session_id) = self.binding.parent_session_id {
                 core.parent_session_id = Some(parent_session_id);
                 core.session_relationship = Some(ProviderNativeSessionRelationship::Forked);
@@ -523,9 +528,45 @@ fn parse_header_binding(
         cwd: value.get("cwd").and_then(Value::as_str).map(str::to_owned),
         parent_session_id,
         parent_session_claim_present: value.get("parentSession").is_some(),
+        subagent_evidence: header_has_subagent_evidence(&value),
         header_digest: Sha256::digest(record.bytes()).into(),
         leading_rejected_records: 0,
     }))
+}
+
+fn header_has_subagent_evidence(value: &Value) -> bool {
+    value
+        .get("origin")
+        .and_then(Value::as_str)
+        .is_some_and(|origin| origin.eq_ignore_ascii_case("subagent"))
+        || value
+            .get("subagent")
+            .is_some_and(|value| value.as_bool() == Some(true) || value.is_object())
+        || value
+            .get("delegationDepth")
+            .and_then(Value::as_u64)
+            .is_some_and(|depth| depth > 0)
+        || value
+            .get("agentScope")
+            .and_then(Value::as_str)
+            .is_some_and(|scope| scope.eq_ignore_ascii_case("subagent"))
+}
+
+fn pi_agent_scope(path: &Path, subagent_evidence: bool) -> Option<AgentScope> {
+    if subagent_evidence
+        || path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                let (timestamp, _) = name.split_once('_').unwrap_or(("", ""));
+                is_omp_filename_timestamp(timestamp)
+            })
+    {
+        Some(AgentScope::Subagent)
+    } else {
+        Some(AgentScope::Primary)
+    }
 }
 
 fn omp_parent_native_session_id(parent: String) -> Option<String> {

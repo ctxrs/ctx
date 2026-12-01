@@ -301,7 +301,11 @@ fn native_primary_owner(record: &CoreRecord) -> bool {
             // Only a complete new capture can prove the field was absent.
             source.source_format() == "pi_session_jsonl"
                 && source.schema_variant() == "pi-nativepath-jsonl-v1"
-                && record.parser_revision == "pi-shared-jsonl-v13-nested-tool-parent-evidence"
+                && matches!(
+                    record.parser_revision.as_str(),
+                    "pi-shared-jsonl-v13-nested-tool-parent-evidence"
+                        | "pi-shared-jsonl-v14-agent-scope"
+                )
                 && namespace == "pi.session"
                 && matches!(key, TypedKey::Utf8(session)
                     if Some(session.as_str()) == record.provider_session_id.as_deref())
@@ -312,6 +316,8 @@ fn native_primary_owner(record: &CoreRecord) -> bool {
                     .and_then(|value| value.get("session_parent_claim_present"))
                     .and_then(serde_json::Value::as_bool)
                     == Some(false)
+                && (record.parser_revision == "pi-shared-jsonl-v13-nested-tool-parent-evidence"
+                    || record.agent_scope == Some(AgentScope::Primary))
         }
         _ => false,
     }
