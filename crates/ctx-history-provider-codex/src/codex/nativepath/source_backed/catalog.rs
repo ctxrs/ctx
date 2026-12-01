@@ -477,7 +477,18 @@ fn catalog_source_from_path_hint(
                         &leaf.source_path,
                         &opened,
                         leaf.observation.len,
-                    );
+                    )
+                    .map_err(|error| match error {
+                        CaptureError::InvalidPayload(detail)
+                            if detail.contains("conflicting session_meta owners") =>
+                        {
+                            CaptureError::InvalidPayload(format!(
+                                "Codex session ownership is ambiguous or conflicting; quarantined rollout file {} ({detail})",
+                                leaf.source_path.display()
+                            ))
+                        }
+                        error => error,
+                    });
                 opened.revalidate_leaf()?;
                 native_session_id?
                     .or_else(|| codex_uncompressed_native_session_id_path_hint(&leaf.source_path))
