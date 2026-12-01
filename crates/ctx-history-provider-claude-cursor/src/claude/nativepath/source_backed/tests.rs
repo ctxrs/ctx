@@ -537,7 +537,7 @@ fn claude_record_ownership_observes_markers_on_calls_and_results() {
 }
 
 #[test]
-fn claude_projector_rejects_unknown_and_foreign_provider_checkpoints() {
+fn claude_projector_handles_known_unknown_and_non_append_provider_checkpoints() {
     use chrono::{DateTime, Utc};
     use ctx_history_provider_runtime::{CaptureError, JsonlFamilyProjectionMode};
 
@@ -593,20 +593,21 @@ fn claude_projector_rejects_unknown_and_foreign_provider_checkpoints() {
         )
         .is_ok());
 
-    for invalid in [&v0, &v2, &bytes] {
-        assert!(!adapter.accepts_direct_append_checkpoint(invalid));
-        let error = match adapter.projector_with_provider_checkpoint(
-            leaf,
-            std::sync::Arc::clone(&opened),
-            DateTime::<Utc>::UNIX_EPOCH,
-            Some(invalid),
-            None,
-            JsonlFamilyProjectionMode::CertifiedAppend,
-        ) {
-            Ok(_) => panic!("expected invalid checkpoint {invalid:?} to be rejected"),
-            Err(error) => error,
-        };
-        assert!(matches!(error, CaptureError::InvalidPayload(_)));
+    // Unknown/foreign checkpoints in CertifiedAppend must construct a projector
+    // that degrades to replacement instead of wedging the Claude route.
+    for unknown in [&v0, &v2, &bytes] {
+        assert!(!adapter.accepts_direct_append_checkpoint(unknown));
+        let projector = adapter
+            .projector_with_provider_checkpoint(
+                leaf,
+                std::sync::Arc::clone(&opened),
+                DateTime::<Utc>::UNIX_EPOCH,
+                Some(unknown),
+                None,
+                JsonlFamilyProjectionMode::CertifiedAppend,
+            )
+            .expect("unknown checkpoint in CertifiedAppend must degrade, not fail");
+        assert_eq!(projector.provider_checkpoint().unwrap().unwrap(), v1);
     }
 
     for mode in [

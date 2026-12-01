@@ -171,15 +171,14 @@ where
         base_event_lookup: Option<ProviderBaseEventLookup<B>>,
         mode: JsonlFamilyProjectionMode,
     ) -> Result<Box<dyn JsonlFamilyProjector<Runtime = ProviderJsonlRuntime<B>>>> {
-        if let Some(checkpoint) = checkpoint {
-            if mode != JsonlFamilyProjectionMode::CertifiedAppend
-                || !self.accepts_direct_append_checkpoint(checkpoint)
-            {
-                return Err(CaptureError::InvalidPayload(
-                    "unsupported Claude provider checkpoint".to_owned(),
-                ));
-            }
+        if checkpoint.is_some() && mode != JsonlFamilyProjectionMode::CertifiedAppend {
+            return Err(CaptureError::InvalidPayload(
+                "unsupported Claude provider checkpoint".to_owned(),
+            ));
         }
+        let force_replacement = mode == JsonlFamilyProjectionMode::CertifiedAppend
+            && checkpoint
+                .is_some_and(|checkpoint| !self.accepts_direct_append_checkpoint(checkpoint));
         let binding = decode_binding(leaf)?;
         if !source_key(binding.source_root_lineage, &binding.key)?
             .exact_descriptor_eq(leaf.source())
@@ -201,6 +200,7 @@ where
                 leaf.source_path().to_string_lossy(),
             ),
             duplicate_plan: ClaudeDuplicatePlan::default(),
+            force_replacement,
             append_base_lookup: match mode {
                 JsonlFamilyProjectionMode::CertifiedAppend => base_event_lookup.clone(),
                 _ => None,
@@ -230,6 +230,9 @@ struct ClaudeProjector<B: ProviderRuntimeBinding> {
     session: ClaudeSessionMetadata,
     rejections: JsonlRecordRejections,
     duplicate_plan: ClaudeDuplicatePlan,
+    /// Forces a full replacement pass when `CertifiedAppend` receives an
+    /// unrecognized provider checkpoint (for example after a downgrade).
+    force_replacement: bool,
     /// Base index membership used when a direct append preflight sees only
     /// the new suffix and must detect identities already certified earlier.
     append_base_lookup: Option<ProviderBaseEventLookup<B>>,
@@ -265,7 +268,7 @@ where
         reader: &mut JsonlReader,
         certified_prefix_end: Option<u64>,
     ) -> std::result::Result<bool, ClaudePreflightError> {
-        preflight::validate_source(
+        let requires_replacement = preflight::validate_source(
             reader,
             &self.source_path,
             &self.binding,
@@ -274,12 +277,15 @@ where
             certified_prefix_end,
             self.append_base_lookup.as_ref(),
             &mut self.duplicate_plan,
-        )
+        )?;
+        Ok(requires_replacement || self.force_replacement)
     }
 
     fn retry_replacement(&mut self) {
         // Keep the whole-source duplicate plan produced by preflight: the
         // replacement pass needs it to suppress superseded observations.
+        self.force_replacement = false;
+        self.append_base_lookup = None;
         self.session = ClaudeSessionMetadata::new(self.binding.key.clone());
         self.rejections = JsonlRecordRejections::new(
             self.source.clone(),
