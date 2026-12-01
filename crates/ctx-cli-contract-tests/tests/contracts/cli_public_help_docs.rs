@@ -140,14 +140,11 @@ fn help_exposes_session_retrieval_commands() {
         .stdout
         .clone();
     let help = String::from_utf8(output).unwrap();
-    let prune_help = ctx(&temp)
+    ctx(&temp)
         .args(["archive", "prune", "--help"])
         .assert()
         .success()
-        .get_output()
-        .stdout
-        .clone();
-    assert!(String::from_utf8(prune_help).unwrap().contains("--apply"));
+        .stdout(predicate::str::contains("--apply"));
     let commands = help
         .split("Commands:")
         .nth(1)
