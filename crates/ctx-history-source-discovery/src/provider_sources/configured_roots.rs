@@ -200,14 +200,15 @@ const CLINE_ROUTES: &[StaticRouteExpansion] = &[
 /// `projects` directory rather than a Claude home directory.
 ///
 /// Directory structure takes precedence over basename: when a `projects` child
-/// entry exists beneath `root`, `root` is treated as a Claude home even when
-/// `root` itself is named `projects`.
+/// directory exists beneath `root`, `root` is treated as a Claude home even
+/// when `root` itself is named `projects`.
 fn claude_root_is_direct_projects_dir(root: &Path) -> bool {
     let projects_child = root.join("projects");
-    if !matches!(
-        std::fs::symlink_metadata(&projects_child),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-    ) {
+    let child_indicates_home = match std::fs::metadata(&projects_child) {
+        Ok(metadata) => metadata.is_dir(),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    };
+    if child_indicates_home {
         return false;
     }
     root.file_name() == Some(std::ffi::OsStr::new("projects"))

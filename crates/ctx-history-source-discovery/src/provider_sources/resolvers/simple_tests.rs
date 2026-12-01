@@ -208,11 +208,32 @@ fn configured_claude_home_named_projects_expands_its_projects_child() {
     };
     let report = resolve_provider(
         &base
+            .clone()
             .with_automatic_provider_discovery(false)
             .with_configured_provider_roots(vec![configured]),
         CaptureProvider::Claude,
     );
     assert_eq!(paths(&report), vec![projects_child]);
+
+    // A stray regular file named `projects` inside a direct projects directory
+    // must not misclassify that directory as a Claude home.
+    let direct_with_file = temp.path().join("direct/projects");
+    fs::create_dir_all(&direct_with_file).unwrap();
+    fs::write(direct_with_file.join("projects"), b"not a directory").unwrap();
+    let direct_configured = ctx_history_capture_model::ProviderRootDefinition {
+        id: "direct".to_owned(),
+        provider: CaptureProvider::Claude,
+        path: direct_with_file.clone(),
+        group: None,
+        kind: None,
+    };
+    let direct_report = resolve_provider(
+        &base
+            .with_automatic_provider_discovery(false)
+            .with_configured_provider_roots(vec![direct_configured]),
+        CaptureProvider::Claude,
+    );
+    assert_eq!(paths(&direct_report), vec![direct_with_file]);
 }
 
 #[test]
