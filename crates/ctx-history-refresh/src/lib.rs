@@ -59,9 +59,11 @@ pub use ctx_history_capture::IndexingResourceLimits;
 pub use ctx_history_capture::SourceBackedReconciliationDemand;
 pub use ctx_history_capture::SourceBackedRefreshScope;
 pub use ctx_history_capture::SourceBackedRefreshScope as RefreshScope;
-#[cfg(any(test, feature = "test-support"))]
-pub use ctx_history_refresh_execution::explicit_source_catalog_authority_for_test;
 pub use ctx_history_refresh_execution::source_backed_watch_catalog;
+#[cfg(any(test, feature = "test-support"))]
+pub use ctx_history_refresh_execution::{
+    execute_refresh, explicit_source_catalog_authority_for_test,
+};
 pub use ctx_history_refresh_execution::{
     explicit_source_for_path, explicit_source_for_path_with_format,
     explicit_source_path_is_symlink_or_reparse_point, explicit_source_path_metadata,

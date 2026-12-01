@@ -1,12 +1,14 @@
 use super::super::observation_recovery::SourceRefreshObservationRecoveryFailed;
-use super::super::transport_recovery_tests::foreground_transport_fixture;
+use super::super::transport_recovery_tests::{
+    foreground_transport_fixture, prebuilt_selected_import_publication,
+};
 use super::*;
 use crate::query_service::{write_daemon_service_endpoint, DaemonIpcService, DaemonQueryEndpoint};
 use ctx_history_refresh::SourceBackedReconciliationDemand as Demand;
 use std::{
-    io::{Read as _, Write as _},
+    io::{BufRead as _, BufReader, Read as _, Write as _},
     os::unix::net::UnixListener,
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
 };
 
 fn root() -> Result<tempfile::TempDir> {
@@ -95,7 +97,43 @@ fn real_engine_lost_acks_beyond_three_return_terminal_without_an_extra_status_re
                     },
                 ))
             } else {
-                CoreRefreshEngine::new()
+                let publication =
+                    prebuilt_selected_import_publication(root.path(), &authority, demand)?;
+                // A newer active generation cannot replace the request's receipt/pin.
+                // Commit it before accepting IPC connections so the handler never holds
+                // a client socket open across full Tantivy/SQLite generation writes.
+                use ctx_history_index::{
+                    GenerationWriter, SourceRouteIdentity, SourceRouteSnapshot, WriterOptions,
+                };
+                let prior = pin_active_verified_generation(root.path())?;
+                assert_eq!(prior.generation_id(), publication.generation_id);
+                let mut routes = prior
+                    .verified_index()
+                    .try_manifest()
+                    .unwrap()
+                    .source_routes()
+                    .to_vec();
+                let added_route = SourceRouteIdentity::from_sha256("ab".repeat(32))?;
+                assert!(!routes
+                    .iter()
+                    .any(|route| route.route_identity() == &added_route));
+                // Retained certified sources keep their actual owning routes.
+                // Adding an empty route changes the generation without discarding proof.
+                routes.push(SourceRouteSnapshot::present(added_route, Vec::new())?);
+                let mut writer = GenerationWriter::open(
+                    source_backed_index_root(root.path()),
+                    WriterOptions::default(),
+                )?
+                .into_writer()
+                .map_err(crate::committed_generation_recovery_error)?;
+                writer.set_present_source_routes(routes)?;
+                let newer = writer.commit(|_| true)?;
+                assert_ne!(newer.generation_id, prior.generation_id());
+                CoreRefreshEngine::with_executor(Arc::new(
+                    move |_: ctx_history_refresh::SourceBackedRefreshExecution<'_>| {
+                        Ok(publication.clone())
+                    },
+                ))
             });
             let server_engine = engine.clone();
             let server_root = root.path().to_owned();
@@ -139,36 +177,6 @@ fn real_engine_lost_acks_beyond_three_return_terminal_without_an_extra_status_re
                         response = server_engine
                             .handle_ipc_request(&server_root, &request)?
                             .context("idempotent terminal")?;
-                        if !fail {
-                            // A newer active generation cannot replace the request's receipt/pin.
-                            use ctx_history_index::{
-                                GenerationWriter, SourceRouteIdentity, SourceRouteSnapshot,
-                                WriterOptions,
-                            };
-                            let prior = pin_active_verified_generation(&server_root)?;
-                            let mut routes = prior
-                                .verified_index()
-                                .try_manifest()
-                                .unwrap()
-                                .source_routes()
-                                .to_vec();
-                            let added_route = SourceRouteIdentity::from_sha256("ab".repeat(32))?;
-                            assert!(!routes
-                                .iter()
-                                .any(|route| route.route_identity() == &added_route));
-                            // Retained certified sources keep their actual owning routes.
-                            // Adding an empty route changes the generation without discarding proof.
-                            routes.push(SourceRouteSnapshot::present(added_route, Vec::new())?);
-                            let mut writer = GenerationWriter::open(
-                                source_backed_index_root(&server_root),
-                                WriterOptions::default(),
-                            )?
-                            .into_writer()
-                            .map_err(crate::committed_generation_recovery_error)?;
-                            writer.set_present_source_routes(routes)?;
-                            let newer = writer.commit(|_| true)?;
-                            assert_ne!(newer.generation_id, prior.generation_id());
-                        }
                         serde_json::to_writer(&mut stream, &response)?;
                         stream.write_all(b"\n")?;
                     }
@@ -441,6 +449,8 @@ fn snapshot_job(root: &Path, name: &str) -> Result<()> {
 
 // This normal test is also the child entrypoint. Without its task-owned
 // environment it does nothing; the parent fixture selects this exact test.
+const ADMISSION_FIXTURE_READY_MARKER: &str = "CTX_ADMISSION_FIXTURE_READY";
+
 #[test]
 fn finite_worker_child_fixture() -> Result<()> {
     let Some(root) = std::env::var_os("CTX_ADMISSION_FIXTURE_ROOT") else {
@@ -449,7 +459,18 @@ fn finite_worker_child_fixture() -> Result<()> {
     let root = std::path::PathBuf::from(root);
     let first = std::env::var_os("CTX_ADMISSION_FIXTURE_FIRST").is_some();
     let death_point = std::env::var("CTX_ADMISSION_FIXTURE_DEATH_POINT")?;
+    let demand = match std::env::var("CTX_ADMISSION_FIXTURE_DEMAND")?.as_str() {
+        "exhaustive" => Demand::Exhaustive,
+        "incremental" => Demand::Incremental,
+        other => bail!("unexpected fixture demand: {other}"),
+    };
+    let authority = ExplicitSourceCatalogAuthority::from_json(&serde_json::from_str::<Value>(
+        &std::env::var("CTX_ADMISSION_FIXTURE_AUTHORITY")?,
+    )?)?;
     let _owner = ctx_daemon_runtime::DaemonLock::acquire(&root)?.context("child owner")?;
+    let prebuilt = Arc::new(OnceLock::<
+        ctx_history_refresh::SourceBackedRefreshPublication,
+    >::new());
     let engine = if first && death_point == "running" {
         CoreRefreshEngine::with_executor(Arc::new(
             |execution: ctx_history_refresh::SourceBackedRefreshExecution<'_>| -> Result<ctx_history_refresh::SourceBackedRefreshPublication> {
@@ -462,11 +483,25 @@ fn finite_worker_child_fixture() -> Result<()> {
             },
         ))
     } else {
-        CoreRefreshEngine::new()
+        let prebuilt_slot = Arc::clone(&prebuilt);
+        CoreRefreshEngine::with_executor(Arc::new(
+            move |_: ctx_history_refresh::SourceBackedRefreshExecution<'_>| {
+                Ok(prebuilt_slot
+                    .get()
+                    .expect("prebuilt publication initialized before IPC accept")
+                    .clone())
+            },
+        ))
     };
     engine.recover_interrupted_publication(&root)?;
     if !first {
         snapshot_job(&root, "after-recovery.json")?;
+    }
+    if (first && death_point == "terminal") || (!first && engine.has_pending_request()) {
+        let publication = prebuilt_selected_import_publication(&root, &authority, demand)?;
+        prebuilt
+            .set(publication)
+            .map_err(|_| anyhow!("prebuilt publication set twice"))?;
     }
     let socket = root.join("worker.sock");
     if socket.exists() {
@@ -475,6 +510,8 @@ fn finite_worker_child_fixture() -> Result<()> {
     let listener = UnixListener::bind(&socket)?;
     listener.set_nonblocking(true)?;
     write_daemon_service_endpoint(&root, DaemonIpcService::SourceRefresh, &endpoint(&root))?;
+    println!("\n{ADMISSION_FIXTURE_READY_MARKER}");
+    std::io::stdout().flush()?;
     let deadline = StdInstant::now() + StdDuration::from_secs(20);
     let mut stream = loop {
         match listener.accept() {
@@ -531,9 +568,16 @@ fn finite_worker_child_fixture() -> Result<()> {
 struct FixtureChild {
     child: std::process::Child,
     owner_id: String,
+    _stdout: BufReader<std::process::ChildStdout>,
 }
 
-fn spawn_worker(root: &Path, first: bool, death_point: DeathPoint) -> Result<FixtureChild> {
+fn spawn_worker(
+    root: &Path,
+    first: bool,
+    death_point: DeathPoint,
+    authority: &ExplicitSourceCatalogAuthority,
+    demand: Demand,
+) -> Result<FixtureChild> {
     let test = concat!(module_path!(), "::finite_worker_child_fixture");
     let test = test.split_once("::").context("crate-qualified fixture")?.1;
     let mut command = std::process::Command::new(std::env::current_exe()?);
@@ -542,39 +586,57 @@ fn spawn_worker(root: &Path, first: bool, death_point: DeathPoint) -> Result<Fix
         .env("CTX_ADMISSION_FIXTURE_ROOT", root)
         .env_remove("CTX_ADMISSION_FIXTURE_FIRST")
         .env("CTX_ADMISSION_FIXTURE_DEATH_POINT", death_point.as_str())
-        .stdout(std::process::Stdio::null())
+        .env("CTX_ADMISSION_FIXTURE_DEMAND", demand.as_str())
+        .env(
+            "CTX_ADMISSION_FIXTURE_AUTHORITY",
+            serde_json::to_string(&authority.to_json())?,
+        )
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit());
     if first {
         command.env("CTX_ADMISSION_FIXTURE_FIRST", "1");
     }
     let mut child = command.spawn()?;
-    let deadline = StdInstant::now() + StdDuration::from_secs(5);
-    loop {
-        let owner =
-            ctx_daemon_runtime::read_pid_lock_json(&ctx_daemon_runtime::daemon_lock_path(root));
-        let endpoint = crate::query_service::read_daemon_service_endpoint_identity(
-            root,
-            DaemonIpcService::SourceRefresh,
-        )?;
-        if endpoint.is_some_and(|endpoint| endpoint.owner_pid == child.id()) {
-            if let Some(owner_id) = owner
-                .as_ref()
-                .filter(|owner| owner["pid"] == child.id())
-                .and_then(|owner| owner["owner_id"].as_str())
-            {
-                return Ok(FixtureChild {
-                    child,
-                    owner_id: owner_id.to_owned(),
-                });
-            }
+    let stdout = child
+        .stdout
+        .take()
+        .context("child fixture stdout pipe missing")?;
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut ready = false;
+    while reader.read_line(&mut line)? > 0 {
+        if line.contains(ADMISSION_FIXTURE_READY_MARKER) {
+            ready = true;
+            break;
         }
-        if child.try_wait()?.is_some() || StdInstant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("child fixture did not establish its endpoint");
-        }
-        std::thread::sleep(StdDuration::from_millis(1));
+        line.clear();
     }
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("child fixture exited before establishing its endpoint");
+    }
+    let owner = ctx_daemon_runtime::read_pid_lock_json(&ctx_daemon_runtime::daemon_lock_path(root));
+    let endpoint = crate::query_service::read_daemon_service_endpoint_identity(
+        root,
+        DaemonIpcService::SourceRefresh,
+    )?;
+    if endpoint.is_some_and(|endpoint| endpoint.owner_pid == child.id()) {
+        if let Some(owner_id) = owner
+            .as_ref()
+            .filter(|owner| owner["pid"] == child.id())
+            .and_then(|owner| owner["owner_id"].as_str())
+        {
+            return Ok(FixtureChild {
+                child,
+                owner_id: owner_id.to_owned(),
+                _stdout: reader,
+            });
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    bail!("child fixture signaled ready without establishing its endpoint")
 }
 
 struct WorkerAvailability {
@@ -582,6 +644,8 @@ struct WorkerAvailability {
     child: Mutex<FixtureChild>,
     ensures: std::sync::atomic::AtomicUsize,
     death_point: DeathPoint,
+    authority: ExplicitSourceCatalogAuthority,
+    demand: Demand,
 }
 
 impl crate::DaemonAvailabilityPort for WorkerAvailability {
@@ -600,7 +664,7 @@ impl crate::DaemonAvailabilityPort for WorkerAvailability {
                 child.child.wait()?.success(),
                 "first child must die after durable processing"
             );
-            *child = spawn_worker(root, false, self.death_point)?;
+            *child = spawn_worker(root, false, self.death_point, &self.authority, self.demand)?;
         } else {
             assert_eq!(call, 0, "at most one replacement");
         }
@@ -641,12 +705,14 @@ fn real_worker_death_restores_original_status_before_any_replay() -> Result<()> 
         ] {
             let root = root()?;
             let (_source_root, authority) = selected_source(root.path())?;
-            let child = spawn_worker(root.path(), true, death_point)?;
+            let child = spawn_worker(root.path(), true, death_point, &authority, demand)?;
             let availability = WorkerAvailability {
                 root: root.path().to_owned(),
                 child: Mutex::new(child),
                 ensures: std::sync::atomic::AtomicUsize::new(0),
                 death_point,
+                authority: authority.clone(),
+                demand,
             };
             let observation = coordinate_source_backed_refresh_with_policy(
                 &availability,
