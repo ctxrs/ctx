@@ -145,7 +145,7 @@ fn validate_retained_directory(path: &Path, handle: &File) -> FlatResult<()> {
     }
 }
 
-pub(super) struct FileLock {
+pub(crate) struct FileLock {
     file: File,
     path: std::path::PathBuf,
 }

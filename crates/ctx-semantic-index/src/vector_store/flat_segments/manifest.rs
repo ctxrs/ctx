@@ -2,7 +2,8 @@ use super::*;
 
 pub(super) const STORE_FORMAT: &str = "ctx-flat-f32";
 pub(super) const MANIFEST_ENVELOPE_VERSION: u32 = 1;
-pub(super) const MANIFEST_SCHEMA_VERSION: u32 = 5;
+pub(super) const MANIFEST_SCHEMA_VERSION: u32 = 6;
+pub(super) const PAGED_MANIFEST_SCHEMA_VERSION: u32 = 5;
 pub(super) const INLINE_MANIFEST_SCHEMA_VERSION: u32 = 4;
 pub(super) const SEGMENT_FORMAT_VERSION: u32 = 2;
 pub(super) const HEADER_BYTES: usize = 4_096;
@@ -91,7 +92,7 @@ pub(super) struct SegmentDescriptor {
     pub(super) source_reconciliation_id: String,
     /// A packed base stores several source authorities in one immutable
     /// segment. Empty for the v2.5 per-source layout.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) source_ranges: Vec<SourceRange>,
     pub(super) vectors: ArtifactDescriptor,
     pub(super) metadata: ArtifactDescriptor,
@@ -295,7 +296,10 @@ pub(super) fn read_manifest(path: &Path) -> FlatResult<ManifestEnvelope> {
     let bytes = read_bounded_metadata(path, MAX_MANIFEST_BYTES)?;
     let mut envelope: ManifestEnvelope = serde_json::from_slice(&bytes)
         .map_err(|error| FlatStoreError::Corrupt(format!("invalid manifest JSON: {error}")))?;
-    if envelope.manifest.schema_version == MANIFEST_SCHEMA_VERSION {
+    if matches!(
+        envelope.manifest.schema_version,
+        PAGED_MANIFEST_SCHEMA_VERSION | MANIFEST_SCHEMA_VERSION
+    ) {
         let root = path
             .parent()
             .and_then(Path::parent)

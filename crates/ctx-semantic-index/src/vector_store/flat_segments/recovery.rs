@@ -34,13 +34,17 @@ impl FlatSegmentStore {
     }
 
     pub(crate) fn compact(&self) -> FlatResult<FlatPublishOutcome> {
-        let _transaction = self.lock_transaction()?;
-        self.compact_coordinated()
+        let transaction = self.lock_transaction()?;
+        self.compact_coordinated(&transaction)
     }
 
     /// Compacts while the caller retains `flat_transaction.lock` across a
-    /// larger Flat/control handoff.
-    pub(crate) fn compact_coordinated(&self) -> FlatResult<FlatPublishOutcome> {
+    /// larger Flat/control handoff. The guard is required so this path cannot
+    /// accidentally acquire the transaction lock a second time.
+    pub(super) fn compact_coordinated(
+        &self,
+        _transaction: &FileLock,
+    ) -> FlatResult<FlatPublishOutcome> {
         self.require_writable()?;
         let _guard = self.lock_exclusive()?;
         let Some(current) = self.load_current_locked()? else {
@@ -349,7 +353,7 @@ pub(super) fn write_packed_compacted_segment(
     manifest: &Manifest,
 ) -> FlatResult<StagedSegment> {
     let mut ordered_events = events.to_vec();
-    ordered_events.sort_by_key(|event| event.event_id);
+    ordered_events.sort_by_key(|event| (event.source_identity_digest.clone(), event.event_id));
     let mut ranges = Vec::new();
     let mut mutation_start = 0_u64;
     let mut vector_start = 0_u64;
@@ -386,8 +390,19 @@ pub(super) fn write_packed_compacted_segment(
             .checked_add(u64::from(event.chunk_count))
             .ok_or_else(|| FlatStoreError::Corrupt("packed vector range overflow".to_owned()))?;
     }
+    let mut identity = Sha256::new();
+    identity.update(b"ctx-flat-packed-segment-v1\0");
+    identity.update(generation.to_be_bytes());
+    for event in &ordered_events {
+        identity.update(event.source_identity_digest.as_bytes());
+        identity.update([0]);
+        identity.update(event.event_id.as_bytes());
+    }
     let source = FlatSourceScope {
-        source_identity_digest: PACKED_SOURCE_IDENTITY.to_owned(),
+        source_identity_digest: format!(
+            "{PACKED_SOURCE_IDENTITY_PREFIX}{}",
+            encode_hex(&identity.finalize())
+        ),
         source_reconciliation_id: PACKED_RECONCILIATION_ID.to_owned(),
     };
     write_compacted_segment(

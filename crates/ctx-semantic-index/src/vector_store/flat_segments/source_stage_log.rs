@@ -228,7 +228,18 @@ pub(super) fn write_source_stage_final(
     directory: &Path,
     finalized: &SourceStageFinal,
 ) -> FlatResult<()> {
-    write_stage_json(&directory.join(SOURCE_STAGE_FINAL_FILE), finalized)
+    let path = directory.join(SOURCE_STAGE_FINAL_FILE);
+    let bytes = serde_json::to_vec(finalized)?;
+    let temporary = unique_temporary_path(directory, "source-stage-rewrite");
+    let mut file = create_new_file(&temporary)?;
+    file.write_all(&bytes)
+        .map_err(|source| io_error("write Flat source stage record", &temporary, source))?;
+    file.sync_all()
+        .map_err(|source| io_error("sync Flat source stage record", &temporary, source))?;
+    drop(file);
+    fs::rename(&temporary, &path)
+        .map_err(|source| io_error("replace Flat source stage record", &path, source))?;
+    sync_directory(directory)
 }
 
 #[cfg(test)]

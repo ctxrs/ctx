@@ -18,6 +18,7 @@ struct SourceBaselineCursor {
     pending: Option<FlatActiveEvent>,
     active_events: u64,
     active_chunks: u64,
+    active_event_ids: Vec<Uuid>,
     source: FlatSourceScope,
 }
 struct SourceMutationCursor {
@@ -370,6 +371,11 @@ impl FlatSegmentStore {
             &stage.source,
             &stage.pages,
             receipt_input,
+            if receipt_input.is_none() {
+                Some(cursor.active_event_ids.as_slice())
+            } else {
+                None
+            },
         )?;
         let (published_source, compacted) = if receipt.is_some() {
             compact_staged_source_if_needed(
@@ -745,6 +751,7 @@ impl SourceBaselineCursor {
             pending: None,
             active_events: 0,
             active_chunks: 0,
+            active_event_ids: Vec::new(),
             source,
         })
     }
@@ -844,6 +851,7 @@ impl SourceBaselineCursor {
                 .ok_or_else(|| {
                     FlatStoreError::Corrupt("source active chunk overflow".to_owned())
                 })?;
+            self.active_event_ids.push(mutation.event_id);
             return Ok(Some(FlatActiveEvent {
                 event_id: mutation.event_id,
                 seq: mutation.seq,

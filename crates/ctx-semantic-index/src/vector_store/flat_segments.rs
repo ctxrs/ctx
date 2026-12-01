@@ -52,6 +52,8 @@ use validation::*;
 pub(crate) type FlatResult<T> = std::result::Result<T, FlatStoreError>;
 
 const COMPACT_SEGMENT_THRESHOLD: usize = 16;
+pub(crate) const COMPACT_GLOBAL_SEGMENT_THRESHOLD: usize = 1024;
+pub(crate) const COMPACT_SMALL_SEGMENT_THRESHOLD: usize = 256;
 const PACKED_VECTOR_LIMIT: u64 = 8_192;
 const FLAT_SOURCE_RECEIPT_DOMAIN: &[u8] = b"ctx-flat-source-receipt-v1\0";
 pub(crate) const MODEL_CONTRACT_RESET_PENDING_FILE: &str = "flat-model-contract-reset-pending-v1";
@@ -730,6 +732,19 @@ impl FlatSegmentStore {
         Ok(())
     }
 
+    pub(super) fn with_source_generation_transaction<T>(
+        &self,
+        operation: impl FnOnce(&FileLock) -> FlatResult<T>,
+    ) -> FlatResult<T> {
+        let generation = self.source_generation.lock().map_err(|_| {
+            FlatStoreError::Corrupt("flat source generation lock is poisoned".to_owned())
+        })?;
+        let generation = generation.as_ref().ok_or_else(|| {
+            FlatStoreError::Corrupt("source generation transaction is not active".to_owned())
+        })?;
+        operation(&generation._transaction_lock)
+    }
+
     pub(crate) fn end_source_generation_view(&self) -> FlatResult<()> {
         let mut stage = self.source_stage.lock().map_err(|_| {
             FlatStoreError::Corrupt("flat source stage lock is poisoned".to_owned())
@@ -869,10 +884,6 @@ impl FlatSegmentStore {
             replaced_events: replacements.len(),
             deleted_events: tombstones.len(),
         })
-    }
-
-    pub(crate) fn compact_if_needed_coordinated(&self, _transaction: &FileLock) -> FlatResult<()> {
-        self.compact_if_needed_inner(|| self.compact_coordinated())
     }
 
     #[cfg(test)]

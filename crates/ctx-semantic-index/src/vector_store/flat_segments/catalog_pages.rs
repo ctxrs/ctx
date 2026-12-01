@@ -40,7 +40,10 @@ pub(super) fn is_catalog_page_name(name: &str) -> bool {
 // Schema 5 authenticates immutable page descriptors instead of embedding them.
 pub(super) fn manifest_storage_bytes(manifest: &Manifest) -> FlatResult<Vec<u8>> {
     let mut stored = manifest.clone();
-    if stored.schema_version == MANIFEST_SCHEMA_VERSION {
+    if matches!(
+        stored.schema_version,
+        PAGED_MANIFEST_SCHEMA_VERSION | MANIFEST_SCHEMA_VERSION
+    ) {
         stored.source_snapshots.clear();
         stored.segments.clear();
     }

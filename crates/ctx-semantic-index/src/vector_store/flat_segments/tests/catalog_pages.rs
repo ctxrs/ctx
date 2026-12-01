@@ -52,13 +52,44 @@ fn inline_schema_four_upgrades_without_rewriting_vectors() -> FlatResult<()> {
     assert!(!store.model_contract_reset_pending()?);
     publish(&store, 2)?;
     let upgraded = selected(root)?;
-    assert_eq!(upgraded.envelope.manifest.schema_version, 5);
+    assert_eq!(
+        upgraded.envelope.manifest.schema_version,
+        MANIFEST_SCHEMA_VERSION
+    );
     assert!(!upgraded.envelope.manifest.catalog_pages.is_empty());
     for descriptor in old_segments {
         assert!(upgraded.envelope.manifest.segments.contains(&descriptor));
     }
     assert_eq!(visible_chunks(&old_pin)[0].1, 1);
     assert_eq!(visible_chunks(&store.pin_generation()?.unwrap())[0].1, 2);
+    Ok(())
+}
+
+#[test]
+fn paged_schema_five_store_remains_readable_after_schema_bump() -> FlatResult<()> {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let store = FlatSegmentStore::open(root, contract())?;
+    publish(&store, 1)?;
+    let selected = selected(root)?;
+    let mut legacy = selected.envelope.clone();
+    legacy.manifest.schema_version = PAGED_MANIFEST_SCHEMA_VERSION;
+    legacy.manifest.source_snapshots.clear();
+    legacy.manifest.segments.clear();
+    legacy.manifest_sha256 =
+        encode_hex(Sha256::digest(manifest_storage_bytes(&legacy.manifest)?).as_slice());
+    let path = manifests_directory(root).join(manifest_name(
+        legacy.manifest.generation,
+        &legacy.manifest_sha256,
+    ));
+    fs::write(&path, serde_json::to_vec(&legacy)?)
+        .map_err(|source| io_error("write schema 5 fixture", &path, source))?;
+    fs::remove_file(&selected.path)
+        .map_err(|source| io_error("replace schema 5 fixture", &selected.path, source))?;
+    let reopened = FlatSegmentStore::open_read_only(root, contract())?;
+    assert_eq!(reopened.active_stats()?.active_chunks, 1);
+    let pin = reopened.pin_generation()?.unwrap();
+    assert_eq!(pin.active_chunk_count(), 1);
     Ok(())
 }
 

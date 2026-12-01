@@ -120,6 +120,7 @@ pub(super) fn validate_mutation_payload(
     header: &SegmentHeader,
     kind: SegmentKind,
     generation: u64,
+    packed: bool,
 ) -> FlatResult<Vec<EventMutation>> {
     let count = usize_from_u64(header.record_count, "mutation count")?;
     let mut mutations = Vec::with_capacity(count);
@@ -132,7 +133,7 @@ pub(super) fn validate_mutation_payload(
                 FlatStoreError::Corrupt("mutation payload is shorter than declared".to_owned())
             })?;
         let mutation = decode_mutation_record(record)?;
-        if previous.is_some_and(|value| value >= mutation.event_id) {
+        if !packed && previous.is_some_and(|value| value >= mutation.event_id) {
             return Err(FlatStoreError::Corrupt(format!(
                 "segment generation {generation} mutations are not uniquely sorted"
             )));
@@ -142,6 +143,36 @@ pub(super) fn validate_mutation_payload(
         mutations.push(mutation);
     }
     Ok(mutations)
+}
+
+pub(super) fn validate_packed_mutation_order(
+    descriptor: &SegmentDescriptor,
+    mutations: &[EventMutation],
+) -> FlatResult<()> {
+    if descriptor.source_ranges.is_empty() {
+        return Ok(());
+    }
+    for range in &descriptor.source_ranges {
+        let start = usize_from_u64(range.first_mutation_ordinal, "packed mutation range")?;
+        let end = usize_from_u64(
+            range
+                .first_mutation_ordinal
+                .saturating_add(range.mutation_count),
+            "packed mutation range end",
+        )?;
+        let mut previous = None;
+        for mutation in mutations.get(start..end).ok_or_else(|| {
+            FlatStoreError::Corrupt("packed source range exceeds mutations".to_owned())
+        })? {
+            if previous.is_some_and(|prior| prior >= mutation.event_id) {
+                return Err(FlatStoreError::Corrupt(
+                    "packed source range mutations are not uniquely sorted".to_owned(),
+                ));
+            }
+            previous = Some(mutation.event_id);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn validate_mutation_for_segment(
@@ -291,7 +322,9 @@ pub(super) fn validate_manifest(
         || envelope.envelope_version != MANIFEST_ENVELOPE_VERSION
         || !matches!(
             envelope.manifest.schema_version,
-            INLINE_MANIFEST_SCHEMA_VERSION | MANIFEST_SCHEMA_VERSION
+            INLINE_MANIFEST_SCHEMA_VERSION
+                | PAGED_MANIFEST_SCHEMA_VERSION
+                | MANIFEST_SCHEMA_VERSION
         )
         || (envelope.manifest.schema_version == INLINE_MANIFEST_SCHEMA_VERSION
             && !envelope.manifest.catalog_pages.is_empty())
@@ -343,7 +376,7 @@ pub(super) fn validate_manifest(
                 "manifest source snapshots are invalid".to_owned(),
             ));
         }
-    if let Some(receipt) = &snapshot.receipt {
+        if let Some(receipt) = &snapshot.receipt {
             let accounted_events = receipt
                 .owned_event_count
                 .checked_add(receipt.filtered_event_count);
@@ -396,7 +429,10 @@ fn validate_source_ranges(segment: &SegmentDescriptor) -> FlatResult<()> {
     if segment.source_ranges.is_empty() {
         return Ok(());
     }
-    if segment.source_identity_digest != PACKED_SOURCE_IDENTITY {
+    if !segment
+        .source_identity_digest
+        .starts_with(PACKED_SOURCE_IDENTITY_PREFIX)
+    {
         return Err(FlatStoreError::Corrupt(
             "packed source ranges require a packed segment identity".to_owned(),
         ));

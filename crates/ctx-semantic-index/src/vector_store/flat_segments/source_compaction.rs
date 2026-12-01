@@ -7,6 +7,7 @@ pub(super) fn write_final_source_catalog(
     source: &FlatSourceScope,
     pages: &[SourceStagePage],
     receipt_input: Option<&FlatSourceReceiptInput>,
+    tombstones: Option<&[Uuid]>,
 ) -> FlatResult<(StagedSegment, Option<FlatSourceReceipt>, u64, u64)> {
     let catalog_source = if receipt_input.is_some() {
         source.clone()
@@ -59,13 +60,30 @@ pub(super) fn write_final_source_catalog(
             }
         }
     }
-    let mutation_artifact = mutations.finalize(active_events, MUTATION_RECORD_BYTES as u32, 0)?;
+    if let Some(tombstones) = tombstones {
+        let mut ordered = tombstones.to_vec();
+        ordered.sort_unstable();
+        for event_id in ordered {
+            mutations.write_payload(&encode_mutation_record(EventMutation {
+                event_id,
+                kind: MutationKind::Delete,
+                seq: 0,
+                source_text_hash: FlatSourceHash::from_bytes([0; 32]),
+                stable_identity_hash: [0; 32],
+                vector_generation: 0,
+                first_vector_ordinal: 0,
+                chunk_count: 0,
+            }))?;
+        }
+    }
+    let mutation_count = active_events.saturating_add(tombstones.map_or(0, |ids| ids.len() as u64));
+    let mutation_artifact = mutations.finalize(mutation_count, MUTATION_RECORD_BYTES as u32, 0)?;
     let descriptor = SegmentDescriptor {
         format_version: SEGMENT_FORMAT_VERSION,
         generation,
         kind: SegmentKind::Delta,
         vector_count: 0,
-        mutation_count: active_events,
+        mutation_count,
         source_identity_digest: catalog_source.source_identity_digest.clone(),
         source_reconciliation_id: catalog_source.source_reconciliation_id.clone(),
         source_ranges: Vec::new(),
@@ -158,7 +176,10 @@ pub(super) fn compact_staged_source_if_needed(
         pages,
         active_chunks,
     } = input;
-    let mut vectors = current
+    let source_floor = current
+        .map(|manifest| source_snapshot_generation(manifest, &source.source_identity_digest))
+        .unwrap_or(0);
+    let mut all_vectors = current
         .into_iter()
         .flat_map(|manifest| &manifest.segments)
         .filter(|descriptor| {
@@ -171,14 +192,20 @@ pub(super) fn compact_staged_source_if_needed(
         })
         .cloned()
         .collect::<Vec<_>>();
-    vectors.extend(
-        pages
-            .iter()
-            .filter_map(|page| page.descriptor.as_ref())
-            .filter(|descriptor| descriptor.vector_count != 0)
-            .cloned(),
-    );
-    let stored_chunks = vectors.iter().try_fold(0_u64, |total, descriptor| {
+    let mut vectors = all_vectors
+        .iter()
+        .filter(|descriptor| descriptor.generation >= source_floor)
+        .cloned()
+        .collect::<Vec<_>>();
+    let page_vectors = pages
+        .iter()
+        .filter_map(|page| page.descriptor.as_ref())
+        .filter(|descriptor| descriptor.vector_count != 0)
+        .cloned()
+        .collect::<Vec<_>>();
+    vectors.extend(page_vectors.iter().cloned());
+    all_vectors.extend(page_vectors);
+    let stored_chunks = all_vectors.iter().try_fold(0_u64, |total, descriptor| {
         total
             .checked_add(descriptor.vector_count)
             .ok_or_else(|| FlatStoreError::Corrupt("stored source chunk overflow".to_owned()))

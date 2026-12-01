@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) const UNSCOPED_SOURCE_IDENTITY: &str = "flat-unscoped-source";
 pub(super) const UNSCOPED_RECONCILIATION_ID: &str = "flat-unscoped-reconciliation";
-pub(super) const PACKED_SOURCE_IDENTITY: &str = "flat-packed-sources";
+pub(super) const PACKED_SOURCE_IDENTITY_PREFIX: &str = "flat-packed-";
 pub(super) const PACKED_RECONCILIATION_ID: &str = "flat-packed-reconciliation";
 
 pub(super) fn unscoped_source() -> FlatSourceScope {
@@ -71,7 +71,9 @@ pub(super) fn manifest_source_states(manifest: &Manifest) -> Vec<FlatSourceState
         .collect::<BTreeMap<_, _>>();
     for segment in &manifest.segments {
         if segment.source_identity_digest == UNSCOPED_SOURCE_IDENTITY
-            || segment.source_identity_digest == PACKED_SOURCE_IDENTITY
+            || segment
+                .source_identity_digest
+                .starts_with(PACKED_SOURCE_IDENTITY_PREFIX)
         {
             continue;
         }
@@ -113,14 +115,6 @@ pub(super) fn load_active_events(
         }) {
             continue;
         }
-        let floor = source_filter
-            .map(|source| source_snapshot_generation(manifest, source))
-            .unwrap_or_else(|| {
-                source_snapshot_generation(manifest, &descriptor.source_identity_digest)
-            });
-        if descriptor.generation < floor {
-            continue;
-        }
         let mutations = load_catalog_mutations(root, contract, descriptor)?;
         touched = touched
             .checked_add(u64::try_from(mutations.len()).map_err(|_| {
@@ -132,15 +126,19 @@ pub(super) fn load_active_events(
             if source_filter.is_some_and(|source| event_source != source) {
                 continue;
             }
+            if descriptor.generation < source_snapshot_generation(manifest, &event_source) {
+                continue;
+            }
             match mutation.kind {
                 MutationKind::Delete => {
                     active.remove(&mutation.event_id);
                 }
                 MutationKind::Replace => {
                     validate_event_locator(manifest, descriptor, &mutation, &event_source)?;
-                    if active.get(&mutation.event_id).is_some_and(|prior| {
-                        prior.source_identity_digest != descriptor.source_identity_digest
-                    }) {
+                    if active
+                        .get(&mutation.event_id)
+                        .is_some_and(|prior| prior.source_identity_digest != event_source)
+                    {
                         return Err(FlatStoreError::Corrupt(format!(
                             "event {} is owned by more than one flat source",
                             mutation.event_id
@@ -219,15 +217,19 @@ fn segment_source(descriptor: &SegmentDescriptor, ordinal: usize) -> FlatResult<
             descriptor.source_reconciliation_id.clone(),
         ));
     }
+    let index = descriptor
+        .source_ranges
+        .partition_point(|range| range.first_mutation_ordinal <= ordinal);
     descriptor
         .source_ranges
-        .iter()
-        .find(|range| {
-            ordinal >= range.first_mutation_ordinal
-                && ordinal
-                    < range
-                        .first_mutation_ordinal
-                        .saturating_add(range.mutation_count)
+        .get(index.checked_sub(1).ok_or_else(|| {
+            FlatStoreError::Corrupt("packed mutation has no source range".to_owned())
+        })?)
+        .filter(|range| {
+            ordinal
+                < range
+                    .first_mutation_ordinal
+                    .saturating_add(range.mutation_count)
         })
         .map(|range| {
             (

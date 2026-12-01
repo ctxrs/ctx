@@ -39,7 +39,9 @@ pub(super) fn load_and_validate_segment(
         &mutation_header,
         descriptor.kind,
         descriptor.generation,
+        !descriptor.source_ranges.is_empty(),
     )?;
+    validate_packed_mutation_order(descriptor, &mutations)?;
     validate_metadata_payload(
         &metadata,
         &metadata_header,
@@ -67,7 +69,15 @@ pub(super) fn load_catalog_mutations(
         contract,
     )?;
     let header = decode_header(&mapping)?;
-    validate_mutation_payload(&mapping, &header, descriptor.kind, descriptor.generation)
+    let mutations = validate_mutation_payload(
+        &mapping,
+        &header,
+        descriptor.kind,
+        descriptor.generation,
+        !descriptor.source_ranges.is_empty(),
+    )?;
+    validate_packed_mutation_order(descriptor, &mutations)?;
+    Ok(mutations)
 }
 
 pub(super) fn load_catalog_mutations_in_directory(
@@ -83,7 +93,15 @@ pub(super) fn load_catalog_mutations_in_directory(
         contract,
     )?;
     let header = decode_header(&mapping)?;
-    validate_mutation_payload(&mapping, &header, descriptor.kind, descriptor.generation)
+    let mutations = validate_mutation_payload(
+        &mapping,
+        &header,
+        descriptor.kind,
+        descriptor.generation,
+        !descriptor.source_ranges.is_empty(),
+    )?;
+    validate_packed_mutation_order(descriptor, &mutations)?;
+    Ok(mutations)
 }
 
 pub(super) fn validate_staged_segment(
@@ -130,7 +148,9 @@ pub(super) fn validate_staged_segment_in_directory(
         &mutation_header,
         descriptor.kind,
         descriptor.generation,
+        !descriptor.source_ranges.is_empty(),
     )?;
+    validate_packed_mutation_order(descriptor, &mutations)?;
     validate_metadata_payload(
         &metadata,
         &metadata_header,

@@ -179,7 +179,9 @@ impl FlatSegmentStore {
 
     /// Finishes while the source-generation view retains the transaction lock.
     pub(crate) fn finish_reconciliation_view_coordinated(&self) -> FlatResult<()> {
-        self.finish_reconciliation_view_with(|| self.compact_coordinated())
+        self.with_source_generation_transaction(|transaction| {
+            self.finish_reconciliation_view_with(|| self.compact_coordinated(transaction))
+        })
     }
 
     fn finish_reconciliation_view_with(
@@ -212,13 +214,7 @@ impl FlatSegmentStore {
         receipt_input: Option<FlatSourceReceiptInput>,
     ) -> FlatResult<FlatSourceFinalization> {
         let mut finalization = self.finish_source_staging(receipt_input.as_ref())?;
-        let stats = self.active_stats()?;
-        if stats.segment_count <= COMPACT_SEGMENT_THRESHOLD
-            && stats.active_chunks > 0
-            && stats.stored_chunks > (stats.active_chunks as u64).saturating_mul(2)
-        {
-            let _ = self.compact()?;
-        }
+        self.compact_if_needed()?;
         let selected = select_manifest(&self.root, &self.contract)?.ok_or_else(|| {
             FlatStoreError::Corrupt("source compaction removed the active manifest".to_owned())
         })?;
@@ -248,25 +244,38 @@ impl FlatSegmentStore {
     }
 
     pub(crate) fn compact_if_needed(&self) -> FlatResult<()> {
-        let coordinated = self.source_generation.lock().map_err(|_| {
+        let generation = self.source_generation.lock().map_err(|_| {
             FlatStoreError::Corrupt("flat source generation lock is poisoned".to_owned())
         })?;
-        if coordinated.is_some() {
-            self.compact_if_needed_inner(|| self.compact_coordinated())
-        } else {
-            self.compact_if_needed_inner(|| self.compact())
+        if let Some(generation) = generation.as_ref() {
+            let stats = generation
+                .selected
+                .as_ref()
+                .map(manifest_stats)
+                .unwrap_or_default();
+            return self.compact_if_needed_inner(stats, || {
+                self.compact_coordinated(&generation._transaction_lock)
+            });
         }
+        drop(generation);
+        let stats = self.active_stats()?;
+        self.compact_if_needed_inner(stats, || {
+            let transaction = self.lock_transaction()?;
+            self.compact_coordinated(&transaction)
+        })
     }
 
     pub(crate) fn compact_if_needed_inner(
         &self,
+        stats: FlatActiveStats,
         compact: impl FnOnce() -> FlatResult<FlatPublishOutcome>,
     ) -> FlatResult<()> {
-        let stats = self.active_stats()?;
-        if stats.segment_count >= COMPACT_SEGMENT_THRESHOLD
-            || (stats.active_chunks > 0
-                && stats.stored_chunks > (stats.active_chunks as u64).saturating_mul(2))
-        {
+        let bloat = stats.active_chunks > 0
+            && stats.stored_chunks > (stats.active_chunks as u64).saturating_mul(2);
+        let fragmented = stats.segment_count >= COMPACT_GLOBAL_SEGMENT_THRESHOLD
+            && stats.stored_chunks <= stats.active_chunks as u64
+            && stats.segment_count >= COMPACT_SMALL_SEGMENT_THRESHOLD;
+        if bloat || fragmented {
             let _ = compact()?;
         }
         Ok(())
