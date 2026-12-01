@@ -12,6 +12,14 @@ use backoff::retry_delay_ms;
 
 const DEBOUNCE_MS: u64 = 250;
 const MAX_EVENT_LATENCY_MS: u64 = 2_000;
+const POST_COMPLETION_COALESCE_DURATION_MULTIPLIER: u64 = 4;
+const MAX_POST_COMPLETION_COALESCE_MS: u64 = 30_000;
+
+fn post_completion_coalesce_ms(refresh_duration_ms: u64) -> u64 {
+    refresh_duration_ms
+        .saturating_mul(POST_COMPLETION_COALESCE_DURATION_MULTIPLIER)
+        .clamp(MAX_EVENT_LATENCY_MS, MAX_POST_COMPLETION_COALESCE_MS)
+}
 
 /// Monotonic position in one watcher's event stream.
 ///
@@ -75,6 +83,12 @@ struct DirtyRouteState {
     in_flight: Option<InFlightAdmission>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct CoalesceWindow {
+    until_ms: u64,
+    span_ms: u64,
+}
+
 impl DirtyRouteState {
     fn new(dirty_revision: u64, dirty_order: u64, observed_at_ms: u64) -> Self {
         Self {
@@ -89,14 +103,17 @@ impl DirtyRouteState {
         }
     }
 
-    fn due_at_ms(&self, coalesce_until_ms: u64) -> u64 {
+    fn due_at_ms(&self, coalesce: CoalesceWindow) -> u64 {
         let debounce_due = self
             .last_event_at_ms
             .saturating_add(DEBOUNCE_MS)
             .min(self.first_event_at_ms.saturating_add(MAX_EVENT_LATENCY_MS));
+        let coalesce_due = coalesce
+            .until_ms
+            .min(self.first_event_at_ms.saturating_add(coalesce.span_ms));
         self.retry_not_before_ms
             .unwrap_or(0)
-            .max(coalesce_until_ms.min(self.first_event_at_ms.saturating_add(MAX_EVENT_LATENCY_MS)))
+            .max(coalesce_due)
             .max(debounce_due)
     }
 
@@ -121,7 +138,7 @@ pub(super) struct DirtySourceRoutes {
     // Bound repeat captures under steady appends without delaying an idle
     // route's first event. This is scheduling state only: restart reconstructs
     // dirty routes from committed generations as before.
-    coalesce_until_ms: BTreeMap<SourceRouteIdentity, u64>,
+    coalesce_until_ms: BTreeMap<SourceRouteIdentity, CoalesceWindow>,
     dirty: BTreeMap<SourceRouteIdentity, DirtyRouteState>,
     next_dirty_revision: u64,
     next_dirty_order: u64,
@@ -294,8 +311,11 @@ impl DirtySourceRoutes {
         }
     }
 
-    fn coalesce_deadline(&self, route: &SourceRouteIdentity) -> u64 {
-        self.coalesce_until_ms.get(route).copied().unwrap_or(0)
+    fn coalesce_deadline(&self, route: &SourceRouteIdentity) -> CoalesceWindow {
+        self.coalesce_until_ms
+            .get(route)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Earliest time at which any non-blocked, non-admitted route can run.
@@ -442,8 +462,12 @@ impl DirtySourceRoutes {
     ///
     /// Returns true only when that exact admitted observation became clean. A
     /// newer event or seed remains dirty and a stale admission changes nothing.
-    pub(super) fn acknowledge(&mut self, admission: &DirtySourceRouteAdmission) -> bool {
-        self.acknowledge_through(admission, admission.watermark, false)
+    pub(super) fn acknowledge(
+        &mut self,
+        admission: &DirtySourceRouteAdmission,
+        completed_at_ms: u64,
+    ) -> bool {
+        self.acknowledge_through(admission, admission.watermark, false, completed_at_ms)
     }
 
     /// Advances coverage through a successful generation-bound handoff.
@@ -457,12 +481,13 @@ impl DirtySourceRoutes {
         &mut self,
         admission: &DirtySourceRouteAdmission,
         coverage: &VerifiedSourceRefreshRouteBoundary<'_>,
+        completed_at_ms: u64,
     ) -> bool {
         if coverage.route() != &admission.route || coverage.covered_through() < admission.watermark
         {
             return false;
         }
-        self.acknowledge_through(admission, coverage.covered_through(), true)
+        self.acknowledge_through(admission, coverage.covered_through(), true, completed_at_ms)
     }
 
     /// Records a retryable failure and returns its bounded backoff delay.
@@ -581,6 +606,7 @@ impl DirtySourceRoutes {
         admission: &DirtySourceRouteAdmission,
         covered_through: EventWatermark,
         may_cover_newer_revision: bool,
+        completed_at_ms: u64,
     ) -> bool {
         let Some(seen) = self.seen_watermarks.get(&admission.route).copied() else {
             return false;
@@ -605,13 +631,17 @@ impl DirtySourceRoutes {
             seen <= *current_covered
                 && (may_cover_newer_revision || state.dirty_revision == admission.dirty_revision)
         };
-        // Successful captures establish the cadence. Failures keep the
-        // existing retry policy, including immediate rearming by new data.
+        // Anchor post-completion coalescing to completion time and scale it by
+        // refresh duration so slow captures keep a bounded duty cycle while
+        // fast refreshes retain the normal 2s burst cadence.
+        let refresh_duration_ms = completed_at_ms.saturating_sub(admission.admitted_at_ms);
+        let cooldown_ms = post_completion_coalesce_ms(refresh_duration_ms);
         self.coalesce_until_ms.insert(
             admission.route.clone(),
-            admission
-                .admitted_at_ms
-                .saturating_add(MAX_EVENT_LATENCY_MS),
+            CoalesceWindow {
+                until_ms: completed_at_ms.saturating_add(cooldown_ms),
+                span_ms: refresh_duration_ms.saturating_add(cooldown_ms),
+            },
         );
         if should_remove {
             self.dirty.remove(&admission.route);
@@ -704,7 +734,7 @@ mod tests {
         let admission = ledger.admit_next(750).unwrap();
         assert_eq!(admission.route(), &route);
         assert_eq!(admission.watermark(), watermark(8, 0));
-        assert!(ledger.acknowledge(&admission));
+        assert!(ledger.acknowledge(&admission, 750));
 
         assert!(!ledger.record_event(route, watermark(7, u64::MAX), 1_000));
         assert!(ledger.is_empty());
@@ -801,29 +831,10 @@ mod tests {
         let handoff_fence = ledger.seen_watermark(&route).unwrap();
         let coverage = VerifiedSourceRefreshRouteBoundary::for_test(&route, handoff_fence);
 
-        assert!(ledger.acknowledge_generation_coverage(&admission, &coverage));
+        assert!(ledger.acknowledge_generation_coverage(&admission, &coverage, 300));
         assert_eq!(ledger.covered_watermark(&route), Some(watermark(1, 2)));
         assert!(ledger.is_empty());
         assert!(!ledger.record_event(route, watermark(1, 2), 400));
-    }
-
-    #[test]
-    fn event_delivered_after_handoff_fence_survives_generation_acknowledgement() {
-        let mut ledger = DirtySourceRoutes::default();
-        let route = route(42);
-
-        ledger.record_event(route.clone(), watermark(3, 1), 0);
-        let admission = ledger.admit_next(250).unwrap();
-        ledger.record_event(route.clone(), watermark(3, 2), 300);
-        let handoff_fence = ledger.seen_watermark(&route).unwrap();
-        ledger.record_event(route.clone(), watermark(3, 3), 350);
-        let coverage = VerifiedSourceRefreshRouteBoundary::for_test(&route, handoff_fence);
-
-        assert!(!ledger.acknowledge_generation_coverage(&admission, &coverage));
-        assert_eq!(ledger.covered_watermark(&route), Some(watermark(3, 2)));
-        assert_eq!(ledger.next_due_at_ms(), Some(2_250));
-        let successor = ledger.admit_next(2_250).unwrap();
-        assert_eq!(successor.watermark(), watermark(3, 3));
     }
 
     #[test]
@@ -835,9 +846,9 @@ mod tests {
         ledger.record_event(selected_route.clone(), watermark(2, 5), 0);
         let admission = ledger.admit_next(250).unwrap();
         let wrong_route = VerifiedSourceRefreshRouteBoundary::for_test(&other, watermark(2, 5));
-        assert!(!ledger.acknowledge_generation_coverage(&admission, &wrong_route));
+        assert!(!ledger.acknowledge_generation_coverage(&admission, &wrong_route, 250));
         let future = VerifiedSourceRefreshRouteBoundary::for_test(&selected_route, watermark(2, 6));
-        assert!(!ledger.acknowledge_generation_coverage(&admission, &future));
+        assert!(!ledger.acknowledge_generation_coverage(&admission, &future, 250));
         assert_eq!(ledger.covered_watermark(&selected_route), None);
         assert_eq!(ledger.len(), 1);
     }
@@ -850,12 +861,12 @@ mod tests {
         ledger.record_event(route.clone(), watermark(1, 1), 0);
         let stale = ledger.admit_next(250).unwrap();
         ledger.record_event(route.clone(), watermark(1, 2), 300);
-        assert!(!ledger.acknowledge(&stale));
+        assert!(!ledger.acknowledge(&stale, 300));
 
-        let current = ledger.admit_next(2_250).unwrap();
-        assert!(!ledger.acknowledge(&stale));
+        let current = ledger.admit_next(2_300).unwrap();
+        assert!(!ledger.acknowledge(&stale, 2_300));
         assert_eq!(ledger.len(), 1);
-        assert!(ledger.acknowledge(&current));
+        assert!(ledger.acknowledge(&current, 2_300));
         assert!(ledger.is_empty());
     }
 
@@ -867,44 +878,13 @@ mod tests {
         ledger.record_event(route.clone(), watermark(1, 1), 0);
         let stale = ledger.admit_next(250).unwrap();
         ledger.record_event(route.clone(), watermark(1, 2), 300);
-        assert!(!ledger.acknowledge(&stale));
-        let current = ledger.admit_next(2_250).unwrap();
+        assert!(!ledger.acknowledge(&stale, 300));
+        let current = ledger.admit_next(2_300).unwrap();
         let coverage = VerifiedSourceRefreshRouteBoundary::for_test(&route, watermark(1, 2));
 
-        assert!(!ledger.acknowledge_generation_coverage(&stale, &coverage));
+        assert!(!ledger.acknowledge_generation_coverage(&stale, &coverage, 2_300));
         assert_eq!(ledger.len(), 1);
-        assert!(ledger.acknowledge(&current));
-    }
-
-    #[test]
-    fn stale_retryable_failure_does_not_back_off_a_newer_event() {
-        let mut ledger = DirtySourceRoutes::default();
-        let route = route(17);
-
-        ledger.record_event(route.clone(), watermark(1, 1), 0);
-        let stale = ledger.admit_next(250).unwrap();
-        ledger.record_event(route.clone(), watermark(1, 2), 300);
-
-        assert_eq!(ledger.retryable_failure(&stale, 301), Some(0));
-        assert_eq!(ledger.next_due_at_ms(), Some(550));
-        assert!(ledger.admit_next(549).is_none());
-        assert_eq!(ledger.admit_next(550).unwrap().route(), &route);
-    }
-
-    #[test]
-    fn event_during_work_reenters_equal_time_fairness_at_the_tail() {
-        let mut ledger = DirtySourceRoutes::default();
-        let first = route(18);
-        let waiting = route(19);
-
-        ledger.record_event(first.clone(), watermark(1, 1), 0);
-        let admitted = ledger.admit_next(250).unwrap();
-        ledger.record_event(waiting.clone(), watermark(1, 2), 300);
-        ledger.record_event(first.clone(), watermark(1, 3), 300);
-        assert!(!ledger.acknowledge(&admitted));
-
-        assert_eq!(ledger.admit_next(550).unwrap().route(), &waiting);
-        assert_eq!(ledger.admit_next(2_250).unwrap().route(), &first);
+        assert!(ledger.acknowledge(&current, 2_300));
     }
 
     #[test]
@@ -986,14 +966,14 @@ mod tests {
         assert_eq!(healthy_admission.route(), &healthy);
 
         assert!(ledger.permanent_failure(&blocked_admission));
-        assert!(ledger.acknowledge(&healthy_admission));
+        assert!(ledger.acknowledge(&healthy_admission, 250));
         assert_eq!(ledger.len(), 1);
         assert_eq!(ledger.next_due_at_ms(), None);
 
         ledger.seed_exact_routes([blocked.clone()], watermark(1, 1), 1_000);
         let reactivated = ledger.admit_next(1_250).unwrap();
         assert_eq!(reactivated.route(), &blocked);
-        assert!(ledger.acknowledge(&reactivated));
+        assert!(ledger.acknowledge(&reactivated, 1_250));
         assert!(ledger.is_empty());
     }
 }

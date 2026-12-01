@@ -390,8 +390,8 @@ impl CoreRefreshEngine {
                 let acknowledged = match verified_boundary.as_ref() {
                     Some((boundary, _)) => state
                         .dirty_routes
-                        .acknowledge_generation_coverage(&admission, boundary),
-                    None => state.dirty_routes.acknowledge(&admission),
+                        .acknowledge_generation_coverage(&admission, boundary, now_ms),
+                    None => state.dirty_routes.acknowledge(&admission, now_ms),
                 };
                 if acknowledged {
                     state.route_retry_intents.remove(admission.route());
