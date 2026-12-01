@@ -426,6 +426,8 @@ fn committed_pointers_require_bounded_owned_paths_and_original_revision_proof() 
     ] {
         commit(kind, revision, digest);
         assert!(export_data_root(&root, &output, identity(), &Selection::default()).is_err());
+        let all = ctx_history_index::CoreEventRangeSelection::all(Default::default()).unwrap();
+        assert!(plan_export(&root, identity(), &Selection::default(), &all).is_err());
         assert!(!output.exists());
     }
     commit(

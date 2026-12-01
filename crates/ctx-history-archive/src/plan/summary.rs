@@ -44,6 +44,10 @@ pub struct ExportPreview {
     pub conversations: Vec<ConversationPreview>,
     pub conversations_truncated: bool,
     pub next_after: Option<String>,
+    #[serde(skip)]
+    pub preview_limit: usize,
+    #[serde(skip)]
+    pub preview_after: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

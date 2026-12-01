@@ -201,6 +201,18 @@ fn preview_text(preview: &ExportPreview, context: &RenderContext) -> String {
         field("Until (exclusive)", &timestamp(Some(until), context));
     }
     field("Conversations", &preview.selected_conversations.to_string());
+    field("Member bytes", &preview.member_bytes.to_string());
+    field(
+        "Preview page",
+        &format!(
+            "limit {}; after {}",
+            preview.preview_limit,
+            preview.preview_after.as_deref().unwrap_or("start")
+        ),
+    );
+    if let Some(next_after) = &preview.next_after {
+        field("Next after", next_after);
+    }
     field(
         "Scope",
         "Counts describe local conversations before identical original members coalesce on export.",
@@ -231,6 +243,9 @@ fn preview_text(preview: &ExportPreview, context: &RenderContext) -> String {
             &[
                 Field::new("Conversation", &conversation.ctx_session_id)
                     .with_value_token(Token::Reference),
+                Field::new("Core session", &conversation.core_session_digest),
+                Field::new("Core source", &conversation.core_source_digest),
+                Field::new("Member bytes", &conversation.member_bytes.to_string()),
                 Field::new("Provider", &conversation.provider),
                 Field::new(
                     "Provider session",
@@ -281,7 +296,13 @@ fn preview_text(preview: &ExportPreview, context: &RenderContext) -> String {
         ));
     }
     if preview.conversations_truncated {
-        document.append(fields(context, &[Field::new("Display", "First 100 conversations shown. Selection is complete; export includes every selected conversation.")]));
+        document.append(fields(
+            context,
+            &[Field::new(
+                "Display",
+                "This page is truncated. Selection is complete; export includes every selected conversation.",
+            )],
+        ));
     }
     document.render_plain()
 }
@@ -391,6 +412,8 @@ mod tests {
             }],
             conversations_truncated: true,
             next_after: Some("a".repeat(64)),
+            preview_limit: 100,
+            preview_after: None,
         };
         for width in [32, 48, 80, 120] {
             let context = RenderContext::for_test(

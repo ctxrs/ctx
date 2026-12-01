@@ -200,9 +200,11 @@ pub fn plan_export_with_control_and_pagination(
         conversations: Vec::new(),
         conversations_truncated: false,
         next_after: None,
+        preview_limit: limit,
+        preview_after: after.map(str::to_owned),
     };
     let mut all_conversations = Vec::new();
-    let mut aggregate_members = BTreeSet::new();
+    let mut aggregate_members = BTreeSet::<(String, String)>::new();
     {
         let mut sessions =
             db.prepare("SELECT stable,matches FROM selected_sessions ORDER BY id")?;
@@ -250,7 +252,7 @@ pub fn plan_export_with_control_and_pagination(
                     )
                     })?;
                 conversation.member_bytes = member.bytes;
-                if aggregate_members.insert(member.path.clone()) {
+                if aggregate_members.insert((member.path.clone(), member.sha256.clone())) {
                     preview.member_bytes = preview
                         .member_bytes
                         .checked_add(member.bytes)
@@ -300,6 +302,7 @@ pub fn plan_export_with_control_and_pagination(
 #[derive(Clone)]
 struct OriginalMemberInfo {
     path: String,
+    sha256: String,
     bytes: u64,
 }
 
@@ -312,7 +315,7 @@ fn original_member_bytes(
     if !archive_owned {
         return Ok(bytes);
     }
-    let mut requested = BTreeMap::<String, Vec<(SourceKey, String)>>::new();
+    let mut requested = BTreeMap::<String, Vec<(SourceKey, String, [u8; 32])>>::new();
     for certificate in &index.try_manifest()?.sources {
         if certificate.observation().source().source_format() != "ctx_archive_v1" {
             return Err(invalid(
@@ -329,27 +332,44 @@ fn original_member_bytes(
         {
             return Err(invalid("invalid committed original-member reference"));
         }
-        requested
-            .entry(owned.snapshot)
-            .or_default()
-            .push((certificate.observation().source().clone(), owned.member));
+        requested.entry(owned.snapshot).or_default().push((
+            certificate.observation().source().clone(),
+            owned.member,
+            *certificate.content_digest(),
+        ));
     }
     for (snapshot, references) in requested {
         let archive = root.join("archives").join(&snapshot);
+        let manifest = crate::io::read_manifest(&archive)?;
+        if manifest.snapshot_id()? != snapshot {
+            return Err(invalid(
+                "owned archive manifest differs from committed snapshot",
+            ));
+        }
+        let requested_paths = references
+            .iter()
+            .map(|(_, path, _)| path.as_str())
+            .collect::<BTreeSet<_>>();
         let mut found = BTreeMap::<String, SessionMember>::new();
         crate::io::visit_members(&archive, |member| {
-            if references.iter().any(|(_, path)| path == &member.path) {
+            if requested_paths.contains(member.path.as_str()) {
                 found.insert(member.path.clone(), member);
             }
             Ok(())
         })?;
-        for (source, path) in references {
+        for (source, path, content_digest) in references {
             let member = found
                 .get(&path)
                 .ok_or_else(|| invalid("committed archive member is missing from inventory"))?;
+            if member.sha256 != hex(&content_digest) {
+                return Err(invalid(
+                    "committed archive member differs from its certificate",
+                ));
+            }
             let mapped_session = crate::restore::session_for_source(&source, member.session_id)?;
             let info = OriginalMemberInfo {
                 path: path.clone(),
+                sha256: member.sha256.clone(),
                 bytes: member.bytes,
             };
             let key = (hex(&source.identity().digest()), mapped_session.digest());
