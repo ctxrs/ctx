@@ -1343,3 +1343,17 @@ fn removed_public_commands_are_rejected() {
         );
     }
 }
+
+#[test]
+fn archive_prune_help_exposes_apply() {
+    let temp = tempdir();
+    let output = ctx(&temp)
+        .args(["archive", "prune", "--help"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let help = String::from_utf8(output).unwrap();
+    assert!(help.contains("--apply"), "{help}");
+}

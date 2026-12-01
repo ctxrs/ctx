@@ -176,9 +176,23 @@ pub fn prune(root: &Path, apply: bool) -> Result<PruneReceipt> {
     for entry in fs::read_dir(lexical.join(INDEX_GENERATIONS_DIRECTORY))? {
         let entry = entry?;
         let name = entry.file_name();
-        let Some(name) = name.to_str().filter(|name| name.starts_with("generation-")) else {
-            return Err(invalid("unrecognized lexical generation directory"));
+        let Some(name) = name.to_str() else {
+            continue;
         };
+        // The index-generation crate owns this directory and deliberately
+        // ignores non-generation siblings such as staging and lock files.
+        // Only its exact generation-directory shape participates in
+        // reclamation.
+        let Some(suffix) = name.strip_prefix("generation-") else {
+            continue;
+        };
+        if suffix.len() != 32
+            || !suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            continue;
+        }
         if !entry.file_type()?.is_dir() {
             return Err(invalid("lexical generation is not an owned directory"));
         }
@@ -206,6 +220,10 @@ pub fn prune(root: &Path, apply: bool) -> Result<PruneReceipt> {
     let archives = root.join("archives");
     let mut candidates = Vec::new();
     let mut receipt = PruneReceipt::default();
+    let staged = archives.join(PRUNE_DIRECTORY);
+    if staged.try_exists()? {
+        count_staged(&staged, &mut receipt)?;
+    }
     for entry in fs::read_dir(&archives)? {
         let entry = entry?;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -246,22 +264,34 @@ pub fn prune(root: &Path, apply: bool) -> Result<PruneReceipt> {
             candidates.push((name, path));
         }
     }
-    if apply {
-        let staged = archives.join(PRUNE_DIRECTORY);
-        if !candidates.is_empty() || staged.try_exists()? {
-            ensure_private_directory(&staged)?;
-            sweep(&staged, &mut receipt)?;
-            for (name, path) in candidates {
-                fs::rename(path, staged.join(name))?;
-                sync_directory(&archives)?;
-                sync_directory(&staged)?;
-            }
-            sweep(&staged, &mut receipt)?;
-            fs::remove_dir(&staged)?;
+    if apply && (!candidates.is_empty() || staged.try_exists()?) {
+        ensure_private_directory(&staged)?;
+        sweep(&staged, &mut receipt)?;
+        for (name, path) in candidates {
+            fs::rename(path, staged.join(name))?;
             sync_directory(&archives)?;
+            sync_directory(&staged)?;
         }
+        sweep(&staged, &mut receipt)?;
+        fs::remove_dir(&staged)?;
+        sync_directory(&archives)?;
     }
     Ok(receipt)
+}
+
+fn count_staged(staged: &Path, receipt: &mut PruneReceipt) -> Result<()> {
+    if !staged.is_dir() {
+        return Err(invalid("invalid staged archive pruning payload"));
+    }
+    for entry in fs::read_dir(staged)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || !entry.file_name().to_str().is_some_and(is_digest) {
+            return Err(invalid("invalid staged archive pruning payload"));
+        }
+        checked_add(&mut receipt.eligible_snapshots, 1)?;
+        checked_add(&mut receipt.eligible_bytes, snapshot_bytes(&entry.path())?)?;
+    }
+    Ok(())
 }
 
 fn sweep(staged: &Path, receipt: &mut PruneReceipt) -> Result<()> {

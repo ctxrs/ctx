@@ -116,6 +116,9 @@ fn an_interrupted_staged_prune_resumes_without_changing_the_active_export() {
     let pending = staged.join(&old.snapshot_id);
     fs::rename(archives.join(&old.snapshot_id), &pending).unwrap();
     fs::remove_file(pending.join("inventory.jsonl")).unwrap();
+    let staged_preview = prune(&root, false).unwrap();
+    assert_eq!(staged_preview.eligible_snapshots, 1);
+    assert!(staged_preview.eligible_bytes > 0);
     assert_eq!(prune(&root, true).unwrap().reclaimed_snapshots, 1);
     assert!(!staged.exists());
     let exported = temp.path().join("reexport");
