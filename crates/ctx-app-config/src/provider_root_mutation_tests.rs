@@ -128,6 +128,47 @@ fn provider_root_mutation_rejects_a_second_name_for_the_same_physical_root() {
 }
 
 #[test]
+fn provider_root_mutation_rejects_claude_home_and_projects_child_pair() {
+    let data_root = tempfile::tempdir().unwrap();
+    let provider_parent = tempfile::tempdir().unwrap();
+    let claude_home = provider_parent.path().join(".claude");
+    let claude_projects = claude_home.join("projects");
+    fs::create_dir_all(&claude_projects).unwrap();
+
+    add_claude_root(data_root.path(), "home", &claude_home, None, false).unwrap();
+    let config_path = data_root.path().join(CONFIG_FILE);
+    let before = fs::read(&config_path).unwrap();
+    let error = format!(
+        "{:#}",
+        add_claude_root(data_root.path(), "projects", &claude_projects, None, false).unwrap_err()
+    );
+    assert!(error.contains("same physical root as `home`"), "{error}");
+    assert_eq!(fs::read(&config_path).unwrap(), before);
+
+    // Reverse order: adding the projects child first and then its Claude home.
+    let reverse_data_root = tempfile::tempdir().unwrap();
+    add_claude_root(
+        reverse_data_root.path(),
+        "projects",
+        &claude_projects,
+        None,
+        false,
+    )
+    .unwrap();
+    let reverse_config_path = reverse_data_root.path().join(CONFIG_FILE);
+    let reverse_before = fs::read(&reverse_config_path).unwrap();
+    let reverse_error = format!(
+        "{:#}",
+        add_claude_root(reverse_data_root.path(), "home", &claude_home, None, false).unwrap_err()
+    );
+    assert!(
+        reverse_error.contains("same physical root as `projects`"),
+        "{reverse_error}"
+    );
+    assert_eq!(fs::read(&reverse_config_path).unwrap(), reverse_before);
+}
+
+#[test]
 fn provider_root_replace_adds_an_absent_name_and_remove_rejects_a_missing_name() {
     let data_root = tempfile::tempdir().unwrap();
     let provider_root = tempfile::tempdir().unwrap();

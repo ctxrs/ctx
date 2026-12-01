@@ -1205,6 +1205,37 @@ group = "work"
 }
 
 #[test]
+fn config_load_rejects_claude_home_and_projects_child_pair() {
+    let temp = tempfile::tempdir().unwrap();
+    let provider_parent = tempfile::tempdir().unwrap();
+    let claude_home = provider_parent.path().join(".claude");
+    let claude_projects = claude_home.join("projects");
+    fs::create_dir_all(&claude_projects).unwrap();
+    fs::write(
+        temp.path().join(CONFIG_FILE),
+        format!(
+            r#"[sources.roots.claude-home]
+provider = "claude"
+path = {:?}
+
+[sources.roots.claude-projects]
+provider = "claude"
+path = {:?}
+"#,
+            claude_home.display().to_string(),
+            claude_projects.display().to_string(),
+        ),
+    )
+    .unwrap();
+
+    let error = format!("{:#}", AppConfig::load(temp.path()).unwrap_err());
+    assert!(
+        error.contains("select the same claude history root"),
+        "{error}"
+    );
+}
+
+#[test]
 fn hand_edited_provider_roots_accept_the_cli_provider_vocabulary() {
     use ctx_history_capture_model::ProviderRootKind;
     use ctx_history_source_discovery::{configured_root_capabilities, ConfiguredRootPathKind};
