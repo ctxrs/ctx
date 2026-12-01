@@ -45,22 +45,20 @@ pub(crate) fn bind_test_ctx_binary(temp: &TempDir) -> PathBuf {
 }
 
 pub(crate) fn ctx(temp: &TempDir) -> Command {
-    let persistent_daemon_test = temp
+    let copied = temp
         .path()
         .join(PERSISTENT_DAEMON_TEST_ROOT_MARKER)
-        .is_file();
-    let bound_test_binary = temp
-        .path()
-        .join(BOUND_CTX_BINARY_TEST_ROOT_MARKER)
-        .is_file();
-    let binary = if persistent_daemon_test || bound_test_binary {
+        .is_file()
+        || temp
+            .path()
+            .join(BOUND_CTX_BINARY_TEST_ROOT_MARKER)
+            .is_file();
+    let binary = if copied {
         copied_ctx_binary(temp)
     } else {
         ctx_binary()
     };
-    let mut command = Command::new(binary);
-    apply_hermetic_env(&mut command, temp);
-    command
+    ctx_from_binary(temp, &binary)
 }
 
 pub(crate) fn data_root(temp: &TempDir) -> PathBuf {
@@ -68,12 +66,13 @@ pub(crate) fn data_root(temp: &TempDir) -> PathBuf {
 }
 
 fn ctx_binary() -> PathBuf {
-    let program = PathBuf::from(Command::cargo_bin("ctx").unwrap().get_program());
-    if program.is_absolute() {
-        program
-    } else {
-        std::env::current_dir().unwrap().join(program)
+    #[cfg(not(ctx_cli_bazel_test))]
+    if std::env::var_os("CARGO_BIN_EXE_ctx").is_none() {
+        eprintln!("skipping Bazel-owned CLI contract: CARGO_BIN_EXE_ctx is unset");
+        std::process::exit(0);
     }
+    let program = PathBuf::from(Command::cargo_bin("ctx").unwrap().get_program());
+    std::env::current_dir().unwrap().join(program)
 }
 
 pub(crate) fn ctx_from_binary(temp: &TempDir, binary: &Path) -> Command {
