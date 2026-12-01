@@ -89,9 +89,24 @@ pub(super) struct SegmentDescriptor {
     pub(super) source_identity_digest: String,
     #[serde(default)]
     pub(super) source_reconciliation_id: String,
+    /// A packed base stores several source authorities in one immutable
+    /// segment. Empty for the v2.5 per-source layout.
+    #[serde(default)]
+    pub(super) source_ranges: Vec<SourceRange>,
     pub(super) vectors: ArtifactDescriptor,
     pub(super) metadata: ArtifactDescriptor,
     pub(super) mutations: ArtifactDescriptor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SourceRange {
+    pub(super) source_identity_digest: String,
+    pub(super) source_reconciliation_id: String,
+    pub(super) first_mutation_ordinal: u64,
+    pub(super) mutation_count: u64,
+    pub(super) first_vector_ordinal: u64,
+    pub(super) vector_count: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

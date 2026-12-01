@@ -2,6 +2,8 @@ use super::*;
 
 pub(super) const UNSCOPED_SOURCE_IDENTITY: &str = "flat-unscoped-source";
 pub(super) const UNSCOPED_RECONCILIATION_ID: &str = "flat-unscoped-reconciliation";
+pub(super) const PACKED_SOURCE_IDENTITY: &str = "flat-packed-sources";
+pub(super) const PACKED_RECONCILIATION_ID: &str = "flat-packed-reconciliation";
 
 pub(super) fn unscoped_source() -> FlatSourceScope {
     FlatSourceScope {
@@ -16,29 +18,6 @@ pub(super) fn source_snapshot_generation(manifest: &Manifest, source: &str) -> u
         .binary_search_by(|snapshot| snapshot.source_identity_digest.as_str().cmp(source))
         .ok()
         .map_or(0, |index| manifest.source_snapshots[index].generation)
-}
-
-pub(super) fn set_source_snapshot(
-    manifest: &mut Manifest,
-    source_identity_digest: &str,
-    generation: u64,
-) {
-    match manifest.source_snapshots.binary_search_by(|snapshot| {
-        snapshot
-            .source_identity_digest
-            .as_str()
-            .cmp(source_identity_digest)
-    }) {
-        Ok(index) => manifest.source_snapshots[index].generation = generation,
-        Err(index) => manifest.source_snapshots.insert(
-            index,
-            SourceSnapshot {
-                source_identity_digest: source_identity_digest.to_owned(),
-                generation,
-                receipt: None,
-            },
-        ),
-    }
 }
 
 pub(super) fn set_source_snapshot_receipt(
@@ -91,7 +70,9 @@ pub(super) fn manifest_source_states(manifest: &Manifest) -> Vec<FlatSourceState
         })
         .collect::<BTreeMap<_, _>>();
     for segment in &manifest.segments {
-        if segment.source_identity_digest == UNSCOPED_SOURCE_IDENTITY {
+        if segment.source_identity_digest == UNSCOPED_SOURCE_IDENTITY
+            || segment.source_identity_digest == PACKED_SOURCE_IDENTITY
+        {
             continue;
         }
         match states.entry(segment.source_identity_digest.clone()) {
@@ -123,10 +104,20 @@ pub(super) fn load_active_events(
     let mut active = BTreeMap::<Uuid, FlatActiveEvent>::new();
     let mut touched = 0_u64;
     for descriptor in &manifest.segments {
-        if source_filter.is_some_and(|source| descriptor.source_identity_digest != source) {
+        if source_filter.is_some_and(|source| {
+            descriptor.source_identity_digest != source
+                && !descriptor
+                    .source_ranges
+                    .iter()
+                    .any(|range| range.source_identity_digest == source)
+        }) {
             continue;
         }
-        let floor = source_snapshot_generation(manifest, &descriptor.source_identity_digest);
+        let floor = source_filter
+            .map(|source| source_snapshot_generation(manifest, source))
+            .unwrap_or_else(|| {
+                source_snapshot_generation(manifest, &descriptor.source_identity_digest)
+            });
         if descriptor.generation < floor {
             continue;
         }
@@ -136,13 +127,17 @@ pub(super) fn load_active_events(
                 FlatStoreError::Corrupt("catalog mutation count does not fit u64".to_owned())
             })?)
             .ok_or_else(|| FlatStoreError::Corrupt("catalog touch count overflow".to_owned()))?;
-        for mutation in mutations {
+        for (ordinal, mutation) in mutations.into_iter().enumerate() {
+            let (event_source, event_reconciliation) = segment_source(descriptor, ordinal)?;
+            if source_filter.is_some_and(|source| event_source != source) {
+                continue;
+            }
             match mutation.kind {
                 MutationKind::Delete => {
                     active.remove(&mutation.event_id);
                 }
                 MutationKind::Replace => {
-                    validate_event_locator(manifest, descriptor, &mutation)?;
+                    validate_event_locator(manifest, descriptor, &mutation, &event_source)?;
                     if active.get(&mutation.event_id).is_some_and(|prior| {
                         prior.source_identity_digest != descriptor.source_identity_digest
                     }) {
@@ -158,8 +153,8 @@ pub(super) fn load_active_events(
                             seq: mutation.seq,
                             source_text_hash: mutation.source_text_hash,
                             chunk_count: mutation.chunk_count,
-                            source_identity_digest: descriptor.source_identity_digest.clone(),
-                            source_reconciliation_id: descriptor.source_reconciliation_id.clone(),
+                            source_identity_digest: event_source,
+                            source_reconciliation_id: event_reconciliation,
                             stable_identity_hash: mutation.stable_identity_hash,
                             vector_generation: mutation.vector_generation,
                             first_vector_ordinal: mutation.first_vector_ordinal,
@@ -176,6 +171,7 @@ fn validate_event_locator(
     manifest: &Manifest,
     authority: &SegmentDescriptor,
     mutation: &EventMutation,
+    event_source: &str,
 ) -> FlatResult<()> {
     let vector_segment = manifest
         .segments
@@ -192,7 +188,18 @@ fn validate_event_locator(
         .first_vector_ordinal
         .checked_add(u64::from(mutation.chunk_count))
         .ok_or_else(|| FlatStoreError::Corrupt("event vector range overflow".to_owned()))?;
-    if vector_segment.source_identity_digest != authority.source_identity_digest
+    if vector_segment.source_identity_digest != event_source
+        && !vector_segment.source_ranges.iter().any(|range| {
+            range.source_identity_digest == event_source
+                && mutation.first_vector_ordinal >= range.first_vector_ordinal
+                && mutation
+                    .first_vector_ordinal
+                    .saturating_add(u64::from(mutation.chunk_count))
+                    <= range
+                        .first_vector_ordinal
+                        .saturating_add(range.vector_count)
+        })
+        && vector_segment.source_identity_digest != authority.source_identity_digest
         || end > vector_segment.vector_count
     {
         return Err(FlatStoreError::Corrupt(format!(
@@ -201,6 +208,34 @@ fn validate_event_locator(
         )));
     }
     Ok(())
+}
+
+fn segment_source(descriptor: &SegmentDescriptor, ordinal: usize) -> FlatResult<(String, String)> {
+    let ordinal = u64::try_from(ordinal)
+        .map_err(|_| FlatStoreError::Corrupt("mutation ordinal overflow".to_owned()))?;
+    if descriptor.source_ranges.is_empty() {
+        return Ok((
+            descriptor.source_identity_digest.clone(),
+            descriptor.source_reconciliation_id.clone(),
+        ));
+    }
+    descriptor
+        .source_ranges
+        .iter()
+        .find(|range| {
+            ordinal >= range.first_mutation_ordinal
+                && ordinal
+                    < range
+                        .first_mutation_ordinal
+                        .saturating_add(range.mutation_count)
+        })
+        .map(|range| {
+            (
+                range.source_identity_digest.clone(),
+                range.source_reconciliation_id.clone(),
+            )
+        })
+        .ok_or_else(|| FlatStoreError::Corrupt("packed mutation has no source range".to_owned()))
 }
 
 pub(super) fn event_mutation(event: &FlatActiveEvent) -> EventMutation {

@@ -429,6 +429,7 @@ pub(super) fn write_event_segment_in_directory(
             mutation_count,
             source_identity_digest: source.source_identity_digest.clone(),
             source_reconciliation_id: source.source_reconciliation_id.clone(),
+            source_ranges: Vec::new(),
             vectors,
             metadata,
             mutations,

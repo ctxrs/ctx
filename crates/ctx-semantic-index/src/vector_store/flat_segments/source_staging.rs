@@ -1,10 +1,8 @@
+use super::*;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
 };
-
-use super::*;
-
 pub(super) struct FlatSourceStage {
     source: FlatSourceScope,
     baseline_publication: FlatPublicationToken,
@@ -13,7 +11,6 @@ pub(super) struct FlatSourceStage {
     baseline_cursor: Option<SourceBaselineCursor>,
     finalized: Option<SourceStageFinal>,
 }
-
 struct SourceBaselineCursor {
     cursors: Vec<SourceMutationCursor>,
     heap: BinaryHeap<Reverse<(Uuid, usize)>>,
@@ -23,7 +20,6 @@ struct SourceBaselineCursor {
     active_chunks: u64,
     source: FlatSourceScope,
 }
-
 struct SourceMutationCursor {
     descriptor: SegmentDescriptor,
     mapping: Mmap,
@@ -31,9 +27,29 @@ struct SourceMutationCursor {
     record_count: usize,
     previous_event_id: Option<Uuid>,
     current: EventMutation,
+    range: SourceRange,
 }
-
 impl FlatSegmentStore {
+    pub(super) fn refresh_source_candidate_publication(
+        &self,
+        publication: FlatPublicationToken,
+    ) -> FlatResult<()> {
+        let mut stage = self.source_stage.lock().map_err(|_| {
+            FlatStoreError::Corrupt("flat source stage lock is poisoned".to_owned())
+        })?;
+        let Some(stage) = stage.as_mut() else {
+            return Err(FlatStoreError::Corrupt(
+                "source compaction lost its staging record".to_owned(),
+            ));
+        };
+        let Some(finalized) = stage.finalized.as_mut() else {
+            return Err(FlatStoreError::Corrupt(
+                "source compaction lost its finalization record".to_owned(),
+            ));
+        };
+        finalized.candidate_publication = publication;
+        write_source_stage_final(&stage.directory, finalized)
+    }
     pub(crate) fn begin_source_staging(
         &self,
         source_identity_digest: &str,
@@ -57,7 +73,6 @@ impl FlatSegmentStore {
                 return Ok(FlatSourceStageResume::Ready);
             }
         }
-
         let (active_publication, manifest) = self.source_generation_manifest()?;
         match publication_order(baseline_publication, &active_publication)? {
             std::cmp::Ordering::Greater => {
@@ -94,7 +109,6 @@ impl FlatSegmentStore {
             }
             std::cmp::Ordering::Equal => {}
         }
-
         let directory = source_stage_directory(&self.root);
         let pages = if let Some(expected_page) = expected_page {
             match load_source_stage(
@@ -152,7 +166,6 @@ impl FlatSegmentStore {
         });
         Ok(FlatSourceStageResume::Ready)
     }
-
     pub(crate) fn source_staging_events(
         &self,
         event_ids: &[Uuid],
@@ -176,7 +189,6 @@ impl FlatSegmentStore {
         );
         Ok(events)
     }
-
     pub(crate) fn stage_source_event_page(
         &self,
         replacements: &[FlatEventReplacement],
@@ -312,7 +324,6 @@ impl FlatSegmentStore {
             },
         })
     }
-
     pub(crate) fn finish_source_staging(
         &self,
         receipt_input: Option<&FlatSourceReceiptInput>,
@@ -523,7 +534,6 @@ impl FlatSegmentStore {
         stage.finalized = Some(finalized.clone());
         finalized.outcome()
     }
-
     pub(crate) fn acknowledge_source_staging(
         &self,
         publication: &FlatPublicationToken,
@@ -570,7 +580,6 @@ impl FlatSegmentStore {
             &active,
             manifest.as_ref(),
         )?;
-
         let mut stage = self.source_stage.lock().map_err(|_| {
             FlatStoreError::Corrupt("flat source stage lock is poisoned".to_owned())
         })?;
@@ -586,19 +595,16 @@ impl FlatSegmentStore {
         drop(stage);
         reset_source_stage_directory(&directory)
     }
-
     #[cfg(test)]
     pub(crate) fn fail_after_source_publication_commit_once(&self) {
         self.fail_after_source_publication_commit
             .store(true, Ordering::Relaxed);
     }
-
     #[cfg(test)]
     pub(crate) fn take_source_publication_commit_failure(&self) -> bool {
         self.fail_after_source_publication_commit
             .swap(false, Ordering::Relaxed)
     }
-
     pub(crate) fn retained_source_candidate(
         &self,
         source_identity_digest: &str,
@@ -620,12 +626,10 @@ impl FlatSegmentStore {
         }
         Ok(true)
     }
-
     #[cfg(test)]
     pub(crate) fn corrupt_retained_source_candidate_hash(&self) -> FlatResult<()> {
         corrupt_source_stage_candidate_hash(&self.root)
     }
-
     fn source_generation_manifest(
         &self,
     ) -> FlatResult<(FlatPublicationToken, Option<SelectedManifest>)> {
@@ -648,7 +652,6 @@ impl FlatSegmentStore {
         Ok((publication, generation.selected.clone()))
     }
 }
-
 impl FlatSourceStage {
     fn page_token(&self) -> Option<FlatSourceStagingToken> {
         self.pages.last().and_then(|page| {
@@ -662,7 +665,6 @@ impl FlatSourceStage {
         })
     }
 }
-
 impl SourceStageFinal {
     fn outcome(&self) -> FlatResult<FlatSourceFinalization> {
         Ok(FlatSourceFinalization {
@@ -680,7 +682,6 @@ impl SourceStageFinal {
         })
     }
 }
-
 impl SourceBaselineCursor {
     fn new(
         root: &Path,
@@ -694,7 +695,30 @@ impl SourceBaselineCursor {
             let manifest = &selected.envelope.manifest;
             let floor = source_snapshot_generation(manifest, &source.source_identity_digest);
             for descriptor in &manifest.segments {
-                if descriptor.source_identity_digest != source.source_identity_digest {
+                let ranges = if descriptor.source_ranges.is_empty() {
+                    if descriptor.source_identity_digest != source.source_identity_digest {
+                        Vec::new()
+                    } else {
+                        vec![SourceRange {
+                            source_identity_digest: descriptor.source_identity_digest.clone(),
+                            source_reconciliation_id: descriptor.source_reconciliation_id.clone(),
+                            first_mutation_ordinal: 0,
+                            mutation_count: descriptor.mutation_count,
+                            first_vector_ordinal: 0,
+                            vector_count: descriptor.vector_count,
+                        }]
+                    }
+                } else {
+                    descriptor
+                        .source_ranges
+                        .iter()
+                        .filter(|range| {
+                            range.source_identity_digest == source.source_identity_digest
+                        })
+                        .cloned()
+                        .collect()
+                };
+                if ranges.is_empty() {
                     continue;
                 }
                 if descriptor.vector_count != 0 {
@@ -703,7 +727,11 @@ impl SourceBaselineCursor {
                 if descriptor.generation < floor || descriptor.mutation_count == 0 {
                     continue;
                 }
-                cursors.push(SourceMutationCursor::new(root, contract, descriptor)?);
+                for range in ranges {
+                    cursors.push(SourceMutationCursor::new(
+                        root, contract, descriptor, range,
+                    )?);
+                }
             }
         }
         let mut heap = BinaryHeap::new();
@@ -720,7 +748,6 @@ impl SourceBaselineCursor {
             source,
         })
     }
-
     fn lookup(&mut self, event_ids: &[Uuid]) -> FlatResult<Vec<Option<FlatActiveEvent>>> {
         if event_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(FlatStoreError::InvalidInput(
@@ -752,13 +779,11 @@ impl SourceBaselineCursor {
         }
         Ok(found)
     }
-
     fn drain(&mut self) -> FlatResult<()> {
         self.pending = None;
         while self.next_active()?.is_some() {}
         Ok(())
     }
-
     fn next_active(&mut self) -> FlatResult<Option<FlatActiveEvent>> {
         loop {
             let Some(Reverse((event_id, _))) = self.heap.peek().copied() else {
@@ -833,12 +858,12 @@ impl SourceBaselineCursor {
         }
     }
 }
-
 impl SourceMutationCursor {
     fn new(
         root: &Path,
         contract: &FlatModelContract,
         descriptor: &SegmentDescriptor,
+        range: SourceRange,
     ) -> FlatResult<Self> {
         let mapping = map_artifact(
             root,
@@ -849,20 +874,27 @@ impl SourceMutationCursor {
         )?;
         let header = decode_header(&mapping)?;
         let record_count = usize_from_u64(header.record_count, "source mutation count")?;
-        let current = mutation_at(&mapping, 0)?;
+        let first = usize_from_u64(range.first_mutation_ordinal, "source mutation range")?;
+        let current = mutation_at(&mapping, first)?;
         validate_mutation_for_segment(&current, descriptor.kind, descriptor.generation)?;
         Ok(Self {
             descriptor: descriptor.clone(),
             mapping,
-            next_ordinal: 1,
+            next_ordinal: first.saturating_add(1),
             record_count,
             previous_event_id: Some(current.event_id),
             current,
+            range,
         })
     }
-
     fn advance(&mut self) -> FlatResult<bool> {
-        if self.next_ordinal >= self.record_count {
+        let range_end = usize_from_u64(
+            self.range
+                .first_mutation_ordinal
+                .saturating_add(self.range.mutation_count),
+            "source mutation range",
+        )?;
+        if self.next_ordinal >= self.record_count || self.next_ordinal >= range_end {
             return Ok(false);
         }
         let mutation = mutation_at(&self.mapping, self.next_ordinal)?;
@@ -882,7 +914,6 @@ impl SourceMutationCursor {
         Ok(true)
     }
 }
-
 fn mutation_at(mapping: &[u8], ordinal: usize) -> FlatResult<EventMutation> {
     let start =
         HEADER_BYTES
@@ -895,7 +926,6 @@ fn mutation_at(mapping: &[u8], ordinal: usize) -> FlatResult<EventMutation> {
         .ok_or_else(|| FlatStoreError::Corrupt("source mutation record is truncated".to_owned()))?;
     decode_mutation_record(record)
 }
-
 fn publication_order(
     expected: &FlatPublicationToken,
     current: &FlatPublicationToken,
@@ -909,7 +939,6 @@ fn publication_order(
         ordering => Ok(ordering),
     }
 }
-
 fn validate_retained_candidate(
     finalized: &SourceStageFinal,
     source: &FlatSourceScope,
@@ -946,7 +975,13 @@ fn validate_retained_candidate(
         .manifest
         .segments
         .iter()
-        .any(|descriptor| descriptor == &finalized.catalog)
+        .any(|descriptor| {
+            descriptor == &finalized.catalog
+                || descriptor
+                    .source_ranges
+                    .iter()
+                    .any(|range| range.source_identity_digest == source.source_identity_digest)
+        })
     {
         return Err(FlatStoreError::Corrupt(
             "retained Flat candidate catalog disagrees with its staging record".to_owned(),

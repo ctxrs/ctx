@@ -52,6 +52,7 @@ use validation::*;
 pub(crate) type FlatResult<T> = std::result::Result<T, FlatStoreError>;
 
 const COMPACT_SEGMENT_THRESHOLD: usize = 16;
+const PACKED_VECTOR_LIMIT: u64 = 8_192;
 const FLAT_SOURCE_RECEIPT_DOMAIN: &[u8] = b"ctx-flat-source-receipt-v1\0";
 pub(crate) const MODEL_CONTRACT_RESET_PENDING_FILE: &str = "flat-model-contract-reset-pending-v1";
 
@@ -868,6 +869,10 @@ impl FlatSegmentStore {
             replaced_events: replacements.len(),
             deleted_events: tombstones.len(),
         })
+    }
+
+    pub(crate) fn compact_if_needed_coordinated(&self, _transaction: &FileLock) -> FlatResult<()> {
+        self.compact_if_needed_inner(|| self.compact_coordinated())
     }
 
     #[cfg(test)]

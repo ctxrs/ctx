@@ -211,16 +211,63 @@ impl FlatSegmentStore {
         &self,
         receipt_input: Option<FlatSourceReceiptInput>,
     ) -> FlatResult<FlatSourceFinalization> {
-        self.finish_source_staging(receipt_input.as_ref())
+        let mut finalization = self.finish_source_staging(receipt_input.as_ref())?;
+        let stats = self.active_stats()?;
+        if stats.segment_count <= COMPACT_SEGMENT_THRESHOLD
+            && stats.active_chunks > 0
+            && stats.stored_chunks > (stats.active_chunks as u64).saturating_mul(2)
+        {
+            let _ = self.compact()?;
+        }
+        let selected = select_manifest(&self.root, &self.contract)?.ok_or_else(|| {
+            FlatStoreError::Corrupt("source compaction removed the active manifest".to_owned())
+        })?;
+        let publication = FlatPublishOutcome {
+            published: true,
+            generation: selected.envelope.manifest.generation,
+            generation_hash: Some(selected.generation_hash.clone()),
+            replaced_events: finalization.publication.replaced_events,
+            deleted_events: finalization.publication.deleted_events,
+        };
+        if publication.generation != finalization.publication.generation
+            || publication.generation_hash != finalization.publication.generation_hash
+        {
+            let mut generation = self.source_generation.lock().map_err(|_| {
+                FlatStoreError::Corrupt("flat source generation lock is poisoned".to_owned())
+            })?;
+            if let Some(generation) = generation.as_mut() {
+                generation.selected = Some(selected);
+            }
+            self.refresh_source_candidate_publication(FlatPublicationToken {
+                generation: publication.generation,
+                generation_hash: publication.generation_hash.clone(),
+            })?;
+            finalization.publication = publication;
+        }
+        Ok(finalization)
     }
 
     pub(crate) fn compact_if_needed(&self) -> FlatResult<()> {
+        let coordinated = self.source_generation.lock().map_err(|_| {
+            FlatStoreError::Corrupt("flat source generation lock is poisoned".to_owned())
+        })?;
+        if coordinated.is_some() {
+            self.compact_if_needed_inner(|| self.compact_coordinated())
+        } else {
+            self.compact_if_needed_inner(|| self.compact())
+        }
+    }
+
+    pub(crate) fn compact_if_needed_inner(
+        &self,
+        compact: impl FnOnce() -> FlatResult<FlatPublishOutcome>,
+    ) -> FlatResult<()> {
         let stats = self.active_stats()?;
         if stats.segment_count >= COMPACT_SEGMENT_THRESHOLD
             || (stats.active_chunks > 0
                 && stats.stored_chunks > (stats.active_chunks as u64).saturating_mul(2))
         {
-            let _ = self.compact()?;
+            let _ = compact()?;
         }
         Ok(())
     }
@@ -271,20 +318,6 @@ impl FlatSegmentStore {
             count == receipt.owned_event_count
                 && encode_hex(&digest.finalize()) == receipt.owned_event_ids_hash
         }))
-    }
-
-    pub(crate) fn reconciliation_active(&self) -> FlatResult<bool> {
-        let view = self.reconciliation_view.lock().map_err(|_| {
-            FlatStoreError::Corrupt("flat reconciliation view lock is poisoned".to_owned())
-        })?;
-        if view.is_some() {
-            return Ok(true);
-        }
-        drop(view);
-        let stage = self.source_stage.lock().map_err(|_| {
-            FlatStoreError::Corrupt("flat source stage lock is poisoned".to_owned())
-        })?;
-        Ok(stage.is_some())
     }
 
     fn reconciliation_lookup(&self) -> FlatResult<Option<FlatActiveEventLookup>> {

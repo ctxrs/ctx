@@ -51,7 +51,7 @@ impl FlatSegmentStore {
             .manifest
             .segments
             .iter()
-            .all(|segment| segment.kind == SegmentKind::Base)
+            .all(|segment| segment.kind == SegmentKind::Base && segment.vector_count != 0)
         {
             return Ok(noop_outcome(Some(&current)));
         }
@@ -90,12 +90,7 @@ impl FlatSegmentStore {
                         })
                         .map(|descriptor| descriptor.source_reconciliation_id.clone())
                 })
-                .ok_or_else(|| {
-                    FlatStoreError::Corrupt(format!(
-                        "source {} has no compaction reconciliation authority",
-                        snapshot.source_identity_digest
-                    ))
-                })?;
+                .unwrap_or_else(|| UNSCOPED_RECONCILIATION_ID.to_owned());
             groups.insert(
                 snapshot.source_identity_digest.clone(),
                 (reconciliation_id, Vec::new()),
@@ -114,33 +109,51 @@ impl FlatSegmentStore {
             source_events.push(event.clone());
         }
         let mut generation = current.envelope.manifest.generation;
+        let mut ordered_events = groups
+            .values()
+            .flat_map(|(_, events)| events.iter().cloned())
+            .collect::<Vec<_>>();
+        ordered_events.sort_by_key(|event| (event.source_identity_digest.clone(), event.event_id));
         let mut staged = Vec::new();
-        if groups.is_empty() {
-            generation = generation.checked_add(1).ok_or_else(|| {
-                FlatStoreError::Corrupt("manifest generation overflow".to_owned())
-            })?;
-            staged.push(write_empty_base_segment(
-                &self.root,
-                &self.contract,
-                generation,
-            )?);
-        } else {
-            for (source_identity_digest, (source_reconciliation_id, source_events)) in &groups {
+        let mut batch = Vec::new();
+        let mut batch_vectors = 0_u64;
+        for event in ordered_events {
+            let event_vectors = u64::from(event.chunk_count);
+            if !batch.is_empty()
+                && batch_vectors.saturating_add(event_vectors) > PACKED_VECTOR_LIMIT
+            {
                 generation = generation.checked_add(1).ok_or_else(|| {
                     FlatStoreError::Corrupt("manifest generation overflow".to_owned())
                 })?;
-                staged.push(write_source_compacted_segment(
+                staged.push(write_packed_compacted_segment(
                     &self.root,
                     &self.contract,
                     generation,
-                    &FlatSourceScope {
-                        source_identity_digest: source_identity_digest.clone(),
-                        source_reconciliation_id: source_reconciliation_id.clone(),
-                    },
-                    source_events,
+                    &batch,
                     &current.envelope.manifest,
                 )?);
+                batch.clear();
+                batch_vectors = 0;
             }
+            batch_vectors = batch_vectors.saturating_add(event_vectors);
+            batch.push(event);
+        }
+        if !batch.is_empty() {
+            generation = generation.checked_add(1).ok_or_else(|| {
+                FlatStoreError::Corrupt("manifest generation overflow".to_owned())
+            })?;
+            staged.push(write_packed_compacted_segment(
+                &self.root,
+                &self.contract,
+                generation,
+                &batch,
+                &current.envelope.manifest,
+            )?);
+        }
+        if staged.is_empty() {
+            generation = generation.checked_add(1).ok_or_else(|| {
+                FlatStoreError::Corrupt("manifest generation overflow".to_owned())
+            })?;
         }
         sync_directory(&segments_directory(&self.root))?;
         for segment in &staged {
@@ -157,14 +170,8 @@ impl FlatSegmentStore {
             .into_iter()
             .map(|segment| segment.descriptor)
             .collect();
-        let snapshots = manifest
-            .segments
-            .iter()
-            .filter(|segment| segment.source_identity_digest != UNSCOPED_SOURCE_IDENTITY)
-            .map(|segment| (segment.source_identity_digest.clone(), segment.generation))
-            .collect::<Vec<_>>();
-        for (source, generation) in snapshots {
-            set_source_snapshot(&mut manifest, &source, generation);
+        for snapshot in &mut manifest.source_snapshots {
+            snapshot.generation = 0;
         }
         let selected = publish_manifest(&self.root, manifest)?;
         self.clear_pinned()?;
@@ -226,13 +233,9 @@ impl FlatSegmentStore {
                 );
                 record_model_contract_reset_pending(&self.root)?;
                 let generation = next_generation(Some(&selected))?;
-                let staged = write_empty_base_segment(&self.root, &self.contract, generation)?;
-                sync_directory(&segments_directory(&self.root))?;
-                validate_staged_segment(&self.root, &self.contract, &staged.descriptor)?;
                 let mut manifest = Manifest::new(self.contract.clone());
                 manifest.generation = generation;
                 manifest.created_unix_millis = unix_millis();
-                manifest.segments.push(staged.descriptor);
                 let reset = publish_manifest(&self.root, manifest)?;
                 self.clear_pinned()?;
                 report.model_contract_reset = true;
@@ -331,24 +334,81 @@ fn reset_legacy_store(
     sync_directory(&manifests_directory(root))?;
     sync_directory(&segments_directory(root))?;
     let generation = 1;
-    let staged = write_empty_base_segment(root, contract, generation)?;
-    sync_directory(&segments_directory(root))?;
-    validate_staged_segment(root, contract, &staged.descriptor)?;
     let mut manifest = Manifest::new(contract.clone());
     manifest.generation = generation;
     manifest.created_unix_millis = unix_millis();
-    manifest.segments.push(staged.descriptor);
     let _ = publish_manifest(root, manifest)?;
     Ok(())
 }
 
-pub(super) fn write_source_compacted_segment(
+pub(super) fn write_packed_compacted_segment(
+    root: &Path,
+    contract: &FlatModelContract,
+    generation: u64,
+    events: &[FlatActiveEvent],
+    manifest: &Manifest,
+) -> FlatResult<StagedSegment> {
+    let mut ordered_events = events.to_vec();
+    ordered_events.sort_by_key(|event| event.event_id);
+    let mut ranges = Vec::new();
+    let mut mutation_start = 0_u64;
+    let mut vector_start = 0_u64;
+    for event in &ordered_events {
+        let same_source = ranges.last().is_some_and(|range: &SourceRange| {
+            range.source_identity_digest == event.source_identity_digest
+                && range.source_reconciliation_id == event.source_reconciliation_id
+        });
+        if same_source {
+            let range = ranges.last_mut().expect("range exists");
+            range.mutation_count = range.mutation_count.checked_add(1).ok_or_else(|| {
+                FlatStoreError::Corrupt("packed mutation range overflow".to_owned())
+            })?;
+            range.vector_count = range
+                .vector_count
+                .checked_add(u64::from(event.chunk_count))
+                .ok_or_else(|| {
+                    FlatStoreError::Corrupt("packed vector range overflow".to_owned())
+                })?;
+        } else {
+            ranges.push(SourceRange {
+                source_identity_digest: event.source_identity_digest.clone(),
+                source_reconciliation_id: event.source_reconciliation_id.clone(),
+                first_mutation_ordinal: mutation_start,
+                mutation_count: 1,
+                first_vector_ordinal: vector_start,
+                vector_count: u64::from(event.chunk_count),
+            });
+        }
+        mutation_start = mutation_start
+            .checked_add(1)
+            .ok_or_else(|| FlatStoreError::Corrupt("packed mutation range overflow".to_owned()))?;
+        vector_start = vector_start
+            .checked_add(u64::from(event.chunk_count))
+            .ok_or_else(|| FlatStoreError::Corrupt("packed vector range overflow".to_owned()))?;
+    }
+    let source = FlatSourceScope {
+        source_identity_digest: PACKED_SOURCE_IDENTITY.to_owned(),
+        source_reconciliation_id: PACKED_RECONCILIATION_ID.to_owned(),
+    };
+    write_compacted_segment(
+        root,
+        contract,
+        generation,
+        &source,
+        &ordered_events,
+        manifest,
+        ranges,
+    )
+}
+
+fn write_compacted_segment(
     root: &Path,
     contract: &FlatModelContract,
     generation: u64,
     source: &FlatSourceScope,
     events: &[FlatActiveEvent],
     manifest: &Manifest,
+    source_ranges: Vec<SourceRange>,
 ) -> FlatResult<StagedSegment> {
     let vector_count = events.iter().try_fold(0_u64, |total, event| {
         total
@@ -373,7 +433,9 @@ pub(super) fn write_source_compacted_segment(
                     event.event_id
                 ))
             })?;
-        if descriptor.source_identity_digest != source.source_identity_digest {
+        if source_ranges.is_empty()
+            && descriptor.source_identity_digest != source.source_identity_digest
+        {
             return Err(FlatStoreError::Corrupt(format!(
                 "event {} references a vector owned by another source",
                 event.event_id
@@ -469,6 +531,7 @@ pub(super) fn write_source_compacted_segment(
             mutation_count,
             source_identity_digest: source.source_identity_digest.clone(),
             source_reconciliation_id: source.source_reconciliation_id.clone(),
+            source_ranges,
             vectors,
             metadata,
             mutations,
@@ -477,6 +540,7 @@ pub(super) fn write_source_compacted_segment(
     })
 }
 
+#[cfg(test)]
 pub(super) fn write_empty_base_segment(
     root: &Path,
     contract: &FlatModelContract,
@@ -499,6 +563,7 @@ pub(super) fn write_empty_base_segment(
             mutation_count: 0,
             source_identity_digest: UNSCOPED_SOURCE_IDENTITY.to_owned(),
             source_reconciliation_id: UNSCOPED_RECONCILIATION_ID.to_owned(),
+            source_ranges: Vec::new(),
             vectors,
             metadata,
             mutations,

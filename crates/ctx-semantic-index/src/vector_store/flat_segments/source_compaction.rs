@@ -63,11 +63,12 @@ pub(super) fn write_final_source_catalog(
     let descriptor = SegmentDescriptor {
         format_version: SEGMENT_FORMAT_VERSION,
         generation,
-        kind: SegmentKind::Base,
+        kind: SegmentKind::Delta,
         vector_count: 0,
         mutation_count: active_events,
         source_identity_digest: catalog_source.source_identity_digest.clone(),
         source_reconciliation_id: catalog_source.source_reconciliation_id.clone(),
+        source_ranges: Vec::new(),
         vectors,
         metadata,
         mutations: mutation_artifact,
@@ -161,7 +162,11 @@ pub(super) fn compact_staged_source_if_needed(
         .into_iter()
         .flat_map(|manifest| &manifest.segments)
         .filter(|descriptor| {
-            descriptor.source_identity_digest == source.source_identity_digest
+            (descriptor.source_identity_digest == source.source_identity_digest
+                || descriptor
+                    .source_ranges
+                    .iter()
+                    .any(|range| range.source_identity_digest == source.source_identity_digest))
                 && descriptor.vector_count != 0
         })
         .cloned()
@@ -180,7 +185,7 @@ pub(super) fn compact_staged_source_if_needed(
     })?;
     let compact = vectors.len().saturating_add(1) >= COMPACT_SEGMENT_THRESHOLD
         || (active_chunks > 0 && stored_chunks > active_chunks.saturating_mul(2));
-    if !compact {
+    if active_chunks == 0 || !compact {
         return Ok((catalog, false));
     }
 
@@ -309,6 +314,7 @@ pub(super) fn compact_staged_source_if_needed(
             .map_err(|_| FlatStoreError::Corrupt("source event count overflow".to_owned()))?,
         source_identity_digest: source.source_identity_digest.clone(),
         source_reconciliation_id: source.source_reconciliation_id.clone(),
+        source_ranges: Vec::new(),
         vectors,
         metadata,
         mutations,

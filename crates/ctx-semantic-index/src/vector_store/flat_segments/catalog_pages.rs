@@ -73,7 +73,8 @@ pub(super) fn load_catalog_pages(root: &Path, envelope: &mut ManifestEnvelope) -
     let manifest = &mut envelope.manifest;
     if !manifest.segments.is_empty()
         || !manifest.source_snapshots.is_empty()
-        || manifest.catalog_pages.is_empty()
+        || (manifest.catalog_pages.is_empty()
+            && (!manifest.source_snapshots.is_empty() || !manifest.segments.is_empty()))
         || manifest.catalog_pages.len() > CATALOG_BUCKETS
         || encode_hex(Sha256::digest(serde_json::to_vec(manifest)?).as_slice())
             != envelope.manifest_sha256

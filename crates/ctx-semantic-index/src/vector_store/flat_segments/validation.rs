@@ -312,7 +312,8 @@ pub(super) fn validate_manifest(
     }
     if envelope.manifest.generation == 0
         || envelope.manifest.generation != filename_generation
-        || envelope.manifest.segments.is_empty()
+        || (envelope.manifest.segments.is_empty()
+            && (envelope.manifest.active_events != 0 || envelope.manifest.active_chunks != 0))
     {
         return Err(FlatStoreError::Corrupt(
             "manifest generation or segment set is invalid".to_owned(),
@@ -323,30 +324,26 @@ pub(super) fn validate_manifest(
             "manifest active chunk count is smaller than its event count".to_owned(),
         ));
     }
-    let base_segments = envelope
-        .manifest
-        .segments
-        .iter()
-        .filter(|segment| segment.kind == SegmentKind::Base)
-        .map(|segment| (segment.generation, segment.source_identity_digest.as_str()))
-        .collect::<HashSet<_>>();
     let mut previous_snapshot = None::<&str>;
     for snapshot in &envelope.manifest.source_snapshots {
         validate_source_scope_field(&snapshot.source_identity_digest, "snapshot source")?;
-        if snapshot.generation == 0
-            || snapshot.generation > envelope.manifest.generation
+        if snapshot.generation > envelope.manifest.generation
             || previous_snapshot
                 .is_some_and(|previous| previous >= snapshot.source_identity_digest.as_str())
-            || !base_segments.contains(&(
-                snapshot.generation,
-                snapshot.source_identity_digest.as_str(),
-            ))
+            || (snapshot.generation != 0
+                && !envelope.manifest.segments.iter().any(|segment| {
+                    segment.generation == snapshot.generation
+                        && (segment.source_identity_digest == snapshot.source_identity_digest
+                            || segment.source_ranges.iter().any(|range| {
+                                range.source_identity_digest == snapshot.source_identity_digest
+                            }))
+                }))
         {
             return Err(FlatStoreError::Corrupt(
                 "manifest source snapshots are invalid".to_owned(),
             ));
         }
-        if let Some(receipt) = &snapshot.receipt {
+    if let Some(receipt) = &snapshot.receipt {
             let accounted_events = receipt
                 .owned_event_count
                 .checked_add(receipt.filtered_event_count);
@@ -377,14 +374,57 @@ pub(super) fn validate_manifest(
         }
         validate_source_scope_field(&segment.source_identity_digest, "segment source")?;
         validate_source_scope_field(&segment.source_reconciliation_id, "segment reconciliation")?;
+        validate_source_ranges(segment)?;
         validate_artifact_descriptor(segment, &segment.vectors, ArtifactRole::Vectors)?;
         validate_artifact_descriptor(segment, &segment.metadata, ArtifactRole::Metadata)?;
         validate_artifact_descriptor(segment, &segment.mutations, ArtifactRole::Mutations)?;
         prior_generation = segment.generation;
     }
-    if prior_generation != envelope.manifest.generation {
+    if prior_generation != envelope.manifest.generation
+        && !(envelope.manifest.segments.is_empty()
+            && envelope.manifest.active_events == 0
+            && envelope.manifest.active_chunks == 0)
+    {
         return Err(FlatStoreError::Corrupt(
             "manifest has no segment for its publication generation".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_source_ranges(segment: &SegmentDescriptor) -> FlatResult<()> {
+    if segment.source_ranges.is_empty() {
+        return Ok(());
+    }
+    if segment.source_identity_digest != PACKED_SOURCE_IDENTITY {
+        return Err(FlatStoreError::Corrupt(
+            "packed source ranges require a packed segment identity".to_owned(),
+        ));
+    }
+    let mut mutation_end = 0_u64;
+    let mut vector_end = 0_u64;
+    for range in &segment.source_ranges {
+        validate_source_scope_field(&range.source_identity_digest, "packed source")?;
+        validate_source_scope_field(&range.source_reconciliation_id, "packed reconciliation")?;
+        if range.mutation_count == 0
+            || range.vector_count == 0
+            || range.first_mutation_ordinal != mutation_end
+            || range.first_vector_ordinal != vector_end
+        {
+            return Err(FlatStoreError::Corrupt(
+                "packed source ranges are not contiguous and non-empty".to_owned(),
+            ));
+        }
+        mutation_end = mutation_end
+            .checked_add(range.mutation_count)
+            .ok_or_else(|| FlatStoreError::Corrupt("packed mutation range overflow".to_owned()))?;
+        vector_end = vector_end
+            .checked_add(range.vector_count)
+            .ok_or_else(|| FlatStoreError::Corrupt("packed vector range overflow".to_owned()))?;
+    }
+    if mutation_end != segment.mutation_count || vector_end != segment.vector_count {
+        return Err(FlatStoreError::Corrupt(
+            "packed source ranges do not cover their segment".to_owned(),
         ));
     }
     Ok(())

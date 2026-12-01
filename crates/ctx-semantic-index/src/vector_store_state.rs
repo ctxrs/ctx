@@ -153,16 +153,6 @@ impl SemanticVectorStore {
     }
 
     fn flat_compact_if_needed(&mut self) -> Result<()> {
-        if self
-            .flat
-            .reconciliation_active()
-            .map_err(anyhow::Error::new)?
-        {
-            // One immutable delta is published per bounded reconciliation
-            // page. The retained view performs exact stats and threshold
-            // compaction once when that persisted reconciliation terminates.
-            return Ok(());
-        }
         self.flat.compact_if_needed().map_err(anyhow::Error::new)
     }
 }
