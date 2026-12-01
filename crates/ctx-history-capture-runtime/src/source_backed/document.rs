@@ -703,7 +703,11 @@ where
             base
         } else {
             let append_base = adapter.append_base(&tree.authority, &observed.provider_leaf);
-            let mut changed = if observed.replay_from_frontier && append_base.is_none() {
+            // A changed leaf without an append base replaces the source in the
+            // staged generation. The generation is published atomically, so
+            // streaming directly preserves rollback on every failure while
+            // avoiding a logical snapshot spool for live-writer revisions.
+            let mut changed = if append_base.is_none() {
                 ChangedDocumentSink::new(sink)
             } else {
                 ChangedDocumentSink::logical(sink)?

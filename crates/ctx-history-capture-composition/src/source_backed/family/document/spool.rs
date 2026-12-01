@@ -12,11 +12,6 @@ use ctx_history_source_io::PROVIDER_JSONL_INVENTORY_MAX_METADATA_ENTRIES;
 /// source-inventory entry ceiling.
 const LOGICAL_SNAPSHOT_SPOOL_MAX_CORE_RECORDS: usize =
     PROVIDER_JSONL_INVENTORY_MAX_METADATA_ENTRIES;
-/// This matches the existing bounded source-document catalog byte ceiling.
-/// Independent file scans remain bounded per leaf and by the shared worker
-/// cap; large database leaves use serial direct streaming instead.
-const LOGICAL_SNAPSHOT_SPOOL_MAX_ENCODED_BYTES: usize = 256 * 1024 * 1024;
-
 pub struct DeferredCoreRecords {
     file: std::fs::File,
     budget: DeferredCoreRecordBudget,
@@ -35,7 +30,10 @@ struct DeferredCoreRecordLimits {
 impl DeferredCoreRecordLimits {
     const PRODUCTION: Self = Self {
         core_records: LOGICAL_SNAPSHOT_SPOOL_MAX_CORE_RECORDS,
-        encoded_bytes: LOGICAL_SNAPSHOT_SPOOL_MAX_ENCODED_BYTES,
+        // The file is private and disk-backed.  Its aggregate physical
+        // reservation is enforced by SourceBackedRouteResources, while the
+        // record-count bound remains the provider-neutral inventory limit.
+        encoded_bytes: usize::MAX,
     };
 }
 
@@ -543,5 +541,13 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn production_logical_spool_has_no_fixed_encoded_byte_ceiling() {
+        assert_eq!(
+            DeferredCoreRecordLimits::PRODUCTION.encoded_bytes,
+            usize::MAX
+        );
     }
 }
