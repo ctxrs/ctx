@@ -536,3 +536,17 @@ fn claude_record_ownership_observes_markers_on_calls_and_results() {
         assert!(parse_native_record(bytes, 0, &locator(bytes)).is_err());
     }
 }
+
+#[test]
+fn claude_direct_append_checkpoint_is_versioned_and_exact() {
+    let adapter = super::claude_jsonl_adapter::<runtime::LowerTestRuntimeBinding>();
+    assert!(adapter.accepts_direct_append_checkpoint(
+        &TypedKey::utf8("claude.append-checkpoint.v1",).unwrap()
+    ));
+    assert!(!adapter.accepts_direct_append_checkpoint(
+        &TypedKey::utf8("claude.append-checkpoint.v0",).unwrap()
+    ));
+    assert!(!adapter.accepts_direct_append_checkpoint(
+        &TypedKey::bytes(b"claude.append-checkpoint.v1".to_vec(),).unwrap()
+    ));
+}
