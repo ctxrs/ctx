@@ -578,8 +578,8 @@ pub const CORE_ROUTE_MIN_LIVE_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 pub const CORE_RECORD_BATCH_MAX_RECORDS: usize = 64;
 
 /// Replacement-document workers may each stage one provider-bounded logical
-/// snapshot. The common document family uses at most four such workers and a
-/// 256 MiB per-snapshot bound, making this an explicit aggregate ceiling.
+/// snapshot. The common document family uses at most four such workers, while
+/// exhaustive SQLite leaves stream directly into the staged generation.
 pub const CORE_ROUTE_MAX_PHYSICAL_SCRATCH_BYTES: u64 = 4 * 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

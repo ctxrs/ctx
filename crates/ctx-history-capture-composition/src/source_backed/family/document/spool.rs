@@ -12,6 +12,10 @@ use ctx_history_source_io::PROVIDER_JSONL_INVENTORY_MAX_METADATA_ENTRIES;
 /// source-inventory entry ceiling.
 const LOGICAL_SNAPSHOT_SPOOL_MAX_CORE_RECORDS: usize =
     PROVIDER_JSONL_INVENTORY_MAX_METADATA_ENTRIES;
+/// This per-source bound preserves failure isolation for append-based logical
+/// snapshots. Exhaustive SQLite leaves stream directly into their staged
+/// generation and do not consume this spool.
+const LOGICAL_SNAPSHOT_SPOOL_MAX_ENCODED_BYTES: usize = 256 * 1024 * 1024;
 pub struct DeferredCoreRecords {
     file: std::fs::File,
     budget: DeferredCoreRecordBudget,
@@ -30,10 +34,7 @@ struct DeferredCoreRecordLimits {
 impl DeferredCoreRecordLimits {
     const PRODUCTION: Self = Self {
         core_records: LOGICAL_SNAPSHOT_SPOOL_MAX_CORE_RECORDS,
-        // The file is private and disk-backed.  Its aggregate physical
-        // reservation is enforced by SourceBackedRouteResources, while the
-        // record-count bound remains the provider-neutral inventory limit.
-        encoded_bytes: usize::MAX,
+        encoded_bytes: LOGICAL_SNAPSHOT_SPOOL_MAX_ENCODED_BYTES,
     };
 }
 
@@ -544,10 +545,10 @@ mod tests {
     }
 
     #[test]
-    fn production_logical_spool_has_no_fixed_encoded_byte_ceiling() {
+    fn production_logical_spool_has_per_source_encoded_byte_ceiling() {
         assert_eq!(
             DeferredCoreRecordLimits::PRODUCTION.encoded_bytes,
-            usize::MAX
+            LOGICAL_SNAPSHOT_SPOOL_MAX_ENCODED_BYTES
         );
     }
 }
