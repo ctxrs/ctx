@@ -167,7 +167,7 @@ pub fn windows_task_xml(
 
 pub fn windows_task_xml_with_script(
     definition: &Path,
-    system_root: &Path,
+    _system_root: &Path,
     user_sid: &str,
     task_name: &str,
     description: &str,
@@ -176,7 +176,7 @@ pub fn windows_task_xml_with_script(
     let user_sid = validated_supervisor_artifact_text("Windows user SID", user_sid)?;
     let task_name = validated_supervisor_artifact_text("Windows task name", task_name)?;
     let description = validated_supervisor_artifact_text("Windows task description", description)?;
-    let (command, arguments) = windows_task_action(definition, system_root, script)?;
+    let (command, arguments) = windows_task_action(definition, script)?;
     // Task Scheduler rejects intervals below one minute, and Count is an unsigned byte.
     Ok(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<Task version=\"1.4\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n<RegistrationInfo><URI>{}</URI><Description>{}</Description></RegistrationInfo>\n<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{}</UserId></LogonTrigger></Triggers>\n<Principals><Principal id=\"Author\"><UserId>{}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><RestartOnFailure><Interval>PT1M</Interval><Count>255</Count></RestartOnFailure></Settings>\n<Actions Context=\"Author\"><Exec><Command>{}</Command><Arguments>{}</Arguments></Exec></Actions>\n</Task>\n",
@@ -189,19 +189,8 @@ pub fn windows_task_xml_with_script(
     ))
 }
 
-fn windows_task_action(
-    definition: &Path,
-    system_root: &Path,
-    script: &str,
-) -> Result<(String, String)> {
+fn windows_task_action(definition: &Path, script: &str) -> Result<(String, String)> {
     let script = validated_supervisor_artifact_text("Windows supervisor script", script)?;
-    let powershell = system_root
-        .join("System32")
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe");
-    let powershell_text =
-        validated_supervisor_artifact_path("Windows PowerShell path", &powershell)?;
     let encoded = BASE64.encode(
         script
             .encode_utf16()
@@ -210,10 +199,7 @@ fn windows_task_action(
     );
     let launcher = definition.with_file_name(WINDOWS_TASK_LAUNCHER_NAME);
     let command = validated_supervisor_artifact_path("Windows launcher path", &launcher)?;
-    Ok((
-        command.to_owned(),
-        format!("{} {encoded}", windows_command_line_quote(powershell_text)),
-    ))
+    Ok((command.to_owned(), format!("-- {encoded}")))
 }
 
 pub fn windows_task_xml_bytes(xml: &str) -> Vec<u8> {
@@ -407,9 +393,7 @@ pub fn start_windows_supervisor(
     let launcher = identity
         .artifact_path()
         .with_file_name(WINDOWS_TASK_LAUNCHER_NAME);
-    if fs::read(&launcher).ok().as_deref() != Some(WINDOWS_TASK_LAUNCHER) {
-        write_atomic_supervisor_file(&launcher, WINDOWS_TASK_LAUNCHER)?;
-    }
+    write_atomic_supervisor_file_if_changed(&launcher, WINDOWS_TASK_LAUNCHER)?;
     let mut run = supervisor_command("schtasks", manager_environment);
     run.args(["/Run", "/TN"]).arg(identity.name());
     command_success(&mut run, "schtasks /Run")
@@ -582,8 +566,7 @@ pub fn windows_task_registration_matches(
         &windows_supervisor_daemon_lock_path(spec.identity())?,
         &windows_supervisor_owner_provenance_path(spec.identity())?,
     )?;
-    let (command, arguments) =
-        windows_task_action(spec.identity().artifact_path(), system_root, &script)?;
+    let (command, arguments) = windows_task_action(spec.identity().artifact_path(), &script)?;
     let registration = parse_windows_task_registration(xml)?;
     let trigger_identity_matches = windows_task_trigger_identity_matches(
         registration.logon_trigger_user_id.as_deref(),

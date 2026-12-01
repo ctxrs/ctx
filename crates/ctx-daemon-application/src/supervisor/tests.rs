@@ -544,10 +544,8 @@ fn windows_task_contract_is_current_user_restartable_and_spawns_with_a_clear_env
         .unwrap()
     };
     assert!(registration_matches(&xml));
-    // The launcher is signed independently, so verification must inspect the
-    // registered action and not compare launcher bytes on disk.
-    assert!(registration_matches(&xml));
     assert!(xml.contains("ctx-task-launcher.exe</Command>"));
+    assert!(!xml.contains("powershell.exe"));
     assert!(!registration_matches(&legacy_task_xml(
         &xml,
         Path::new(r"C:\Windows")

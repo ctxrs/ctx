@@ -325,14 +325,12 @@ for key, (platform, queue, os_name, arch) in native.items():
         fail(f"{key} accepted a companion/pair-envelope validator mutation")
 
 task_tests = keyed["windows-task-tests"]
-if task_tests.get("if") != (
-    'build.source != "schedule" && '
-    'build.env("CTX_PUBLIC_CLI_ARTIFACT_MATRIX") != "1" && '
-    '(build.branch == "main" || build.pull_request.id != null)'
-):
+if task_tests.get("if") != 'build.branch == "main" || build.pull_request.id != null':
     fail("Windows task tests must run on ordinary main and pull-request builds")
 if task_tests.get("command") != "scripts/buildkite/run-windows-task-tests.sh":
     fail("Windows task test step must use the native task test script")
+if task_tests.get("soft_fail") or task_tests.get("skip"):
+    fail("Windows task tests must not be soft-failed or skipped")
 task_agents = task_tests.get("agents", {})
 if (task_agents.get("queue"), task_agents.get("os"), task_agents.get("arch")) != (
     "windows-x64", "windows", "x86_64"

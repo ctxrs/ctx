@@ -437,7 +437,7 @@ if [[ "${needs_windows}" == "1" ]]; then
   install -m 0755 "${launcher_source}" "${windows_launcher_artifact}"
   if [[ "${official}" == "1" ]]; then
     scripts/run-windows-release-signing.sh launcher \
-      "${windows_launcher_artifact}" "${stage_dir}/launcher-signing"
+      "${windows_launcher_artifact}" "${artifact_stage}"
   fi
   windows_launcher_sha256="$(sha256_file "${windows_launcher_artifact}")"
 fi

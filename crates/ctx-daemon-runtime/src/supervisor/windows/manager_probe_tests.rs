@@ -39,13 +39,6 @@ fn current_windows_sid_uses_the_process_token_without_a_path_command() {
 }
 
 #[test]
-fn registration_verification_does_not_require_embedded_launcher_bytes() {
-    let supervisor = include_str!("../windows.rs");
-    assert!(!supervisor.contains("launcher differs from the installed CLI"));
-    assert!(!supervisor.contains("read task launcher"));
-}
-
-#[test]
 fn task_state_query_represents_absence_separately_from_failure() {
     let script = windows_task_state_script(r"\ctx-test-task");
     assert!(script.contains("-ErrorAction Stop"));

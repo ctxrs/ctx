@@ -392,6 +392,7 @@ exit 23
         self.assertIn('build_env+=("CTX_TASK_LAUNCHER=${windows_launcher_artifact}")', source)
         self.assertIn("ctx.exe does not embed the exact signed task launcher bytes", source)
         self.assertIn("windows_launcher_sha256", source)
+        self.assertIn('"${windows_launcher_artifact}" "${artifact_stage}"', source)
 
     def test_windows_signing_contract_and_secret_boundary_are_pinned(self) -> None:
         contract = json.loads(
