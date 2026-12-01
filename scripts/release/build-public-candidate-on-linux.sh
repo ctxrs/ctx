@@ -408,6 +408,40 @@ fi
 cargo_lock_sha256="$(sha256_file Cargo.lock)"
 version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(p["version"] for p in d["packages"] if p["name"]=="ctx"))')"
 
+windows_launcher_artifact=""
+windows_launcher_sha256=""
+if [[ "${needs_windows}" == "1" ]]; then
+  eval "$(python3 scripts/public-cli-release-targets.py shell windows-x64)"
+  launcher_triple="${CTX_PUBLIC_TARGET_TRIPLE}"
+  launcher_target_dir="${work_dir}/linux-release-factory/windows-x64-launcher"
+  launcher_cargo_home="${CARGO_HOME:-${HOME}/.cargo}"
+  [[ "${launcher_cargo_home}" == /* ]] || launcher_cargo_home="${repo_root}/${launcher_cargo_home}"
+  launcher_encoded_flags="$(python3 -c 'import os; print(os.environ.get("CARGO_ENCODED_RUSTFLAGS", "\x1f".join(os.environ.get("RUSTFLAGS", "").split())), end="")')"
+  for remap in "${repo_root}=/ctx/src" "${work_dir}=/ctx/build" "${launcher_cargo_home}=/ctx/cargo"; do
+    launcher_encoded_flags+="${launcher_encoded_flags:+$'\x1f'}--remap-path-prefix=${remap}"
+  done
+  launcher_build_env=(
+    "LZMA_API_STATIC=1"
+    "CARGO_TARGET_DIR=${launcher_target_dir}"
+    "CARGO_ENCODED_RUSTFLAGS=${launcher_encoded_flags}"
+    "CTX_RELEASE_BUILD_SOURCE_COMMIT=${source_commit}"
+    "CTX_RELEASE_BUILD_CARGO_LOCK_SHA256=${cargo_lock_sha256}"
+    "CTX_RELEASE_BUILD_TARGET=${launcher_triple}"
+  )
+  env "${launcher_build_env[@]}" \
+    "${cargo_zigbuild_bin}" zigbuild --manifest-path "${repo_root}/Cargo.toml" \
+      -p ctx-task-launcher --release --locked --target "${launcher_triple}" -j "${cargo_jobs}"
+  launcher_source="${launcher_target_dir}/${launcher_triple}/release/ctx-task-launcher.exe"
+  llvm-strip --strip-all "${launcher_source}"
+  windows_launcher_artifact="${stage_dir}/ctx-task-launcher.exe"
+  install -m 0755 "${launcher_source}" "${windows_launcher_artifact}"
+  if [[ "${official}" == "1" ]]; then
+    scripts/run-windows-release-signing.sh launcher \
+      "${windows_launcher_artifact}" "${artifact_stage}"
+  fi
+  windows_launcher_sha256="$(sha256_file "${windows_launcher_artifact}")"
+fi
+
 build_target() {
   local target_id="$1" platform triple build_triple binary raw target_dir
   local encoded_flags remap cargo_home="${CARGO_HOME:-${HOME}/.cargo}"
@@ -465,6 +499,9 @@ build_target() {
   if [[ "${target_id}" == macos-* ]]; then
     build_env+=("SDKROOT=${macos_sdk_root}" "MACOSX_DEPLOYMENT_TARGET=13.0")
   fi
+  if [[ "${target_id}" == "windows-x64" && -n "${windows_launcher_artifact:-}" ]]; then
+    build_env+=("CTX_TASK_LAUNCHER=${windows_launcher_artifact}")
+  fi
   env "${build_env[@]}" \
     "${cargo_zigbuild_bin}" zigbuild --manifest-path "${repo_root}/Cargo.toml" \
       "${cargo_feature_args[@]}" \
@@ -477,6 +514,15 @@ build_target() {
     llvm-strip -S -x "${target_dir}/${triple}/release/${raw}"
   fi
   install -m 0755 "${target_dir}/${triple}/release/${raw}" "${artifact_stage}/${binary}"
+  if [[ "${target_id}" == "windows-x64" ]]; then
+    python3 - "${artifact_stage}/${binary}" "${windows_launcher_artifact}" <<'PY'
+import pathlib, sys
+artifact = pathlib.Path(sys.argv[1]).read_bytes()
+launcher = pathlib.Path(sys.argv[2]).read_bytes()
+if launcher not in artifact:
+    raise SystemExit("ctx.exe does not embed the exact signed task launcher bytes")
+PY
+  fi
   if [[ "${target_id}" == "linux-x64" ]]; then
     "${artifact_stage}/${binary}" --version >"${artifact_stage}/${binary}.version"
     grep -Fx "ctx ${version}" "${artifact_stage}/${binary}.version" >/dev/null
@@ -569,6 +615,9 @@ for target_id in "${target_ids[@]}"; do
       --inspector-authority "${inspector_authority}" \
       --inspector-tool "${inspector_tool}"
     )
+    if [[ "${target_id}" == "windows-x64" ]]; then
+      build_info_args+=(--windows-task-launcher-sha256 "${windows_launcher_sha256}")
+    fi
     if [[ "${target_id}" == macos-* ]]; then
       build_info_args+=(
         --macos-sdk-sha256 "${macos_sdk_sha256}"
