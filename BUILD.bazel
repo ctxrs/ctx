@@ -1757,7 +1757,13 @@ non_rust_gate(
         "$(rootpath //tools/bazel:pinned_rustc)",
         "$(rootpath //tools/bazel:sdk_cargo_vendor_sources)",
     ],
-    data = NON_RUST_GATE_DATA + CARGO_WORKSPACE_PACKAGE_DATA + [
+    # This gate creates a deliberately pruned Cargo workspace containing only
+    # the two SDK crates. The full workspace package-data closure adds every
+    # crate's sources to the sandbox and makes Bazel analyze and stage the
+    # unrelated application workspace before the gate can start.
+    data = NON_RUST_GATE_DATA + [
+        "//crates/ctx-protocol:cargo_package_data",
+        "//crates/ctx-sdk:cargo_package_data",
         "//tools/bazel:pinned_cargo",
         "//tools/bazel:pinned_rustc",
         "//tools/bazel:sdk_cargo_vendor_sources",
