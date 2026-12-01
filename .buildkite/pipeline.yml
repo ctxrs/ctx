@@ -206,6 +206,8 @@ steps:
     depends_on: "public-cli-linux-factory"
     if: build.env("CTX_PUBLIC_CLI_ARTIFACT_MATRIX") == "1" && build.env("CTX_PUBLIC_CLI_NATIVE_SMOKE_MATRIX") == "1" && build.branch == "main" && build.pull_request.id == null
     command: |
+      CTX_WINDOWS_TASK_TESTS_REQUIRED=1 \
+        scripts/buildkite/run-windows-task-tests.sh
       scripts/buildkite/download-linux-factory-artifacts.sh "ctx.exe*"
       scripts/validate-public-cli-factory-artifact.sh \
         windows-x64 target/public-cli-artifacts \
@@ -220,6 +222,18 @@ steps:
     artifact_paths:
       - "target/public-cli-native-smoke/windows-x64/candidate-smoke.json"
       - "target/public-cli-native-smoke/windows-x64/ctx-windows-x64.native-execution.json"
+
+  - label: ":test_tube: Windows task launcher and supervisor tests"
+    key: "windows-task-tests"
+    if: build.source != "schedule" && build.env("CTX_PUBLIC_CLI_ARTIFACT_MATRIX") != "1" && (build.branch == "main" || build.pull_request.id != null)
+    command: scripts/buildkite/run-windows-task-tests.sh
+    agents:
+      queue: "windows-x64"
+      os: "windows"
+      arch: "x86_64"
+    concurrency: 1
+    concurrency_group: "ctx-public-cli-windows-native"
+    timeout_in_minutes: 30
 
   - label: ":package: stage signed unified release candidate"
     key: "github-release-candidate"

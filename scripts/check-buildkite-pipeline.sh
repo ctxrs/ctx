@@ -19,6 +19,10 @@ for required in \
     exit 1
   }
 done
+[[ -f scripts/buildkite/run-windows-task-tests.sh ]] || {
+  printf 'Buildkite Windows task test script missing\n' >&2
+  exit 1
+}
 
 python3 - "${pipeline}" <<'PY'
 from __future__ import annotations
@@ -70,6 +74,7 @@ required = {
     "public-cli-macos-x64-runtime-producer",
     "public-cli-macos-x64-native-smoke",
     "public-cli-windows-x64-native-smoke",
+    "windows-task-tests",
     "github-release-candidate",
     "github-release-assets",
     "semantic-model-archives",
@@ -277,6 +282,8 @@ for key, (platform, queue, os_name, arch) in native.items():
     ):
         fail(f"{key} has the wrong native runner")
     command = step.get("command", "")
+    if key == "public-cli-windows-x64-native-smoke" and "run-windows-task-tests.sh" not in command:
+        fail("Windows native job must run task-launcher tests")
     if command.count("download-linux-factory-artifacts.sh") != 1:
         fail(f"{key} must download exactly one Core factory artifact set")
     require_core_validator_call(key, platform, command)
@@ -316,6 +323,21 @@ for key, (platform, queue, os_name, arch) in native.items():
         pass
     else:
         fail(f"{key} accepted a companion/pair-envelope validator mutation")
+
+task_tests = keyed["windows-task-tests"]
+if task_tests.get("if") != (
+    'build.source != "schedule" && '
+    'build.env("CTX_PUBLIC_CLI_ARTIFACT_MATRIX") != "1" && '
+    '(build.branch == "main" || build.pull_request.id != null)'
+):
+    fail("Windows task tests must run on ordinary main and pull-request builds")
+if task_tests.get("command") != "scripts/buildkite/run-windows-task-tests.sh":
+    fail("Windows task test step must use the native task test script")
+task_agents = task_tests.get("agents", {})
+if (task_agents.get("queue"), task_agents.get("os"), task_agents.get("arch")) != (
+    "windows-x64", "windows", "x86_64"
+):
+    fail("Windows task tests must use the Windows native runner")
 
 candidate = keyed["github-release-candidate"]
 expected_candidate_dependencies = [
