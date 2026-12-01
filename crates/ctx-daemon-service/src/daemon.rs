@@ -1,7 +1,7 @@
 use std::{
     path::Path,
     sync::Arc,
-    time::{Duration as StdDuration, Instant},
+    time::{Duration as StdDuration, Instant, SystemTime},
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -470,8 +470,8 @@ where
         // Keep the catalog and route authority alive in both daemon modes.
         // Scheduled mode deliberately omits only the native filesystem
         // watcher, so periodic maintenance still has the same authority.
-        let mut watch_runtime = (!finite_worker)
-            .then(|| DaemonWatchRuntime::new(Arc::clone(&wakeup), ports.config));
+        let mut watch_runtime =
+            (!finite_worker).then(|| DaemonWatchRuntime::new(Arc::clone(&wakeup), ports.config));
         if let Some(watch_runtime) = watch_runtime.as_mut() {
             watch_runtime.reconcile_catalog_and_route_authority(
                 data_root,
@@ -485,17 +485,19 @@ where
                 },
                 false,
             );
-            if let (Some(source_refresh), Some(catalog)) = (
-                refresh_service
-                    .as_ref()
-                    .and(runtime.source_refresh_coordinator.as_deref()),
-                watch_runtime.catalog.snapshot(),
-            ) {
-                source_refresh.enqueue_overdue_hermes_exact_reconciliation(
-                    data_root,
-                    &catalog,
-                    source_route_ledger_now_ms(),
-                )?;
+            if runtime.config.daemon.scheduled_import_interval.is_none() {
+                if let (Some(source_refresh), Some(catalog)) = (
+                    refresh_service
+                        .as_ref()
+                        .and(runtime.source_refresh_coordinator.as_deref()),
+                    watch_runtime.catalog.snapshot(),
+                ) {
+                    source_refresh.enqueue_overdue_hermes_exact_reconciliation(
+                        data_root,
+                        &catalog,
+                        source_route_ledger_now_ms(),
+                    )?;
+                }
             }
         }
         // Linearize final handoff, Ready publication, and restart acknowledgement with durable intent.
@@ -539,7 +541,11 @@ where
             telemetry::deliver_active(observation, data_root, uploader_enabled, &events);
         }
         let mut next_safety_reconcile = Instant::now() + safety_interval;
-        let mut scheduled_import = scheduled_import::ScheduledImport::new(Instant::now());
+        let mut scheduled_import = scheduled_import::ScheduledImport::new(
+            Instant::now(),
+            SystemTime::now(),
+            runtime.config.daemon.scheduled_import_interval,
+        );
         // Recovery installs the coordinator once before IPC activation, and
         // configuration reload only starts or stops services around that same
         // coordinator. Retain one stable owner outside the hot scheduler loop
@@ -602,19 +608,19 @@ where
             if !finite_worker {
                 let watcher_required = runtime.config.daemon.scheduled_import_interval.is_none();
                 if let Some(watch_runtime) = watch_runtime.as_mut() {
-                    if watcher_required && watch_runtime.file_watcher.is_none() {
-                        watch_runtime.reconcile_catalog_and_route_authority(
-                            data_root,
-                            refresh_service
-                                .as_ref()
-                                .and(runtime.source_refresh_coordinator.as_deref()),
-                            WatchCatalogReconcileTrigger::Startup,
-                            false,
-                        );
-                    } else if !watcher_required {
-                        watch_runtime.stop_watcher();
-                    }
+                    watch_runtime.sync_watcher_policy(
+                        data_root,
+                        refresh_service
+                            .as_ref()
+                            .and(runtime.source_refresh_coordinator.as_deref()),
+                        watcher_required,
+                    );
                 }
+                scheduled_import.reconcile_interval(
+                    runtime.config.daemon.scheduled_import_interval,
+                    Instant::now(),
+                    SystemTime::now(),
+                );
             }
             ensure_daemon_ipc_services_healthy(query_service.as_ref(), refresh_service.as_ref())?;
             if !finite_worker {
@@ -717,6 +723,7 @@ where
                         .as_ref()
                         .and(daemon_scheduler_source_refresh(&source_refresh_coordinator)),
                     Instant::now(),
+                    SystemTime::now(),
                 );
             }
             if let Some(watch_runtime) = watch_runtime.as_mut() {
@@ -824,6 +831,7 @@ where
                 wait_for,
                 runtime.config.daemon.scheduled_import_interval,
                 now,
+                SystemTime::now(),
             );
             let wake = wakeup.wait(sharing_workers.wait_duration(wait_for));
             if wake.shutdown {
@@ -851,25 +859,28 @@ where
             if let Some(watch_runtime) = watch_runtime.as_mut() {
                 if safety_due {
                     next_safety_reconcile = Instant::now() + safety_interval;
-                    let safety_trigger = if runtime.config.daemon.scheduled_import_interval.is_some() {
-                        WatchCatalogReconcileTrigger::ScheduledSafetyTimeout
-                    } else {
-                        WatchCatalogReconcileTrigger::SafetyTimeout
-                    };
+                    let safety_trigger =
+                        if runtime.config.daemon.scheduled_import_interval.is_some() {
+                            WatchCatalogReconcileTrigger::ScheduledSafetyTimeout
+                        } else {
+                            WatchCatalogReconcileTrigger::SafetyTimeout
+                        };
                     watch_runtime.reconcile_catalog_and_route_authority(
                         data_root,
                         source_refresh,
                         safety_trigger,
                         false,
                     );
-                    if let (Some(source_refresh), Some(catalog)) =
-                        (source_refresh, watch_runtime.catalog.snapshot())
-                    {
-                        source_refresh.enqueue_overdue_hermes_exact_reconciliation(
-                            data_root,
-                            &catalog,
-                            source_route_ledger_now_ms(),
-                        )?;
+                    if runtime.config.daemon.scheduled_import_interval.is_none() {
+                        if let (Some(source_refresh), Some(catalog)) =
+                            (source_refresh, watch_runtime.catalog.snapshot())
+                        {
+                            source_refresh.enqueue_overdue_hermes_exact_reconciliation(
+                                data_root,
+                                &catalog,
+                                source_route_ledger_now_ms(),
+                            )?;
+                        }
                     }
                 }
                 let watch_reconcile_trigger = wake

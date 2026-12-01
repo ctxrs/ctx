@@ -771,7 +771,10 @@ Scheduled mode keeps the persistent daemon but does not watch the filesystem.
 Instead, the daemon submits the same refresh as `ctx import --all
 --incremental` every `indexing.interval_minutes` minutes (default `10`, from
 `1` to `1440`). The first refresh after the daemon starts is exhaustive, like
-the startup reconciliation of auto mode. Use it when continuously written
+the startup reconciliation of auto mode. Changing `indexing.interval_minutes`
+recomputes the next due time immediately, and deadlines track both wall-clock
+time (to catch up immediately after host sleep) and monotonic time (so backward
+clock steps cannot stall refreshes). Use it when continuously written
 agent transcripts keep automatic mode busy and a bounded refresh delay is
 acceptable:
 

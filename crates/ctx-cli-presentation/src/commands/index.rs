@@ -231,10 +231,7 @@ fn append_indexing_mode(document: &mut Document, report: &Value, ui: &Ui) {
     if let Some(interval) = interval_text.as_deref() {
         values.push(Field::new("Refresh interval", interval));
     }
-    document.append(fields(
-        ui.stdout_context(),
-        &values,
-    ));
+    document.append(fields(ui.stdout_context(), &values));
 }
 
 fn render_index_mode(report: &Value, changed: bool, ui: &Ui) -> Document {

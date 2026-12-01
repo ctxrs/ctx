@@ -30,18 +30,31 @@ pub(super) enum WatchCatalogReconcileTrigger {
 
 impl WatchCatalogReconcileTrigger {
     fn requests_catalog_refresh(self) -> bool {
-        matches!(self, Self::Startup | Self::ScheduledStartup | Self::ScheduledSafetyTimeout | Self::CatalogControl(_))
+        matches!(
+            self,
+            Self::Startup
+                | Self::ScheduledStartup
+                | Self::ScheduledSafetyTimeout
+                | Self::CatalogControl(_)
+        )
     }
 
     fn attempts_pending_catalog(self) -> bool {
         matches!(
             self,
-            Self::Startup | Self::ScheduledStartup | Self::ScheduledSafetyTimeout | Self::SafetyTimeout | Self::CatalogControl(_)
+            Self::Startup
+                | Self::ScheduledStartup
+                | Self::ScheduledSafetyTimeout
+                | Self::SafetyTimeout
+                | Self::CatalogControl(_)
         )
     }
 
     fn ensures_watcher(self) -> bool {
-        matches!(self, Self::Startup | Self::SafetyTimeout | Self::CatalogControl(_))
+        matches!(
+            self,
+            Self::Startup | Self::SafetyTimeout | Self::CatalogControl(_)
+        )
     }
 
     fn reconciles_roots(self) -> bool {
@@ -52,6 +65,21 @@ impl WatchCatalogReconcileTrigger {
                 | Self::WatcherRecovery
                 | Self::Filesystem
         )
+    }
+
+    fn schedules_watcherless_routes(self) -> bool {
+        matches!(
+            self,
+            Self::Startup
+                | Self::SafetyTimeout
+                | Self::CatalogControl(_)
+                | Self::WatcherRecovery
+                | Self::Filesystem
+        )
+    }
+
+    fn schedules_pending_missing_routes(self) -> bool {
+        !matches!(self, Self::ScheduledStartup | Self::ScheduledSafetyTimeout)
     }
 
     fn watermark(self) -> Option<EventWatermark> {
@@ -74,6 +102,10 @@ pub(super) struct DaemonWatchRuntime {
     // A configuration change awaiting submission, including changes arriving
     // while an older refresh still owns the queue.
     provider_root_refresh_pending: bool,
+    // Tracks whether the current daemon configuration expects a native watcher
+    // (`auto` mode) so live transitions from `scheduled` activate it once while
+    // a failed watcher in `auto` retries only on the safety cadence.
+    watcher_policy_active: bool,
     config: &'static dyn crate::DaemonConfigPort,
 }
 
@@ -88,12 +120,60 @@ impl DaemonWatchRuntime {
             file_watcher: None,
             catalog_refresh_pending: false,
             provider_root_refresh_pending: false,
+            watcher_policy_active: false,
             config,
         }
     }
 
     pub(super) fn stop_watcher(&mut self) {
         self.file_watcher.take();
+    }
+
+    pub(super) fn sync_watcher_policy(
+        &mut self,
+        data_root: &Path,
+        source_refresh: Option<&CoreRefreshEngine>,
+        watcher_required: bool,
+    ) {
+        let config = self.config;
+        self.sync_watcher_policy_with(
+            data_root,
+            source_refresh,
+            watcher_required,
+            |data_root| source_backed_watch_catalog(data_root, config),
+            DaemonFileWatcher::start,
+        );
+    }
+
+    pub(super) fn sync_watcher_policy_with<C, W>(
+        &mut self,
+        data_root: &Path,
+        source_refresh: Option<&CoreRefreshEngine>,
+        watcher_required: bool,
+        construct_catalog: C,
+        start_watcher: W,
+    ) where
+        C: FnMut(&Path) -> Result<SourceBackedWatchCatalog>,
+        W: FnMut(&Path, Arc<DaemonWakeup>, DaemonWatchCatalog) -> Result<DaemonFileWatcher>,
+    {
+        if !watcher_required {
+            self.watcher_policy_active = false;
+            self.stop_watcher();
+            return;
+        }
+        if !self.watcher_policy_active {
+            self.watcher_policy_active = true;
+            if self.file_watcher.is_none() {
+                self.reconcile_catalog_and_route_authority_with(
+                    data_root,
+                    source_refresh,
+                    WatchCatalogReconcileTrigger::Startup,
+                    false,
+                    construct_catalog,
+                    start_watcher,
+                );
+            }
+        }
     }
 
     #[cfg(test)]
@@ -199,6 +279,14 @@ impl DaemonWatchRuntime {
         C: FnMut(&Path) -> Result<SourceBackedWatchCatalog>,
         W: FnMut(&Path, Arc<DaemonWakeup>, DaemonWatchCatalog) -> Result<DaemonFileWatcher>,
     {
+        match trigger {
+            WatchCatalogReconcileTrigger::Startup => self.watcher_policy_active = true,
+            WatchCatalogReconcileTrigger::ScheduledStartup
+            | WatchCatalogReconcileTrigger::ScheduledSafetyTimeout => {
+                self.watcher_policy_active = false;
+            }
+            _ => {}
+        }
         if self
             .file_watcher
             .as_ref()
@@ -336,15 +424,19 @@ impl DaemonWatchRuntime {
                     .unwrap_or_else(|| EventWatermark::new(0, 0));
                 if watcher_unavailable {
                     source_refresh.install_watch_catalog(catalog.clone());
-                    // Without a watcher no provider-neutral observation can
-                    // close the event race. Poll every exact catalog route
-                    // through the ordinary fail-closed refresh path on each
-                    // safety pass until watcher recovery succeeds.
-                    source_refresh.schedule_startup_route_reconciliation(
-                        catalog.route_ids().cloned(),
-                        watermark,
-                        source_route_ledger_now_ms(),
-                    );
+                    if trigger.schedules_watcherless_routes() {
+                        // Without a watcher no provider-neutral observation can
+                        // close the event race. Poll every exact catalog route
+                        // through the ordinary fail-closed refresh path on each
+                        // safety pass until watcher recovery succeeds. Scheduled
+                        // mode intentionally omits the watcher and delegates all
+                        // refresh cadence to `ScheduledImport`.
+                        source_refresh.schedule_startup_route_reconciliation(
+                            catalog.route_ids().cloned(),
+                            watermark,
+                            source_route_ledger_now_ms(),
+                        );
+                    }
                 } else if recovering_uncertainty && catalog_published && roots_registered {
                     let covered_through = recovery_boundary.expect("uncertainty boundary");
                     match source_refresh.complete_watch_uncertainty_recovery(
@@ -374,8 +466,10 @@ impl DaemonWatchRuntime {
                 } else {
                     source_refresh.install_watch_catalog(catalog);
                 }
-                self.schedule_pending_missing_routes(data_root, source_refresh);
-                pending_missing_schedules = pending_missing_schedules.saturating_add(1);
+                if trigger.schedules_pending_missing_routes() {
+                    self.schedule_pending_missing_routes(data_root, source_refresh);
+                    pending_missing_schedules = pending_missing_schedules.saturating_add(1);
+                }
             }
         }
         if !coordinator_needs_authority {
