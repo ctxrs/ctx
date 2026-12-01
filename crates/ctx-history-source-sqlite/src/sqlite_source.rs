@@ -441,18 +441,9 @@ impl SqliteSourceDirectoryAuthority {
         database_name: &OsStr,
         mut report_progress: impl FnMut(SqliteSourceProgress) -> Result<(), E>,
     ) -> Result<SqliteSourceReadSnapshot, SqliteSourceProgressError<E>> {
-        let family = SqliteSourceFamily::open(self, database_name, || {})
-            .map_err(SqliteSourceProgressError::Source)?;
-        let evidence = family
-            .capture_revision_evidence()
-            .map_err(SqliteSourceProgressError::Source)?;
-        if !evidence.has_wal() {
-            return self.open_stable_snapshot_with_progress(database_name, report_progress);
-        }
-        match snapshot::open_root_handle_sqlite_source_snapshot_with_progress(
+        match snapshot::open_exhaustive_sqlite_source_snapshot_with_progress(
             self,
             database_name,
-            SqliteSourceSnapshotPolicy::PinnedReadOnlyWal,
             SqliteSourceSnapshotLimits::default(),
             &mut report_progress,
         ) {
@@ -783,7 +774,7 @@ impl SqliteSourceReadSnapshot {
         match self.policy {
             SqliteSourceSnapshotPolicy::ExactRevision => family.revalidate(&self.native_evidence),
             SqliteSourceSnapshotPolicy::PinnedReadOnlyWal => {
-                family.revalidate_database_identity(&self.native_evidence)
+                family.revalidate_database_identity_retained(&self.native_evidence)
             }
             SqliteSourceSnapshotPolicy::StablePrivateCopy
             | SqliteSourceSnapshotPolicy::SelectivePrivateCopy(_, _) => {

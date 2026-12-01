@@ -3,6 +3,7 @@ use super::*;
 mod committed_view;
 mod native_file;
 
+use native_file::read_at_exact;
 pub(super) use native_file::{
     validate_approved_parent_path, ExpectedObjectKind, NativeFileIdentity, NativeFileState,
 };
@@ -34,6 +35,18 @@ impl SqliteSourceFamily {
 
     pub(super) fn database_name(&self) -> &OsStr {
         &self.database.name
+    }
+
+    pub(super) fn database_uses_wal_journal(&self) -> SqliteSourceAccessResult<bool> {
+        let mut header = [0_u8; 2];
+        read_at_exact(self.database.file(), 18, &mut header).map_err(|source| {
+            SqliteSourceAccessError::Io {
+                operation: "reading the SQLite database journal-mode header",
+                path: self.database.path.clone(),
+                source,
+            }
+        })?;
+        Ok(header == [2, 2])
     }
 
     #[cfg(target_os = "linux")]
@@ -233,6 +246,94 @@ impl SqliteSourceFamily {
             .revalidate_identity(&self.authority, &expected.database.identity)
     }
 
+    /// Revalidates a pinned connection without opening, cloning, or closing
+    /// any database-family member. POSIX SQLite locks are process-wide per
+    /// pathname, so every such temporary handle could release the pinned
+    /// reader's lock.
+    pub(super) fn revalidate_database_identity_retained(
+        &self,
+        expected: &SqliteFamilyEvidence,
+    ) -> SqliteSourceAccessResult<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _ =
+            self.revalidation_count
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    Some(count.saturating_add(1))
+                });
+        self.authority.revalidate()?;
+        if self.authority.identity != expected.parent_identity {
+            return Err(SqliteSourceAccessError::SourceChanged);
+        }
+        self.database
+            .revalidate_identity_retained(&expected.database.identity)?;
+        let named =
+            NativeFileState::read_named(&self.database.path, ExpectedObjectKind::RegularFile)
+                .map_err(map_revalidation_error)?;
+        if named.identity != expected.database.identity {
+            return Err(SqliteSourceAccessError::SourceChanged);
+        }
+        Ok(())
+    }
+
+    /// The revision fence used while a pinned connection is active. Every
+    /// observation is an fstat or positioned read on this family's retained
+    /// handles. Pathname reopens are deliberately deferred until after the
+    /// connection has released its SQLite locks.
+    pub(super) fn revalidate_revision_retained(
+        &self,
+        expected: &SqliteFamilyEvidence,
+    ) -> SqliteSourceAccessResult<()> {
+        self.authority.revalidate()?;
+        if self.authority.identity != expected.parent_identity {
+            return Err(SqliteSourceAccessError::SourceChanged);
+        }
+        self.database.revalidate_retained(&expected.database)?;
+        if self.database.bounded_revision_token()? != expected.database_token {
+            return Err(SqliteSourceAccessError::SourceChanged);
+        }
+        match (&self.wal, &expected.wal) {
+            (Some(wal), Some(expected_state)) => {
+                wal.revalidate_retained(expected_state)?;
+                revalidate_named_member_identity(&self.wal_path, &expected_state.identity)?;
+                if wal.bounded_revision_token()?
+                    != expected
+                        .wal_token
+                        .ok_or(SqliteSourceAccessError::SourceChanged)?
+                {
+                    return Err(SqliteSourceAccessError::SourceChanged);
+                }
+            }
+            (None, None) => {}
+            _ => return Err(SqliteSourceAccessError::SourceChanged),
+        }
+        match (&self.shared_memory, &expected.shared_memory) {
+            (Some(shared_memory), Some(expected_state)) => {
+                shared_memory.revalidate_retained(expected_state)?;
+                revalidate_named_member_identity(
+                    &self.shared_memory_path,
+                    &expected_state.identity,
+                )?;
+                if expected.shared_memory_token.is_some()
+                    && shared_memory.content_digest()? != expected.shared_memory_token.unwrap()
+                {
+                    return Err(SqliteSourceAccessError::SourceChanged);
+                }
+            }
+            (None, None) => {}
+            _ => return Err(SqliteSourceAccessError::SourceChanged),
+        }
+        if std::fs::symlink_metadata(&self.journal_path).is_ok() {
+            return Err(SqliteSourceAccessError::SourceChanged);
+        }
+        if expected.has_wal()
+            && (expected.committed_wal_view.is_none()
+                || self.committed_wal_view()? != expected.committed_wal_view)
+        {
+            return Err(SqliteSourceAccessError::SourceChanged);
+        }
+        Ok(())
+    }
+
     pub(super) fn revalidate(
         &self,
         expected: &SqliteFamilyEvidence,
@@ -334,6 +435,19 @@ impl SqliteSourceFamily {
     }
 }
 
+fn revalidate_named_member_identity(
+    path: &Path,
+    expected: &NativeFileIdentity,
+) -> SqliteSourceAccessResult<()> {
+    let named = NativeFileState::read_named(path, ExpectedObjectKind::RegularFile)
+        .map_err(map_revalidation_error)?;
+    if named.identity == *expected {
+        Ok(())
+    } else {
+        Err(SqliteSourceAccessError::SourceChanged)
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct SqliteFamilyMember {
     opened: OpenedProviderSourceFile,
@@ -432,49 +546,55 @@ impl SqliteFamilyMember {
         }
     }
 
+    fn revalidate_retained(&self, expected: &NativeFileState) -> SqliteSourceAccessResult<()> {
+        if self.capture_state().map_err(map_revalidation_error)? == *expected {
+            Ok(())
+        } else {
+            Err(SqliteSourceAccessError::SourceChanged)
+        }
+    }
+
+    fn revalidate_identity_retained(
+        &self,
+        expected: &NativeFileIdentity,
+    ) -> SqliteSourceAccessResult<()> {
+        if self
+            .capture_state()
+            .map_err(map_revalidation_error)?
+            .identity
+            == *expected
+        {
+            Ok(())
+        } else {
+            Err(SqliteSourceAccessError::SourceChanged)
+        }
+    }
+
     fn bounded_revision_token(&self) -> SqliteSourceAccessResult<[u8; 32]> {
         let state = self.capture_state()?;
-        let mut file =
-            self.opened
-                .file()
-                .try_clone()
-                .map_err(|source| SqliteSourceAccessError::Io {
-                    operation: "retaining a SQLite source component for bounded revision evidence",
-                    path: self.path.clone(),
-                    source,
-                })?;
-        file.seek(SeekFrom::Start(0))
-            .map_err(|source| SqliteSourceAccessError::Io {
-                operation: "seeking a SQLite source component for bounded revision evidence",
-                path: self.path.clone(),
-                source,
-            })?;
         let prefix_len = usize::try_from(state.length.min(SQLITE_REVISION_TOKEN_BYTES as u64))
             .map_err(|_| SqliteSourceAccessError::SourceChanged)?;
         let mut prefix = vec![0_u8; prefix_len];
-        file.read_exact(&mut prefix)
-            .map_err(|source| SqliteSourceAccessError::Io {
+        read_at_exact(self.opened.file(), 0, &mut prefix).map_err(|source| {
+            SqliteSourceAccessError::Io {
                 operation: "reading a SQLite source component prefix for bounded revision evidence",
                 path: self.path.clone(),
                 source,
-            })?;
+            }
+        })?;
         let suffix_len = prefix_len;
         let mut suffix = vec![0_u8; suffix_len];
         if suffix_len > 0 {
-            file.seek(SeekFrom::Start(state.length - suffix_len as u64))
-                .map_err(|source| SqliteSourceAccessError::Io {
-                    operation:
-                        "seeking a SQLite source component suffix for bounded revision evidence",
-                    path: self.path.clone(),
-                    source,
-                })?;
-            file.read_exact(&mut suffix)
-                .map_err(|source| SqliteSourceAccessError::Io {
-                    operation:
-                        "reading a SQLite source component suffix for bounded revision evidence",
-                    path: self.path.clone(),
-                    source,
-                })?;
+            read_at_exact(
+                self.opened.file(),
+                state.length - suffix_len as u64,
+                &mut suffix,
+            )
+            .map_err(|source| SqliteSourceAccessError::Io {
+                operation: "reading a SQLite source component suffix for bounded revision evidence",
+                path: self.path.clone(),
+                source,
+            })?;
         }
         let mut digest = Sha256::new();
         digest.update(state.length.to_le_bytes());
@@ -486,36 +606,24 @@ impl SqliteFamilyMember {
     fn content_digest(&self) -> SqliteSourceAccessResult<[u8; 32]> {
         let state = self.capture_state()?;
         enforce_member_length_bound(&self.path, state.length, SQLITE_SHM_MAX_BYTES)?;
-        let mut file =
-            self.opened
-                .file()
-                .try_clone()
-                .map_err(|source| SqliteSourceAccessError::Io {
-                    operation: "retaining SQLite SHM for bounded content evidence",
-                    path: self.path.clone(),
-                    source,
-                })?;
-        file.seek(SeekFrom::Start(0))
-            .map_err(|source| SqliteSourceAccessError::Io {
-                operation: "seeking SQLite SHM for bounded content evidence",
-                path: self.path.clone(),
-                source,
-            })?;
         let mut remaining = state.length;
+        let mut offset = 0_u64;
         let mut buffer = vec![0_u8; SQLITE_COPY_BUFFER_BYTES];
         let mut digest = Sha256::new();
         digest.update(state.length.to_le_bytes());
         while remaining > 0 {
             let requested = usize::try_from(remaining.min(buffer.len() as u64))
                 .map_err(|_| SqliteSourceAccessError::SourceChanged)?;
-            file.read_exact(&mut buffer[..requested])
-                .map_err(|source| SqliteSourceAccessError::Io {
+            read_at_exact(self.opened.file(), offset, &mut buffer[..requested]).map_err(
+                |source| SqliteSourceAccessError::Io {
                     operation: "reading SQLite SHM for bounded content evidence",
                     path: self.path.clone(),
                     source,
-                })?;
+                },
+            )?;
             digest.update(&buffer[..requested]);
             remaining -= requested as u64;
+            offset += requested as u64;
         }
         Ok(digest.finalize().into())
     }

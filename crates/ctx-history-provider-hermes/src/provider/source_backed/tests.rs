@@ -636,6 +636,33 @@ fn projected_bodies(
     bodies
 }
 
+#[cfg(target_os = "linux")]
+fn proc_locks_contains_shm_read_lock(database: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let shm = database.with_file_name(format!(
+        "{}-shm",
+        database.file_name().unwrap().to_string_lossy()
+    ));
+    let Ok(inode) = fs::metadata(shm).map(|metadata| metadata.ino()) else {
+        return false;
+    };
+    let Ok(locks) = fs::read_to_string("/proc/locks") else {
+        return false;
+    };
+    locks.lines().any(|line| {
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        fields.len() >= 8
+            && fields[1] == "POSIX"
+            && fields[3] == "READ"
+            && fields[5].split(':').nth(2) == Some(&inode.to_string())
+            // SQLite's WAL_READ_LOCK byte 123 is reported as the one-byte
+            // range beginning at 124 by Linux /proc/locks on this VFS.
+            && matches!(fields[6], "123" | "124" | "128")
+            && fields[7] == fields[6]
+    })
+}
+
 #[test]
 fn concurrent_commit_cannot_mix_hermes_inventory_and_body_observations() {
     let temp = crate::test_support_paths::tempdir().unwrap();
@@ -725,6 +752,14 @@ fn fresh_exhaustive_capture_succeeds_with_a_live_wal_writer() {
         snapshot.strategy(),
         SqliteSourceSnapshotStrategy::PinnedReadOnlyWal
     );
+    #[cfg(target_os = "linux")]
+    assert!(
+        proc_locks_contains_shm_read_lock(&database),
+        "the pinned SQLite reader must retain its SHM read lock during projection"
+    );
+    snapshot.revalidate().unwrap();
+    #[cfg(target_os = "linux")]
+    assert!(proc_locks_contains_shm_read_lock(&database));
     let bodies = projected_bodies(&candidate, &snapshot, PARENT);
     assert!(!bodies.is_empty());
     assert_eq!(bodies[0], "parent stable needle");
