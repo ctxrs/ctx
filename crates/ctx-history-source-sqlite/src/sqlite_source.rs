@@ -812,8 +812,11 @@ impl SqliteSourceReadSnapshot {
         let approved_parent_path = family.approved_parent_path().to_path_buf();
         let database_name = family.database_name().to_os_string();
         let data_root = self.snapshot_context.data_root.clone();
-        drop(family);
         self.cleanup_snapshot_storage()?;
+        // SQLite's POSIX locks are process-wide for each database-family
+        // pathname. Keep the retained authority handles alive until after the
+        // pinned connection has released its locks.
+        drop(family);
         let fence = SqliteSourceTerminalFence {
             inner: Arc::new(SqliteSourceTerminalFenceInner {
                 data_root,
