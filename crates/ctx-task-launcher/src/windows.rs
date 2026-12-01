@@ -5,6 +5,7 @@ use std::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
+    path::PathBuf,
     ptr,
 };
 use windows_sys::Win32::{
@@ -38,6 +39,10 @@ pub(super) fn run() -> io::Result<u32> {
     {
         return Err(invalid());
     }
+    let program_text = program.to_str().ok_or_else(invalid)?;
+    if !is_windows_powershell_path(program_text) {
+        return Err(invalid());
+    }
     let program: Vec<_> = program.encode_wide().chain(Some(0)).collect();
     let mut command: Vec<_> =
         format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {script}")
@@ -56,6 +61,27 @@ pub(super) fn run() -> io::Result<u32> {
         }
     }
     Ok(code)
+}
+
+fn is_windows_powershell_path(program: &str) -> bool {
+    if program.is_empty() || program.chars().any(|character| character.is_control()) {
+        return false;
+    }
+    let Some(system_root) = env::var_os("SystemRoot") else {
+        return false;
+    };
+    let expected = PathBuf::from(system_root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    normalize_windows_path(program) == normalize_windows_path(&expected.to_string_lossy())
+}
+
+fn normalize_windows_path(path: &str) -> String {
+    path.replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
 }
 
 fn supervisor_job() -> io::Result<OwnedHandle> {
