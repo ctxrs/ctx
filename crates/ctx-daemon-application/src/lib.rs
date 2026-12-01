@@ -402,15 +402,19 @@ impl<'a> DaemonApplication<'a> {
         control::update_daemon_enabled(self.host, data_root, enabled)
     }
 
-    pub fn switch_daemon_enabled_mode(
+    pub fn update_daemon_indexing_mode<P>(
         &self,
         data_root: &Path,
-        persist_requested: impl FnMut() -> anyhow::Result<()>,
-        persist_previous: impl FnMut() -> anyhow::Result<()>,
+        requested_enabled: bool,
+        snapshot_previous: impl FnMut() -> anyhow::Result<P>,
+        persist_requested: impl FnMut(&P) -> anyhow::Result<bool>,
+        persist_previous: impl FnMut(&P) -> anyhow::Result<()>,
     ) -> std::result::Result<DaemonEnabledUpdate, DaemonEnabledUpdateError> {
-        control::switch_daemon_enabled_mode(
+        control::update_daemon_indexing_mode(
             self.host,
             data_root,
+            requested_enabled,
+            snapshot_previous,
             persist_requested,
             persist_previous,
         )

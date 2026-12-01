@@ -55,28 +55,58 @@ pub(super) fn update_daemon_enabled(
     )
 }
 
-pub(super) fn switch_daemon_enabled_mode(
+pub(super) fn update_daemon_indexing_mode<P>(
     host: &dyn DaemonApplicationHost,
     data_root: &Path,
-    persist_requested: impl FnMut() -> anyhow::Result<()>,
-    persist_previous: impl FnMut() -> anyhow::Result<()>,
+    requested_enabled: bool,
+    mut snapshot_previous: impl FnMut() -> anyhow::Result<P>,
+    mut persist_requested: impl FnMut(&P) -> anyhow::Result<bool>,
+    mut persist_previous: impl FnMut(&P) -> anyhow::Result<()>,
 ) -> Result<DaemonEnabledUpdate, DaemonEnabledUpdateError> {
     reject_hosted_uninstall(host)?;
     let _control = DaemonLifecycleControlLock::acquire(data_root)
         .map_err(DaemonEnabledUpdateError::Operation)?;
     reject_hosted_uninstall(host)?;
-    persist_and_apply_mode_switch_with_rollback(
-        persist_requested,
-        persist_previous,
+    let previous = snapshot_previous().map_err(DaemonEnabledUpdateError::Operation)?;
+    let restart_between_enabled_modes =
+        persist_requested(&previous).map_err(DaemonEnabledUpdateError::Operation)?;
+    apply_mode_update_with_rollback(
         || {
-            request_daemon_shutdown_and_wait(host, data_root)
-                .map_err(DaemonEnabledUpdateError::Operation)?;
-            supervisor::disable_daemon_supervisor(host, data_root)
-                .map_err(DaemonEnabledUpdateError::Operation)?;
+            ctx_daemon_runtime::block_daemon_enabled_after_config_for_test(
+                data_root,
+                requested_enabled,
+            )
+            .map_err(DaemonEnabledUpdateError::Operation)?;
+            if restart_between_enabled_modes {
+                stop_running_daemon_before_mode_switch(host, data_root)?;
+            }
             apply_configured_enabled(host, data_root)
         },
+        || persist_previous(&previous),
         || apply_configured_enabled(host, data_root).map(drop),
     )
+}
+
+fn stop_running_daemon_before_mode_switch(
+    host: &dyn DaemonApplicationHost,
+    data_root: &Path,
+) -> Result<(), DaemonEnabledUpdateError> {
+    stop_running_daemon_before_mode_switch_with(
+        || supervisor::disable_daemon_supervisor(host, data_root),
+        || request_daemon_shutdown_and_wait(host, data_root),
+    )
+}
+
+fn stop_running_daemon_before_mode_switch_with(
+    mut disable_supervisor: impl FnMut() -> anyhow::Result<()>,
+    mut shutdown_daemon: impl FnMut() -> anyhow::Result<()>,
+) -> Result<(), DaemonEnabledUpdateError> {
+    // Disable the OS supervisor before stopping the running daemon while
+    // `enabled = true` on disk so launchd/systemd cannot respawn the old owner
+    // while we wait for shutdown.
+    disable_supervisor().map_err(DaemonEnabledUpdateError::Operation)?;
+    shutdown_daemon().map_err(DaemonEnabledUpdateError::Operation)?;
+    Ok(())
 }
 
 pub(super) fn restart_daemon_with_current_environment(
@@ -193,13 +223,11 @@ fn persist_and_apply_enabled_with_rollback<T>(
     }
 }
 
-fn persist_and_apply_mode_switch_with_rollback<T>(
-    mut persist_requested: impl FnMut() -> anyhow::Result<()>,
-    mut persist_previous: impl FnMut() -> anyhow::Result<()>,
+fn apply_mode_update_with_rollback<T>(
     mut apply_requested: impl FnMut() -> Result<T, DaemonEnabledUpdateError>,
+    mut persist_previous: impl FnMut() -> anyhow::Result<()>,
     mut reconcile_previous: impl FnMut() -> Result<(), DaemonEnabledUpdateError>,
 ) -> Result<T, DaemonEnabledUpdateError> {
-    persist_requested().map_err(DaemonEnabledUpdateError::Operation)?;
     match apply_requested() {
         Ok(update) => Ok(update),
         Err(update_error) => {
@@ -217,6 +245,17 @@ fn persist_and_apply_mode_switch_with_rollback<T>(
             }
         }
     }
+}
+
+#[cfg(test)]
+fn persist_and_apply_mode_switch_with_rollback<T>(
+    mut persist_requested: impl FnMut() -> anyhow::Result<()>,
+    persist_previous: impl FnMut() -> anyhow::Result<()>,
+    apply_requested: impl FnMut() -> Result<T, DaemonEnabledUpdateError>,
+    reconcile_previous: impl FnMut() -> Result<(), DaemonEnabledUpdateError>,
+) -> Result<T, DaemonEnabledUpdateError> {
+    persist_requested().map_err(DaemonEnabledUpdateError::Operation)?;
+    apply_mode_update_with_rollback(apply_requested, persist_previous, reconcile_previous)
 }
 
 fn request_daemon_shutdown_and_wait(
@@ -418,6 +457,23 @@ mod tests {
             "auto",
             "failed mode switch must never strand configuration in manual"
         );
+    }
+
+    #[test]
+    fn enabled_mode_switch_disables_supervisor_before_stopping_daemon() {
+        let steps = RefCell::new(Vec::new());
+        stop_running_daemon_before_mode_switch_with(
+            || {
+                steps.borrow_mut().push("disable_supervisor");
+                Ok(())
+            },
+            || {
+                steps.borrow_mut().push("shutdown_daemon");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*steps.borrow(), vec!["disable_supervisor", "shutdown_daemon"]);
     }
 
     #[test]

@@ -28,8 +28,9 @@ mod toml_subset;
 pub use mutation::add_claude_root;
 pub use mutation::{
     add_provider_root_with_kind, persisted_daemon_enabled, persisted_indexing_mode,
-    remove_provider_root, set_auto_upgrade_mode, set_automatic_source_discovery_enabled,
-    set_daemon_enabled, set_indexing_interval_minutes, set_indexing_mode,
+    persisted_indexing_policy, remove_provider_root, restore_indexing_policy,
+    set_auto_upgrade_mode, set_automatic_source_discovery_enabled, set_daemon_enabled,
+    set_indexing_interval_minutes, set_indexing_mode, set_indexing_mode_and_interval_minutes,
     set_semantic_search_enabled, set_semantic_search_enabled_with_executor, write_default_config,
     ProviderRootMutation,
 };

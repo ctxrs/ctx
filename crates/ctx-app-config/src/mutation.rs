@@ -110,9 +110,73 @@ pub fn persisted_indexing_mode(data_root: &Path) -> Result<IndexingMode> {
     Ok(AppConfig::load_persisted(data_root)?.indexing.mode)
 }
 
+pub fn persisted_indexing_policy(data_root: &Path) -> Result<(IndexingMode, Option<u32>)> {
+    let config = AppConfig::load_persisted(data_root)?;
+    Ok((config.indexing.mode, config.indexing.interval_minutes))
+}
+
 pub fn set_indexing_mode(data_root: &Path, mode: IndexingMode) -> Result<()> {
+    set_indexing_mode_and_interval_minutes(data_root, mode, None)
+}
+
+/// Atomically persists `indexing.mode` and, when supplied,
+/// `indexing.interval_minutes` under one config mutation lock.
+pub fn set_indexing_mode_and_interval_minutes(
+    data_root: &Path,
+    mode: IndexingMode,
+    interval_minutes: Option<u64>,
+) -> Result<()> {
+    let validated_interval = interval_minutes
+        .map(|minutes| {
+            crate::toml_subset::validate_indexing_interval_minutes(
+                "indexing.interval_minutes",
+                minutes,
+            )
+        })
+        .transpose()?;
     edit_indexing_table(data_root, |document| {
-        indexing_table(document)?.insert("mode", toml_edit::value(mode.as_str()));
+        let indexing = indexing_table(document)?;
+        indexing.insert("mode", toml_edit::value(mode.as_str()));
+        if let Some(minutes) = validated_interval {
+            indexing.insert("interval_minutes", toml_edit::value(i64::from(minutes)));
+        }
+        if let Some(daemon) = document
+            .as_table_mut()
+            .get_mut("daemon")
+            .and_then(toml_edit::Item::as_table_mut)
+        {
+            daemon.remove("enabled");
+        }
+        Ok(())
+    })
+}
+
+/// Restores both `indexing.mode` and `indexing.interval_minutes` (removing
+/// `interval_minutes` when `None`) under one config mutation lock.
+pub fn restore_indexing_policy(
+    data_root: &Path,
+    mode: IndexingMode,
+    interval_minutes: Option<u32>,
+) -> Result<()> {
+    let validated_interval = interval_minutes
+        .map(|minutes| {
+            crate::toml_subset::validate_indexing_interval_minutes(
+                "indexing.interval_minutes",
+                u64::from(minutes),
+            )
+        })
+        .transpose()?;
+    edit_indexing_table(data_root, |document| {
+        let indexing = indexing_table(document)?;
+        indexing.insert("mode", toml_edit::value(mode.as_str()));
+        match validated_interval {
+            Some(minutes) => {
+                indexing.insert("interval_minutes", toml_edit::value(i64::from(minutes)));
+            }
+            None => {
+                indexing.remove("interval_minutes");
+            }
+        }
         if let Some(daemon) = document
             .as_table_mut()
             .get_mut("daemon")
