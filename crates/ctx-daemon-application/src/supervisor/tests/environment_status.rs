@@ -15,6 +15,18 @@ fn upgrade_resume_preserves_installed_contract_despite_observer_drift() -> Resul
     let sid = "S-1-0-0";
     let xml = ctx_daemon_runtime::windows_task_xml(&spec, system_root, sid)?;
     let manager = supervisor_manager_environment(&TestHost)?;
+    let launcher = spec
+        .identity()
+        .artifact_path()
+        .with_file_name("ctx-task-launcher.exe");
+    fs::write(&launcher, b"a different valid launcher image")?;
+    assert!(ctx_daemon_runtime::windows_task_registration_matches(
+        &xml,
+        &spec,
+        system_root,
+        sid,
+        &manager,
+    )?);
 
     env::set_var("LANG", "C.UTF-8");
     env::set_var("CTX_SEARCH_SEMANTIC", "true");

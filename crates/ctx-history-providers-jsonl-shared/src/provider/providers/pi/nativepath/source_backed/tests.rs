@@ -34,6 +34,36 @@ fn header_parent_presence_survives_unresolved_or_malformed_claims() {
 }
 
 #[test]
+fn pi_agent_scope_requires_omp_layout_and_parent_header() {
+    let header = r#"{"type":"session","id":"child","timestamp":"2026-01-01T00:00:00Z","parentSession":"parent"}"#;
+    let binding = parse_header_binding(
+        JsonlRecordRef::for_test(header.as_bytes(), 0),
+        SourceAnchorScope::Unqualified,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(binding.parent_session_claim_present);
+    assert_eq!(
+        pi_agent_scope(
+            Path::new("/sessions/2026-01-01T00-00-00-000Z_root/Worker.jsonl"),
+            true
+        ),
+        Some(AgentScope::Subagent)
+    );
+    assert_eq!(
+        pi_agent_scope(
+            Path::new("/sessions/2026-01-01T00-00-00-000Z_child.jsonl"),
+            false
+        ),
+        Some(AgentScope::Primary)
+    );
+    assert_eq!(
+        pi_agent_scope(Path::new("/sessions/project.jsonl"), true),
+        Some(AgentScope::Primary)
+    );
+}
+
+#[test]
 fn source_and_related_session_identities_are_root_scoped() {
     let released = source_key("same-session").unwrap();
     let compatibility = source_key_scoped("same-session", SourceAnchorScope::Unqualified).unwrap();
