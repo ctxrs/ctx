@@ -171,6 +171,28 @@ fn configured_claude_roots_add_to_automatic_discovery() {
 }
 
 #[test]
+fn configured_claude_projects_root_is_not_expanded_twice() {
+    let temp = tempdir();
+    let base = context(&temp, DiscoveryPlatform::Linux);
+    let projects = temp.path().join("relocated/.claude/projects");
+    fs::create_dir_all(&projects).unwrap();
+    let configured = ctx_history_capture_model::ProviderRootDefinition {
+        id: "relocated".to_owned(),
+        provider: CaptureProvider::Claude,
+        path: projects.clone(),
+        group: None,
+        kind: None,
+    };
+    let report = resolve_provider(
+        &base
+            .with_automatic_provider_discovery(false)
+            .with_configured_provider_roots(vec![configured]),
+        CaptureProvider::Claude,
+    );
+    assert_eq!(paths(&report), vec![projects]);
+}
+
+#[test]
 fn distinct_configured_root_ids_cannot_share_one_physical_root() {
     let temp = tempdir();
     let base = context(&temp, DiscoveryPlatform::Linux);

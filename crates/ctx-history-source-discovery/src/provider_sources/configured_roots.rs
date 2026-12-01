@@ -280,14 +280,31 @@ pub(super) fn expand_configured_roots_for_provider(
                     route_role,
                 }],
             ),
-            ConfiguredRootExpander::ClaudeHomeV1 => add_static_routes(
-                probes,
-                context.data_root(),
-                &mut report,
-                spec,
-                root,
-                CLAUDE_ROUTES,
-            ),
+            ConfiguredRootExpander::ClaudeHomeV1 => {
+                // Accept both the provider home (`.claude`) and its already
+                // expanded `projects` directory while preserving the named
+                // root identity and provenance.
+                let expansions = [StaticRouteExpansion {
+                    relative_path: &[],
+                    expected_path_kind: ConfiguredRootPathKind::Directory,
+                    source_format: "claude_projects_jsonl_tree",
+                    route_role: "claude-projects",
+                }];
+                let expansions = if root.path.file_name() == Some(std::ffi::OsStr::new("projects"))
+                {
+                    &expansions[..]
+                } else {
+                    CLAUDE_ROUTES
+                };
+                add_static_routes(
+                    probes,
+                    context.data_root(),
+                    &mut report,
+                    spec,
+                    root,
+                    expansions,
+                );
+            }
             ConfiguredRootExpander::CodexHomeV1 => add_static_routes(
                 probes,
                 context.data_root(),
