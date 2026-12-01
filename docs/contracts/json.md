@@ -1659,6 +1659,16 @@ eight distinct workspace values per displayed conversation. A successful
 plan always has `selection_complete: true`; all selected conversations are exported
 regardless of presentation limits.
 
+## Archive prune receipt
+
+`archive prune --format=json` reports `schema_version: 1`,
+`operation: "archive_prune"`, and a `receipt`. The receipt contains sorted
+`eligible_snapshot_ids` and `reclaimed_snapshot_ids`, their corresponding
+counts, byte totals, and `deferred_generations`. A snapshot staged in
+`archives/.prune/` is included in preview eligibility and in the reclaimed IDs
+when `--apply` completes recovery. Native roots fail instead of producing a
+receipt.
+
 ## ATIF v1.8 export
 
 `ctx show session <ctx-session-id> --format atif` writes a validated Harbor
