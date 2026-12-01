@@ -32,10 +32,7 @@ impl WatchCatalogReconcileTrigger {
     fn requests_catalog_refresh(self) -> bool {
         matches!(
             self,
-            Self::Startup
-                | Self::ScheduledStartup
-                | Self::ScheduledSafetyTimeout
-                | Self::CatalogControl(_)
+            Self::Startup | Self::ScheduledStartup | Self::CatalogControl(_)
         )
     }
 
