@@ -16,6 +16,7 @@ use windows_sys::Win32::{
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
         },
+        SystemInformation::GetSystemDirectoryW,
         Threading::{
             CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
             InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
@@ -26,24 +27,10 @@ use windows_sys::Win32::{
 };
 
 pub(super) fn run() -> io::Result<u32> {
-    let mut args = env::args_os().skip(1);
     let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
-    let program = args.next().ok_or_else(invalid)?;
-    let script = args.next().ok_or_else(invalid)?;
-    let script = script.to_str().ok_or_else(invalid)?;
-    if args.next().is_some()
-        || script.is_empty()
-        || !script
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"+/=".contains(&c))
-    {
-        return Err(invalid());
-    }
-    let program_text = program.to_str().ok_or_else(invalid)?;
-    if !is_windows_powershell_path(program_text) {
-        return Err(invalid());
-    }
-    let program: Vec<_> = program.encode_wide().chain(Some(0)).collect();
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let script = encoded_script(&args).ok_or_else(invalid)?;
+    let program = powershell_path()?;
     let mut command: Vec<_> =
         format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {script}")
             .encode_utf16()
@@ -63,25 +50,34 @@ pub(super) fn run() -> io::Result<u32> {
     Ok(code)
 }
 
-fn is_windows_powershell_path(program: &str) -> bool {
-    if program.is_empty() || program.chars().any(|character| character.is_control()) {
-        return false;
-    }
-    let Some(system_root) = env::var_os("SystemRoot") else {
-        return false;
-    };
-    let expected = PathBuf::from(system_root)
-        .join("System32")
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe");
-    normalize_windows_path(program) == normalize_windows_path(&expected.to_string_lossy())
+fn encoded_script(args: &[std::ffi::OsString]) -> Option<&str> {
+    let script = args.last()?.to_str()?;
+    (!script.is_empty()
+        && script
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"+/=".contains(&c)))
+    .then_some(script)
 }
 
-fn normalize_windows_path(path: &str) -> String {
-    path.replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
+fn powershell_path() -> io::Result<Vec<u16>> {
+    let mut buffer = vec![0u16; 260];
+    loop {
+        // SAFETY: the buffer is writable and its length is supplied accurately.
+        let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (length as usize) < buffer.len() {
+            let root = String::from_utf16(&buffer[..length as usize])
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+            let path = PathBuf::from(root)
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe");
+            return Ok(path.as_os_str().encode_wide().chain(Some(0)).collect());
+        }
+        buffer.resize(buffer.len() * 2, 0);
+    }
 }
 
 fn supervisor_job() -> io::Result<OwnedHandle> {
@@ -165,5 +161,21 @@ fn start_supervisor(
         };
         DeleteProcThreadAttributeList(list);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encoded_script;
+    use std::ffi::OsString;
+
+    #[test]
+    fn accepts_final_script_when_argv_zero_was_split() {
+        let args = [
+            OsString::from(r"C:\Users\John"),
+            OsString::from(r"Smith\AppData\ctx-task-launcher.exe"),
+            OsString::from("QQ=="),
+        ];
+        assert_eq!(encoded_script(&args), Some("QQ=="));
     }
 }

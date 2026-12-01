@@ -350,17 +350,6 @@ pub fn verify_windows_supervisor_registration(
     manager_environment: &SupervisorManagerEnvironment,
 ) -> Result<()> {
     verify_supervisor_environment(spec)?;
-    let launcher = spec
-        .identity()
-        .artifact_path()
-        .with_file_name(WINDOWS_TASK_LAUNCHER_NAME);
-    if fs::read(&launcher).with_context(|| format!("read task launcher {}", launcher.display()))?
-        != WINDOWS_TASK_LAUNCHER
-    {
-        return Err(anyhow!(
-            "ctx scheduled-task launcher differs from the installed CLI"
-        ));
-    }
     let system_root = manager_environment_value(manager_environment, "SystemRoot")
         .ok_or_else(|| anyhow!("Windows SystemRoot is unavailable"))?;
     let sid = crate::current_windows_user_sid()?;

@@ -386,6 +386,12 @@ exit 23
         self.assertLess(signing, checksum_loop)
         self.assertLess(signing, source.index('sha256_file "${artifact}"', signing))
         self.assertNotIn("signtool", source.lower())
+        launcher_signing = source.index("scripts/run-windows-release-signing.sh launcher")
+        windows_build = source.index('if [[ "${target_id}" == "windows-x64" ]]')
+        self.assertLess(launcher_signing, windows_build)
+        self.assertIn('build_env+=("CTX_TASK_LAUNCHER=${windows_launcher_artifact}")', source)
+        self.assertIn("ctx.exe does not embed the exact signed task launcher bytes", source)
+        self.assertIn("windows_launcher_sha256", source)
 
     def test_windows_signing_contract_and_secret_boundary_are_pinned(self) -> None:
         contract = json.loads(
@@ -538,6 +544,8 @@ exit 23
                     factory_inputs["macos_sdk"]["authority"],
                 )
             )
+        if selected["os"] == "windows":
+            arguments.extend(("--windows-task-launcher-sha256", "a" * 64))
         subprocess.run(arguments, check=True, capture_output=True, text=True)
         return artifact, output, selected
 

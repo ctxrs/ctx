@@ -409,6 +409,7 @@ cargo_lock_sha256="$(sha256_file Cargo.lock)"
 version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(p["version"] for p in d["packages"] if p["name"]=="ctx"))')"
 
 windows_launcher_artifact=""
+windows_launcher_sha256=""
 if [[ "${needs_windows}" == "1" ]]; then
   eval "$(python3 scripts/public-cli-release-targets.py shell windows-x64)"
   launcher_triple="${CTX_PUBLIC_TARGET_TRIPLE}"
@@ -438,6 +439,7 @@ if [[ "${needs_windows}" == "1" ]]; then
     scripts/run-windows-release-signing.sh launcher \
       "${windows_launcher_artifact}" "${stage_dir}/launcher-signing"
   fi
+  windows_launcher_sha256="$(sha256_file "${windows_launcher_artifact}")"
 fi
 
 build_target() {
@@ -512,6 +514,15 @@ build_target() {
     llvm-strip -S -x "${target_dir}/${triple}/release/${raw}"
   fi
   install -m 0755 "${target_dir}/${triple}/release/${raw}" "${artifact_stage}/${binary}"
+  if [[ "${target_id}" == "windows-x64" ]]; then
+    python3 - "${artifact_stage}/${binary}" "${windows_launcher_artifact}" <<'PY'
+import pathlib, sys
+artifact = pathlib.Path(sys.argv[1]).read_bytes()
+launcher = pathlib.Path(sys.argv[2]).read_bytes()
+if launcher not in artifact:
+    raise SystemExit("ctx.exe does not embed the exact signed task launcher bytes")
+PY
+  fi
   if [[ "${target_id}" == "linux-x64" ]]; then
     "${artifact_stage}/${binary}" --version >"${artifact_stage}/${binary}.version"
     grep -Fx "ctx ${version}" "${artifact_stage}/${binary}.version" >/dev/null
@@ -604,6 +615,9 @@ for target_id in "${target_ids[@]}"; do
       --inspector-authority "${inspector_authority}" \
       --inspector-tool "${inspector_tool}"
     )
+    if [[ "${target_id}" == "windows-x64" ]]; then
+      build_info_args+=(--windows-task-launcher-sha256 "${windows_launcher_sha256}")
+    fi
     if [[ "${target_id}" == macos-* ]]; then
       build_info_args+=(
         --macos-sdk-sha256 "${macos_sdk_sha256}"
