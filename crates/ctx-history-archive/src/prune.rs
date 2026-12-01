@@ -28,11 +28,14 @@ pub enum PruneStage {
 }
 
 #[cfg(test)]
-pub struct PruneTestHookGuard(Option<Box<dyn FnMut(PruneStage, &Path) -> Result<()>>>);
+type PruneHook = Box<dyn FnMut(PruneStage, &Path) -> Result<()>>;
+
+#[cfg(test)]
+pub struct PruneTestHookGuard(Option<PruneHook>);
 
 #[cfg(test)]
 thread_local! {
-    static PRUNE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(PruneStage, &Path) -> Result<()>>>> = const { std::cell::RefCell::new(None) };
+    static PRUNE_TEST_HOOK: std::cell::RefCell<Option<PruneHook>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]

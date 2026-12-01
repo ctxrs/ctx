@@ -187,7 +187,7 @@ fn staged_payload_is_swept_even_when_a_reader_defers_generation_pruning() {
     assert!(archives.join(".prune").join(&old.snapshot_id).is_dir());
 
     let reader = VerifiedIndex::open_pinned_generation(
-        &root.join("search/lexical"),
+        root.join("search/lexical"),
         &second_receipt.generation_id,
     )
     .unwrap();
