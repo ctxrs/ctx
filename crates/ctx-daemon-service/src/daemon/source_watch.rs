@@ -133,6 +133,13 @@ pub(super) fn watch_reconcile_trigger_for_wake(
         })
 }
 
+pub(super) fn update_daemon_failure_state(
+    failed: bool,
+    iteration: &super::DaemonIteration,
+) -> bool {
+    (failed && !iteration.core_refresh_succeeded) || iteration.failed
+}
+
 pub(super) fn should_write_active_watch_receipt(
     wake: &DaemonWake,
     safety_due: bool,
@@ -381,5 +388,38 @@ mod tests {
             false,
             refresh_timeout
         ));
+    }
+
+    #[test]
+    fn failure_state_clears_only_after_core_refresh_recovers() {
+        let idle = super::super::DaemonIteration::new(
+            false,
+            false,
+            crate::analytics::DaemonCycleStateV1::unknown(),
+        );
+        let failed = super::super::DaemonIteration::new(
+            false,
+            true,
+            crate::analytics::DaemonCycleStateV1::unknown(),
+        );
+        let mut recovered = super::super::DaemonIteration::new(
+            false,
+            false,
+            crate::analytics::DaemonCycleStateV1::unknown(),
+        );
+        recovered.core_refresh_succeeded = true;
+
+        let mut state = false;
+        state = update_daemon_failure_state(state, &idle);
+        assert!(!state);
+        state = update_daemon_failure_state(state, &failed);
+        assert!(state);
+        state = update_daemon_failure_state(state, &idle);
+        assert!(state, "idle cycles must not clear an unrecovered failure");
+        state = update_daemon_failure_state(state, &recovered);
+        assert!(
+            !state,
+            "a completed Core refresh must clear a prior transient failure"
+        );
     }
 }

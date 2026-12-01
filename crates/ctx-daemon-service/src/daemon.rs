@@ -63,7 +63,7 @@ pub(super) use source_watch::daemon_wait_duration;
 use source_watch::{
     classify_daemon_timeout_wakeup, daemon_scheduler_source_refresh, daemon_wait_plan,
     install_source_watch_ingress, should_write_active_watch_receipt, source_route_ledger_now_ms,
-    watch_reconcile_trigger_for_wake,
+    update_daemon_failure_state, watch_reconcile_trigger_for_wake,
 };
 use telemetry::{daemon_safety_reconcile_interval, DaemonTelemetry};
 use watch_runtime::{DaemonWatchRuntime, WatchCatalogReconcileTrigger};
@@ -82,6 +82,7 @@ use telemetry::{
 pub(super) struct DaemonIteration {
     pub(super) did_work: bool,
     pub(super) failed: bool,
+    pub(super) core_refresh_succeeded: bool,
     pub(super) telemetry_state: DaemonCycleStateV1,
     pub(super) continue_immediately: bool,
     pub(super) provider_refresh_events: Vec<PublicEventV1>,
@@ -92,6 +93,7 @@ impl DaemonIteration {
         Self {
             did_work,
             failed,
+            core_refresh_succeeded: false,
             telemetry_state,
             continue_immediately: false,
             provider_refresh_events: Vec::new(),
@@ -731,7 +733,7 @@ where
                 daemon_semantic_runtime_active(&runtime, query_service.as_ref()),
                 &config_reload.to_json(),
             )?;
-            failed |= iteration.failed;
+            failed = update_daemon_failure_state(failed, &iteration);
             if wakeup.shutdown_requested() {
                 break;
             }
