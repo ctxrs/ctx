@@ -726,6 +726,50 @@ fn safety_reconciliation_recovers_a_failed_startup_catalog_without_empty_authori
 }
 
 #[test]
+fn scheduled_catalog_runtime_can_activate_and_stop_the_native_watcher() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data_root = temp.path().join("data");
+    let provider_root = temp.path().join("provider");
+    let provider_file = provider_root.join("history.jsonl");
+    fs::create_dir_all(&data_root)?;
+    fs::create_dir_all(&provider_root)?;
+    fs::write(&provider_file, b"{\"event\":1}\n")?;
+    let catalog = daemon_watch_test_catalog(provider_file);
+    let coordinator = CoreRefreshEngine::new();
+    let wakeup = Arc::new(DaemonWakeup::default());
+    let mut watch_runtime =
+        DaemonWatchRuntime::new(Arc::clone(&wakeup), &crate::test_support::CONFIG);
+
+    watch_runtime.reconcile_catalog_and_route_authority_with(
+        &data_root,
+        Some(&coordinator),
+        WatchCatalogReconcileTrigger::ScheduledStartup,
+        false,
+        |_| Ok(catalog.clone()),
+        |_, _, _| -> Result<DaemonFileWatcher> {
+            panic!("scheduled startup must not create a native watcher")
+        },
+    );
+    assert!(watch_runtime.file_watcher.is_none());
+    assert!(watch_runtime.catalog.snapshot().is_some());
+    assert!(coordinator.watch_routes_initialized());
+
+    watch_runtime.reconcile_catalog_and_route_authority_with(
+        &data_root,
+        Some(&coordinator),
+        WatchCatalogReconcileTrigger::Startup,
+        false,
+        |_| Ok(catalog.clone()),
+        DaemonFileWatcher::start,
+    );
+    assert!(watch_runtime.file_watcher.is_some());
+
+    watch_runtime.stop_watcher();
+    assert!(watch_runtime.file_watcher.is_none());
+    Ok(())
+}
+
+#[test]
 fn safety_reconciliation_recreates_a_failed_startup_watcher_without_healthy_catalog_scans(
 ) -> Result<()> {
     let temp = tempfile::tempdir()?;

@@ -922,7 +922,7 @@ fn forced_rearm_emits_only_the_route_mutated_during_registration_overlap() {
 }
 
 #[test]
-fn rescan_and_backend_errors_require_catalog_reconciliation_and_rearm() {
+fn rescan_bursts_do_not_rearm_healthy_watcher_but_backend_errors_recover() {
     let data_root = Path::new("/tmp/ctx-data");
     let daemon_root = data_root.join("daemon");
     let provider_file = PathBuf::from("/tmp/provider/session.jsonl");
@@ -965,8 +965,19 @@ fn rescan_and_backend_errors_require_catalog_reconciliation_and_rearm() {
         Ok(rescan),
         EventWatermark::new(3, 2),
     );
-    assert_eq!(rescan_batch.reconcile, Some(EventWatermark::new(3, 2)));
-    assert!(rescan_batch.rearm);
+    assert!(rescan_batch.is_empty());
+    let mut burst = SourceWatchBatch::default();
+    for sequence in 3..32 {
+        burst.merge(record_watch_event(
+            &authority,
+            &counters,
+            data_root,
+            &daemon_root,
+            Ok(NativeWatchEvent::rescan(Vec::new())),
+            EventWatermark::new(3, sequence),
+        ));
+    }
+    assert!(burst.is_empty(), "rescan bursts stay coalesced and non-destructive");
 
     let error_batch = record_watch_event(
         &authority,
@@ -979,7 +990,7 @@ fn rescan_and_backend_errors_require_catalog_reconciliation_and_rearm() {
     assert_eq!(error_batch.reconcile, Some(EventWatermark::new(3, 3)));
     assert!(error_batch.rearm);
     let counters = counters.lock().unwrap();
-    assert_eq!(counters.rescan_notifications, 1);
+    assert_eq!(counters.rescan_notifications, 30);
     assert_eq!(counters.backend_errors, 1);
 }
 
