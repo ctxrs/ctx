@@ -1,4 +1,5 @@
 use super::*;
+use std::io::Write;
 
 #[test]
 fn systemic_and_consistency_errors_escape_leaf_isolation() {
@@ -264,6 +265,71 @@ fn copied_subagent_transcripts_admit_the_most_complete_copy() {
         vec![fs::canonicalize(&longest).unwrap().as_path()]
     );
     observe_terminal_membership(&sessions, &inventory).unwrap();
+}
+
+#[test]
+fn covered_copy_mutation_is_rejected_at_terminal_membership() {
+    let temp = tempfile::tempdir().unwrap();
+    let sessions = temp.path().join("sessions");
+    let project = sessions.join("-tmp-proj");
+    let shorter = write_session_dir_copy(
+        &project,
+        "2026-11-16T00-00-00-000Z_parent",
+        &subagent_transcript("Researcher", &["first"]),
+    );
+    write_session_dir_copy(
+        &project,
+        "2026-11-16T01-00-00-000Z_continued",
+        &subagent_transcript("Researcher", &["first", "second"]),
+    );
+
+    let adapter = PiJsonlAdapter::<()>::default();
+    let inventory = discover(&adapter, &sessions).unwrap();
+    assert_eq!(inventory.accepted_len(), 1);
+    assert_eq!(inventory.exact_dependencies().len(), 1);
+
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&shorter)
+        .unwrap()
+        .write_all(b"partial mutation")
+        .unwrap();
+    let error = observe_terminal_membership(&sessions, &inventory).unwrap_err();
+    assert!(
+        error.is_source_changed(),
+        "unexpected terminal error: {error}"
+    );
+}
+
+#[test]
+fn deleting_admitted_copy_leaves_the_remaining_route_unbound() {
+    let temp = tempfile::tempdir().unwrap();
+    let sessions = temp.path().join("sessions");
+    let project = sessions.join("-tmp-proj");
+    let admitted = write_session_dir_copy(
+        &project,
+        "2026-11-16T01-00-00-000Z_continued",
+        &subagent_transcript("Researcher", &["first", "second"]),
+    );
+    let copy = write_session_dir_copy(
+        &project,
+        "2026-11-16T00-00-00-000Z_parent",
+        &subagent_transcript("Researcher", &["first"]),
+    );
+
+    let adapter = PiJsonlAdapter::<()>::default();
+    let inventory = discover(&adapter, &sessions).unwrap();
+    assert_eq!(
+        inventory.accepted_leaves().next().unwrap().source_path(),
+        fs::canonicalize(&admitted).unwrap()
+    );
+    fs::remove_file(&admitted).unwrap();
+    let membership = observe_terminal_membership(&sessions, &inventory).unwrap();
+    let unbound: Vec<_> = membership
+        .unbound_routes()
+        .map(|(path, _, _)| path.to_path_buf())
+        .collect();
+    assert_eq!(unbound, vec![fs::canonicalize(copy).unwrap()]);
 }
 
 #[test]
