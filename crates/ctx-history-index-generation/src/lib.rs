@@ -110,6 +110,17 @@ pub const INDEX_GENERATIONS_DIRECTORY: &str = "index-generations";
 pub const ACTIVE_GENERATION_POINTER_FILE: &str = "active-generation.json";
 pub const GENERATION_WRITER_LOCK_FILE: &str = ".ctx-generation-writer.lock";
 
+/// Returns whether a sibling in `index-generations/` is an owned generation
+/// directory. Other siblings are writer staging and coordination state.
+pub fn is_generation_directory_name(name: &str) -> bool {
+    name.strip_prefix("generation-").is_some_and(|suffix| {
+        suffix.len() == 32
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
 pub fn manifest_path(root: &std::path::Path, generation_id: &str) -> std::path::PathBuf {
     root.join(MANIFEST_DIRECTORY)
         .join(format!("{generation_id}.json"))
