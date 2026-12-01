@@ -1,4 +1,7 @@
-use std::{io, path::PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -18,7 +21,6 @@ use {
         handle_protocol_message, McpHandled, McpServerIdentity, McpUsage, RequestDescriptor,
     },
     serde_json::json,
-    std::path::Path,
 };
 
 pub(crate) mod text;
@@ -125,6 +127,7 @@ impl McpUsagePort for RemoteUsage {
 }
 
 fn serve_stdio(data_root: PathBuf, graph_db: Option<PathBuf>) -> Result<()> {
+    recover_enabled_daemon_on_mcp_startup(&data_root);
     let graph_db = graph_database_at_startup(graph_db);
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -152,6 +155,32 @@ fn serve_stdio(data_root: PathBuf, graph_db: Option<PathBuf>) -> Result<()> {
         telemetry,
     )
     .map_err(|failure| failure.into_error())
+}
+
+fn mcp_startup_daemon_config(data_root: &Path) -> Option<ctx_app_config::AppConfig> {
+    if !ctx_app_config::AppConfig::config_path(data_root).exists()
+        && !data_root.join("daemon").exists()
+    {
+        return None;
+    }
+    let daemon_config = ctx_app_config::AppConfig::load(data_root).ok()?;
+    daemon_config
+        .automatic_indexing_enabled()
+        .then_some(daemon_config)
+}
+
+fn recover_enabled_daemon_on_mcp_startup(data_root: &Path) {
+    if crate::semantic::daemon_autostart_suppression_reason().is_some() {
+        return;
+    }
+    let Some(daemon_config) = mcp_startup_daemon_config(data_root) else {
+        return;
+    };
+    let _ = crate::semantic::autostart_daemon_and_wait(
+        data_root,
+        &daemon_config,
+        crate::DaemonTriggerCommandArg::Search,
+    );
 }
 
 fn graph_database_at_startup(explicit: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
@@ -387,5 +416,35 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn mcp_startup_daemon_recovery_respects_fresh_malformed_disabled_and_enabled_roots() {
+        let temp = tempfile::tempdir().unwrap();
+
+        let fresh_root = temp.path().join("fresh");
+        assert!(super::mcp_startup_daemon_config(&fresh_root).is_none());
+        assert!(!fresh_root.exists());
+
+        let malformed_root = temp.path().join("malformed");
+        std::fs::create_dir_all(&malformed_root).unwrap();
+        std::fs::write(
+            ctx_app_config::AppConfig::config_path(&malformed_root),
+            "[malformed\n",
+        )
+        .unwrap();
+        assert!(super::mcp_startup_daemon_config(&malformed_root).is_none());
+
+        let disabled_root = temp.path().join("disabled");
+        ctx_app_config::set_daemon_enabled(&disabled_root, false).unwrap();
+        assert!(super::mcp_startup_daemon_config(&disabled_root).is_none());
+
+        let enabled_root = temp.path().join("enabled");
+        ctx_app_config::set_daemon_enabled(&enabled_root, true).unwrap();
+        assert!(super::mcp_startup_daemon_config(&enabled_root).is_some());
+
+        let daemon_dir_only = temp.path().join("daemon-dir-only");
+        std::fs::create_dir_all(daemon_dir_only.join("daemon")).unwrap();
+        assert!(super::mcp_startup_daemon_config(&daemon_dir_only).is_some());
     }
 }
