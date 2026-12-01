@@ -30,4 +30,4 @@ if [[ "${CTX_WINDOWS_TASK_TESTS_REQUIRED:-0}" != "1" ]]; then
 fi
 
 printf 'Running native Windows task-launcher and supervisor tests\n'
-cargo nextest run -p ctx-task-launcher -p ctx-daemon-runtime --no-fail-fast
+cargo nextest run -p ctx-task-launcher -p ctx-daemon-runtime -p ctx-daemon-application --no-fail-fast
