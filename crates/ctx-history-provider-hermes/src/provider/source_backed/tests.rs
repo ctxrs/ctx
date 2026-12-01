@@ -710,6 +710,8 @@ fn fresh_exhaustive_capture_succeeds_with_a_live_wal_writer() {
     let candidate = candidate(&data_root, &database);
 
     let (ready_tx, ready_rx) = mpsc::sync_channel(0);
+    let (checkpoint_tx, checkpoint_rx) = mpsc::sync_channel(0);
+    let (checkpoint_done_tx, checkpoint_done_rx) = mpsc::sync_channel(0);
     let stop = Arc::new(AtomicBool::new(false));
     let writer_stop = Arc::clone(&stop);
     let writer_database = database.clone();
@@ -726,7 +728,13 @@ fn fresh_exhaustive_capture_succeeds_with_a_live_wal_writer() {
             )
             .unwrap();
         ready_tx.send(()).unwrap();
-        thread::sleep(std::time::Duration::from_millis(100));
+        checkpoint_rx.recv().unwrap();
+        let checkpoint = writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
+            .unwrap();
+        checkpoint_done_tx.send(checkpoint).unwrap();
         let mut id = 100_i64;
         while !writer_stop.load(Ordering::Acquire) {
             writer
@@ -760,6 +768,8 @@ fn fresh_exhaustive_capture_succeeds_with_a_live_wal_writer() {
     snapshot.revalidate().unwrap();
     #[cfg(target_os = "linux")]
     assert!(proc_locks_contains_shm_read_lock(&database));
+    checkpoint_tx.send(()).unwrap();
+    let (_busy, _log_frames) = checkpoint_done_rx.recv().unwrap();
     let bodies = projected_bodies(&candidate, &snapshot, PARENT);
     assert!(!bodies.is_empty());
     assert_eq!(bodies[0], "parent stable needle");
