@@ -1275,9 +1275,9 @@ ctx archive prune [--apply] --format json
 ```
 
 `archive prune` operates only on an archive-owned root. Without `--apply` it
-reports verified eligible snapshots and bytes. `--apply` reclaims those
-snapshots and reports the reclaimed counts. A staged `.prune` payload left by
-an interrupted apply is included in preview and recovery accounting.
+reports verified eligible snapshot IDs and bytes. `--apply` reclaims those
+snapshots and reports the reclaimed IDs and counts. A staged `.prune` payload
+left by an interrupted apply is included in preview and recovery accounting.
 
 ## JSON Contract
 

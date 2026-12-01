@@ -19,7 +19,8 @@ neither.
 - `ctx archive` exports, verifies and restores retained normalized history into
   an archive-owned local root, independently of native provider files.
   `ctx archive prune` previews or reclaims verified superseded snapshots only
-  in an archive-owned root. Native roots are refused.
+  in an archive-owned root. Native roots are refused. Its JSON receipt lists
+  the verified eligible and reclaimed snapshot IDs with their byte totals.
 - `ctx server` runs an opt-in beta single-node history server with collection
   read/publish/manage grants, durable upload receipts and exact citations.
 - `ctx remote` saves named connections and explicit sharing policies. An enabled

@@ -79,9 +79,10 @@ ctx --data-root ./recovered-history archive prune --apply --format json
 Pruning preserves snapshots referenced by the active and retained lexical
 generations and may defer while an older reader holds a generation. It
 reclaims a superseded snapshot only when the current view covers every
-original record in that copy. Preview reports verified eligible payloads;
-apply reports the objects and logical bytes it removed. The command does
-not change the searchable index or provider history.
+original record in that copy. Preview reports verified eligible payloads and
+their snapshot IDs; apply reports the IDs and logical bytes it removed. A
+staged `.prune` payload is included in both eligible and reclaimed ID lists.
+The command does not change the searchable index or provider history.
 
 
 Local search, conversation details, event enumeration, and locate output expose
