@@ -331,6 +331,12 @@ impl ProviderSourceRoot {
     /// children being added, removed, or updated. Inventory owners use
     /// [`Self::revalidate`] separately when they require an exact tree fence.
     pub fn revalidate_same_object(&self) -> Result<()> {
+        // macOS F_GETPATH is deliberately not a replacement for the named
+        // route check below. It reports a path for the retained descriptor,
+        // but cannot prove that the current directory entry at `named_path`
+        // still resolves to that object after a hard-link or replacement race.
+        // Keep the fstat plus no-follow reopen proof until an API can establish
+        // both facts without weakening the route's TOCTOU invariant.
         let current_metadata = provider_source_io_result(
             &self.inner.named_path,
             "provider source retained-directory metadata query",
