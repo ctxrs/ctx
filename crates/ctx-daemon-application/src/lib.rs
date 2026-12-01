@@ -402,6 +402,20 @@ impl<'a> DaemonApplication<'a> {
         control::update_daemon_enabled(self.host, data_root, enabled)
     }
 
+    pub fn switch_daemon_enabled_mode(
+        &self,
+        data_root: &Path,
+        persist_requested: impl FnMut() -> anyhow::Result<()>,
+        persist_previous: impl FnMut() -> anyhow::Result<()>,
+    ) -> std::result::Result<DaemonEnabledUpdate, DaemonEnabledUpdateError> {
+        control::switch_daemon_enabled_mode(
+            self.host,
+            data_root,
+            persist_requested,
+            persist_previous,
+        )
+    }
+
     pub fn prepare_daemon_status<'b>(
         &'b self,
         data_root: &'b Path,

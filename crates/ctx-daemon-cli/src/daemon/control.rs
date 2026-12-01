@@ -1,4 +1,12 @@
+use std::time::Duration;
+
+use serde_json::Value;
+
 use super::*;
+
+const DISABLED_INDEXING_MODE_FILE: &str = "disabled-indexing-mode.json";
+const LIFECYCLE_WAKEUP_TIMEOUT: Duration = Duration::from_millis(500);
+const LIFECYCLE_WAKEUP_RESPONSE_MAX_BYTES: u64 = 16 * 1024;
 
 pub fn run_daemon_command(
     args: DaemonArgs,
@@ -6,48 +14,83 @@ pub fn run_daemon_command(
     config: &DaemonRuntimeConfig,
     ui: &mut Ui,
 ) -> Result<()> {
-    let reload_persisted_config = matches!(
-        &args.command,
-        DaemonCommand::Enable(_) | DaemonCommand::Disable(_)
-    );
-    super::super::daemon_supervisor::with_daemon_run_application(
-        config,
-        reload_persisted_config,
-        |application| {
-            let started = Instant::now();
-            let operation = daemon_operation_for_command(&args.command);
-            let telemetry_root = data_root.clone();
-            let result = match args.command {
-                DaemonCommand::Run(args) => run_daemon(application, args, data_root, ui),
-                DaemonCommand::Status(args) => run_daemon_status(application, args, data_root, ui),
-                DaemonCommand::Enable(args) => {
-                    run_daemon_enabled_update(application, args, data_root, true, ui)
-                }
-                DaemonCommand::Disable(args) => {
-                    run_daemon_disable(application, args, data_root, ui)
-                }
+    match args.command {
+        DaemonCommand::Run(args) => super::super::daemon_supervisor::with_daemon_run_application(
+            config,
+            false,
+            |application| run_daemon(application, args, data_root, ui),
+        ),
+        DaemonCommand::Status(args) => {
+            super::super::daemon_supervisor::with_daemon_run_application(
+                config,
+                false,
+                |application| {
+                    let started = Instant::now();
+                    let telemetry_root = data_root.clone();
+                    let result = run_daemon_status(application, args, data_root, ui);
+                    application.observe_daemon_operation(
+                        &telemetry_root,
+                        ctx_daemon_application::DaemonObservedOperation::Status,
+                        result.is_ok(),
+                        started.elapsed(),
+                    );
+                    result
+                },
+            )
+        }
+        DaemonCommand::Enable(args) => {
+            let target_mode = resolve_daemon_enable_mode(&data_root)?;
+            super::super::daemon_supervisor::with_daemon_run_application_for_mode(
+                config,
+                target_mode,
+                |application| {
+                    let started = Instant::now();
+                    let telemetry_root = data_root.clone();
+                    let result = run_daemon_enabled_update(application, args, data_root, true, ui);
+                    if result.is_ok() {
+                        clear_disabled_indexing_mode(&telemetry_root);
+                    }
+                    application.observe_daemon_operation(
+                        &telemetry_root,
+                        ctx_daemon_application::DaemonObservedOperation::Enable,
+                        result.is_ok(),
+                        started.elapsed(),
+                    );
+                    result
+                },
+            )
+        }
+        DaemonCommand::Disable(args) => {
+            let previous = if args.prepare_uninstall {
+                None
+            } else {
+                Some(ctx_app_config::persisted_indexing_mode(&data_root)?)
             };
-            if let Some(operation) = operation {
-                application.observe_daemon_operation(
-                    &telemetry_root,
-                    operation,
-                    result.is_ok(),
-                    started.elapsed(),
-                );
-            }
-            result
-        },
-    )
-}
-
-fn daemon_operation_for_command(
-    command: &DaemonCommand,
-) -> Option<ctx_daemon_application::DaemonObservedOperation> {
-    match command {
-        DaemonCommand::Run(_) => None,
-        DaemonCommand::Status(_) => Some(ctx_daemon_application::DaemonObservedOperation::Status),
-        DaemonCommand::Enable(_) => Some(ctx_daemon_application::DaemonObservedOperation::Enable),
-        DaemonCommand::Disable(_) => Some(ctx_daemon_application::DaemonObservedOperation::Disable),
+            let rollback_mode = previous
+                .filter(|mode| mode.runs_daemon())
+                .unwrap_or(ctx_app_config::IndexingMode::Automatic);
+            super::super::daemon_supervisor::with_daemon_run_application_for_mode(
+                config,
+                rollback_mode,
+                |application| {
+                    let started = Instant::now();
+                    let telemetry_root = data_root.clone();
+                    let result = run_daemon_disable(application, args, data_root, ui);
+                    if result.is_ok() {
+                        if let Some(previous) = previous.filter(|mode| mode.runs_daemon()) {
+                            record_disabled_indexing_mode(&telemetry_root, previous);
+                        }
+                    }
+                    application.observe_daemon_operation(
+                        &telemetry_root,
+                        ctx_daemon_application::DaemonObservedOperation::Disable,
+                        result.is_ok(),
+                        started.elapsed(),
+                    );
+                    result
+                },
+            )
+        }
     }
 }
 
@@ -122,16 +165,101 @@ pub fn update_indexing_mode(
     let previous = ctx_app_config::persisted_indexing_mode(data_root)?;
     if previous.runs_daemon() && mode.runs_daemon() && previous != mode {
         // `auto` and `scheduled` both keep the daemon enabled but differ in
-        // whether it watches the filesystem, which the running owner fixes at
-        // startup. Stop it through the ordinary disable path, then start it
-        // again under the requested mode.
-        with_daemon_run_application_for_mode(config, previous, |application| {
-            apply_indexing_mode(application, data_root, false)
-        })?;
+        // whether it watches the filesystem. Switch atomically under one
+        // lifecycle control lock without writing `manual`, rolling back to
+        // `previous` if the replacement fails to start.
+        let update = with_daemon_run_application_for_mode(
+            config,
+            mode,
+            |application| -> Result<crate::IndexingModeUpdate> {
+                let update = application
+                    .switch_daemon_enabled_mode(
+                        data_root,
+                        || ctx_app_config::set_indexing_mode(data_root, mode),
+                        || ctx_app_config::set_indexing_mode(data_root, previous),
+                    )
+                    .map_err(daemon_enabled_update_error)?;
+                Ok(crate::IndexingModeUpdate {
+                    automatic: update.enabled,
+                    running: update.running,
+                    pid: update.pid,
+                    persistent: update.persistent,
+                    supervisor: update.supervisor.into_json(),
+                })
+            },
+        )?;
+        clear_disabled_indexing_mode(data_root);
+        return Ok(update);
     }
-    with_daemon_run_application_for_mode(config, mode, |application| {
-        apply_indexing_mode(application, data_root, mode.runs_daemon())
-    })
+    let rollback_or_enabled_mode = if mode.runs_daemon() {
+        mode
+    } else if previous.runs_daemon() {
+        previous
+    } else {
+        ctx_app_config::IndexingMode::Automatic
+    };
+    let update =
+        with_daemon_run_application_for_mode(config, rollback_or_enabled_mode, |application| {
+            apply_indexing_mode(application, data_root, mode.runs_daemon())
+        })?;
+    if mode.runs_daemon() {
+        clear_disabled_indexing_mode(data_root);
+        if previous == mode && mode == ctx_app_config::IndexingMode::Scheduled {
+            // Wake a running scheduled daemon so an updated interval takes
+            // effect immediately rather than waiting for the previous deadline.
+            let _ = ctx_daemon_service::daemon_source_refresh_request(
+                data_root,
+                crate::compact_json(json!({
+                    "schema_version": 1,
+                    "op": "lifecycle_wakeup",
+                })),
+                LIFECYCLE_WAKEUP_TIMEOUT,
+                LIFECYCLE_WAKEUP_RESPONSE_MAX_BYTES,
+            );
+        }
+    } else if previous.runs_daemon() {
+        record_disabled_indexing_mode(data_root, previous);
+    }
+    Ok(update)
+}
+
+fn disabled_indexing_mode_path(data_root: &Path) -> PathBuf {
+    data_root.join("daemon").join(DISABLED_INDEXING_MODE_FILE)
+}
+
+fn record_disabled_indexing_mode(data_root: &Path, previous: ctx_app_config::IndexingMode) {
+    if !previous.runs_daemon() {
+        return;
+    }
+    let _ = ctx_daemon_runtime::write_private_json_file(
+        &disabled_indexing_mode_path(data_root),
+        &json!({
+            "schema_version": 1,
+            "mode": previous.as_str(),
+        }),
+    );
+}
+
+fn read_disabled_indexing_mode(data_root: &Path) -> Option<ctx_app_config::IndexingMode> {
+    let text = std::fs::read_to_string(disabled_indexing_mode_path(data_root)).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    match value.get("mode").and_then(Value::as_str)? {
+        "auto" => Some(ctx_app_config::IndexingMode::Automatic),
+        "scheduled" => Some(ctx_app_config::IndexingMode::Scheduled),
+        _ => None,
+    }
+}
+
+fn clear_disabled_indexing_mode(data_root: &Path) {
+    let _ = std::fs::remove_file(disabled_indexing_mode_path(data_root));
+}
+
+fn resolve_daemon_enable_mode(data_root: &Path) -> Result<ctx_app_config::IndexingMode> {
+    let current = ctx_app_config::persisted_indexing_mode(data_root)?;
+    if current.runs_daemon() {
+        return Ok(current);
+    }
+    Ok(read_disabled_indexing_mode(data_root).unwrap_or(ctx_app_config::IndexingMode::Automatic))
 }
 
 fn apply_indexing_mode(
@@ -211,4 +339,212 @@ pub(crate) fn remove_released_daemon_service_artifacts(data_root: &Path) -> Resu
     ]
     .map(|service| ctx_daemon_service::daemon_service_endpoint_path(data_root, service));
     ctx_daemon_runtime::remove_released_daemon_service_endpoints(data_root, &endpoint_paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ctx_app_config::IndexingMode;
+    use ctx_daemon_application::{
+        DaemonApplication, DaemonApplicationHost, DaemonConfigSnapshot, DaemonEndpointObservation,
+        DaemonHostRunRequest, DaemonMode, DaemonTrigger,
+    };
+
+    use super::*;
+
+    struct FailingSwitchHost {
+        config_calls: AtomicUsize,
+    }
+
+    impl FailingSwitchHost {
+        fn new() -> Self {
+            Self {
+                config_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl DaemonApplicationHost for FailingSwitchHost {
+        fn persistent_daemon_spawned(&self, _data_root: &Path) {}
+        fn hosted_uninstall_active(&self) -> Result<bool> {
+            Ok(false)
+        }
+        fn hosted_uninstall_active_for_executable(&self, _executable: &Path) -> Result<bool> {
+            Ok(false)
+        }
+        fn managed_install_executable(&self) -> Result<Option<PathBuf>> {
+            Ok(None)
+        }
+        fn installation_upgrade_active(&self) -> Result<bool> {
+            Ok(false)
+        }
+        fn automatic_upgrade_recovery_allowed(&self, _data_root: &Path) -> Result<bool> {
+            Ok(false)
+        }
+        fn daemon_config(&self, data_root: &Path) -> Result<DaemonConfigSnapshot> {
+            let call = self.config_calls.fetch_add(1, Ordering::SeqCst);
+            let mode = ctx_app_config::persisted_indexing_mode(data_root)?;
+            if call == 0 {
+                // Inject a failure during the requested switch to scheduled mode.
+                anyhow::bail!("injected scheduled startup failure");
+            }
+            Ok(DaemonConfigSnapshot {
+                enabled: mode.runs_daemon(),
+                mode: DaemonMode::Full,
+                semantic_enabled: false,
+                semantic_executor: "builtin".to_owned(),
+                semantic_contract_fingerprint: "test".to_owned(),
+                semantic_builtin_throttling_configured: true,
+                semantic_builtin_throttling_effective: Some(true),
+            })
+        }
+        fn observe_daemon_config(&self, data_root: &Path) -> Result<DaemonConfigSnapshot> {
+            self.daemon_config(data_root)
+        }
+        fn persisted_daemon_enabled(&self, data_root: &Path) -> Result<bool> {
+            ctx_app_config::persisted_daemon_enabled(data_root)
+        }
+        fn defer_restart_for_upgrade_handoff(
+            &self,
+            _data_root: &Path,
+            _trigger: DaemonTrigger,
+        ) -> Result<Option<ctx_daemon_runtime::DaemonHandoffRestartDeferral>> {
+            Ok(None)
+        }
+        fn request_lifecycle_wakeup(
+            &self,
+            _data_root: &Path,
+            _request: Value,
+            _timeout: Duration,
+            _response_limit: u64,
+        ) -> Result<Option<Value>> {
+            Ok(None)
+        }
+        fn home_dir(&self) -> Option<PathBuf> {
+            std::env::var_os("HOME").map(PathBuf::from)
+        }
+        fn run_daemon_service(
+            &self,
+            _data_root: &Path,
+            _request: DaemonHostRunRequest,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn set_daemon_enabled(&self, data_root: &Path, enabled: bool) -> Result<()> {
+            ctx_app_config::set_daemon_enabled(data_root, enabled)
+        }
+        fn request_daemon_shutdown(
+            &self,
+            _data_root: &Path,
+            _timeout: Duration,
+            _response_limit: u64,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn terminate_current_executable_daemon(&self, _data_root: &Path) -> Result<()> {
+            Ok(())
+        }
+        fn remove_released_daemon_service_artifacts(&self, _data_root: &Path) -> Result<()> {
+            Ok(())
+        }
+        fn cancel_core_finalization_generation_lease(
+            &self,
+            _data_root: &Path,
+            _reason: &str,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn observe_source_refresh_endpoint(
+            &self,
+            _identity_path: &Path,
+        ) -> DaemonEndpointObservation {
+            DaemonEndpointObservation {
+                available: false,
+                transport: None,
+                owner_pid: None,
+                address: None,
+            }
+        }
+        fn deliver_daemon_events(
+            &self,
+            _data_root: &Path,
+            _events: &[ctx_client_observability::analytics::PublicEventV1],
+        ) {
+        }
+    }
+
+    #[test]
+    fn failed_auto_to_scheduled_switch_rolls_back_config_to_auto_not_manual() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_root = temp.path();
+        ctx_app_config::set_indexing_mode(data_root, IndexingMode::Automatic).unwrap();
+        let host = FailingSwitchHost::new();
+        let application = DaemonApplication::new(&host);
+
+        let err = application
+            .switch_daemon_enabled_mode(
+                data_root,
+                || ctx_app_config::set_indexing_mode(data_root, IndexingMode::Scheduled),
+                || ctx_app_config::set_indexing_mode(data_root, IndexingMode::Automatic),
+            )
+            .unwrap_err();
+        let message = format!("{:?}", err);
+        assert!(
+            message.contains("injected scheduled startup failure"),
+            "{message}"
+        );
+        assert_eq!(
+            ctx_app_config::persisted_indexing_mode(data_root).unwrap(),
+            IndexingMode::Automatic,
+            "failed auto-to-scheduled switch must roll back to auto, not manual"
+        );
+    }
+
+    #[test]
+    fn daemon_enable_after_disable_restores_previously_configured_scheduled_mode() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_root = temp.path();
+
+        // Configured as scheduled with custom interval.
+        ctx_app_config::set_indexing_mode(data_root, IndexingMode::Scheduled).unwrap();
+        ctx_app_config::set_indexing_interval_minutes(data_root, 15).unwrap();
+        assert_eq!(
+            resolve_daemon_enable_mode(data_root).unwrap(),
+            IndexingMode::Scheduled,
+            "enable while already scheduled must keep scheduled"
+        );
+
+        // Simulate disable: record previous mode and persist manual.
+        let previous = ctx_app_config::persisted_indexing_mode(data_root).unwrap();
+        ctx_app_config::set_indexing_mode(data_root, IndexingMode::Manual).unwrap();
+        record_disabled_indexing_mode(data_root, previous);
+        assert_eq!(
+            resolve_daemon_enable_mode(data_root).unwrap(),
+            IndexingMode::Scheduled
+        );
+
+        // Repeated disable while already manual must not overwrite the remembered mode.
+        let second_previous = ctx_app_config::persisted_indexing_mode(data_root).unwrap();
+        record_disabled_indexing_mode(data_root, second_previous);
+        assert_eq!(
+            resolve_daemon_enable_mode(data_root).unwrap(),
+            IndexingMode::Scheduled
+        );
+
+        // Re-enable restores scheduled and keeps the configured interval_minutes.
+        let restored = resolve_daemon_enable_mode(data_root).unwrap();
+        ctx_app_config::set_indexing_mode(data_root, restored).unwrap();
+        clear_disabled_indexing_mode(data_root);
+        let config = ctx_app_config::AppConfig::load(data_root).unwrap();
+        assert_eq!(config.indexing.mode, IndexingMode::Scheduled);
+        assert_eq!(config.indexing.interval_minutes, Some(15));
+
+        // Fresh manual config with no remembered mode defaults to auto.
+        ctx_app_config::set_indexing_mode(data_root, IndexingMode::Manual).unwrap();
+        assert_eq!(
+            resolve_daemon_enable_mode(data_root).unwrap(),
+            IndexingMode::Automatic
+        );
+    }
 }

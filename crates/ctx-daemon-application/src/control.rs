@@ -55,6 +55,30 @@ pub(super) fn update_daemon_enabled(
     )
 }
 
+pub(super) fn switch_daemon_enabled_mode(
+    host: &dyn DaemonApplicationHost,
+    data_root: &Path,
+    persist_requested: impl FnMut() -> anyhow::Result<()>,
+    persist_previous: impl FnMut() -> anyhow::Result<()>,
+) -> Result<DaemonEnabledUpdate, DaemonEnabledUpdateError> {
+    reject_hosted_uninstall(host)?;
+    let _control = DaemonLifecycleControlLock::acquire(data_root)
+        .map_err(DaemonEnabledUpdateError::Operation)?;
+    reject_hosted_uninstall(host)?;
+    persist_and_apply_mode_switch_with_rollback(
+        persist_requested,
+        persist_previous,
+        || {
+            request_daemon_shutdown_and_wait(host, data_root)
+                .map_err(DaemonEnabledUpdateError::Operation)?;
+            supervisor::disable_daemon_supervisor(host, data_root)
+                .map_err(DaemonEnabledUpdateError::Operation)?;
+            apply_configured_enabled(host, data_root)
+        },
+        || apply_configured_enabled(host, data_root).map(drop),
+    )
+}
+
 pub(super) fn restart_daemon_with_current_environment(
     host: &dyn DaemonApplicationHost,
     data_root: &Path,
@@ -157,6 +181,32 @@ fn persist_and_apply_enabled_with_rollback<T>(
                 .and_then(|()| {
                     apply(previous_enabled)
                         .map(drop)
+                        .map_err(|error| anyhow!("reconcile previous indexing mode: {error:?}"))
+                });
+            match rollback {
+                Ok(()) => Err(update_error),
+                Err(rollback_error) => Err(DaemonEnabledUpdateError::Operation(anyhow!(
+                    "indexing mode update failed ({update_error:?}) and rollback failed: {rollback_error:#}"
+                ))),
+            }
+        }
+    }
+}
+
+fn persist_and_apply_mode_switch_with_rollback<T>(
+    mut persist_requested: impl FnMut() -> anyhow::Result<()>,
+    mut persist_previous: impl FnMut() -> anyhow::Result<()>,
+    mut apply_requested: impl FnMut() -> Result<T, DaemonEnabledUpdateError>,
+    mut reconcile_previous: impl FnMut() -> Result<(), DaemonEnabledUpdateError>,
+) -> Result<T, DaemonEnabledUpdateError> {
+    persist_requested().map_err(DaemonEnabledUpdateError::Operation)?;
+    match apply_requested() {
+        Ok(update) => Ok(update),
+        Err(update_error) => {
+            let rollback = persist_previous()
+                .context("restore previous indexing mode configuration")
+                .and_then(|()| {
+                    reconcile_previous()
                         .map_err(|error| anyhow!("reconcile previous indexing mode: {error:?}"))
                 });
             match rollback {
@@ -300,6 +350,74 @@ mod tests {
         assert!(matches!(error, DaemonEnabledUpdateError::Supervisor(_)));
         assert!(!persisted.get());
         assert_eq!(*applications.borrow(), vec![true, false]);
+    }
+
+    #[test]
+    fn failed_auto_to_scheduled_switch_rolls_back_to_previous_mode_not_manual() {
+        let persisted = RefCell::new("auto");
+        let history = RefCell::new(Vec::new());
+
+        let error = persist_and_apply_mode_switch_with_rollback::<()>(
+            || {
+                *persisted.borrow_mut() = "scheduled";
+                history.borrow_mut().push("persist:scheduled");
+                Ok(())
+            },
+            || {
+                *persisted.borrow_mut() = "auto";
+                history.borrow_mut().push("persist:auto");
+                Ok(())
+            },
+            || {
+                history.borrow_mut().push("apply:scheduled");
+                Err(DaemonEnabledUpdateError::Supervisor(anyhow!(
+                    "injected scheduled supervisor failure"
+                )))
+            },
+            || {
+                history.borrow_mut().push("reconcile:auto");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, DaemonEnabledUpdateError::Supervisor(_)));
+        assert_eq!(*persisted.borrow(), "auto");
+        assert_eq!(
+            *history.borrow(),
+            vec![
+                "persist:scheduled",
+                "apply:scheduled",
+                "persist:auto",
+                "reconcile:auto"
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_auto_to_scheduled_switch_keeps_auto_persisted_even_if_rollback_reconcile_fails() {
+        let persisted = RefCell::new("auto");
+
+        let error = persist_and_apply_mode_switch_with_rollback::<()>(
+            || {
+                *persisted.borrow_mut() = "scheduled";
+                Ok(())
+            },
+            || {
+                *persisted.borrow_mut() = "auto";
+                Ok(())
+            },
+            || Err(DaemonEnabledUpdateError::StartSuppressed),
+            || Err(DaemonEnabledUpdateError::StartSuppressed),
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, DaemonEnabledUpdateError::Operation(_)));
+        assert_eq!(
+            *persisted.borrow(),
+            "auto",
+            "failed mode switch must never strand configuration in manual"
+        );
     }
 
     #[test]
