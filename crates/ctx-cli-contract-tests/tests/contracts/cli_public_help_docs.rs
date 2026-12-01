@@ -1351,3 +1351,4 @@ fn removed_public_commands_are_rejected() {
         );
     }
 }
+
