@@ -58,15 +58,29 @@ pub(super) fn record_watch_event(
         counters.rescan_notifications = counters.rescan_notifications.saturating_add(1);
         counters.last_relevant_path = event.paths.first().cloned();
         drop(counters);
-        // macOS FSEvents emits rescan notices as a normal part of a healthy
-        // stream. Keep the native watcher registered. When a path identifies
-        // a route, mark that route dirty for incremental reconciliation. A
-        // pathless notice is covered by the bounded safety pass.
+        if event.paths.is_empty() {
+            // Pathless rescan notices (such as Linux inotify IN_Q_OVERFLOW /
+            // Flag::Rescan) signal dropped kernel events with no path scope.
+            // Retain the uncertainty boundary so reconciliation and rearm
+            // recover all routes.
+            return SourceWatchBatch::uncertainty(watermark);
+        }
+        // macOS FSEvents emits path-scoped rescan notices as a normal part of
+        // a healthy stream. Keep the native watcher registered, mark
+        // overlapping routes dirty for incremental reconciliation, and
+        // preserve control-path reconciliation when config overlaps.
         let authority_snapshot = authority
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut batch = SourceWatchBatch::default();
         for event_path in &event.paths {
+            if authority_snapshot
+                .controls
+                .iter()
+                .any(|target| declared_control_paths_overlap(target, event_path))
+            {
+                batch.reconcile = Some(watermark);
+            }
             if let Some(catalog) = authority_snapshot.catalog.snapshot() {
                 for route in catalog.routes_overlapping_path(event_path) {
                     batch.record_route(route, watermark, None);

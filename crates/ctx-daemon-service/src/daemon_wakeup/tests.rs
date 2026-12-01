@@ -922,7 +922,7 @@ fn forced_rearm_emits_only_the_route_mutated_during_registration_overlap() {
 }
 
 #[test]
-fn rescan_bursts_do_not_rearm_healthy_watcher_but_backend_errors_recover() {
+fn path_scoped_rescan_marks_route_while_pathless_overflow_and_errors_recover() {
     let data_root = Path::new("/tmp/ctx-data");
     let daemon_root = data_root.join("daemon");
     let provider_file = PathBuf::from("/tmp/provider/session.jsonl");
@@ -931,9 +931,12 @@ fn rescan_bursts_do_not_rearm_healthy_watcher_but_backend_errors_recover() {
         provider_file.clone(),
         "codex_history_jsonl",
     )]);
+    let route = catalog.route_ids().next().unwrap().clone();
     let authority = RwLock::new(watch_authority(data_root, catalog));
     let counters = Mutex::new(WatchCounters::default());
-    let pathless = record_watch_event(
+    let wakeup = DaemonWakeup::default();
+
+    let pathless_ordinary = record_watch_event(
         &authority,
         &counters,
         data_root,
@@ -941,43 +944,87 @@ fn rescan_bursts_do_not_rearm_healthy_watcher_but_backend_errors_recover() {
         Ok(NativeWatchEvent::ordinary(Vec::new())),
         EventWatermark::new(3, 0),
     );
-    assert_eq!(pathless.reconcile, Some(EventWatermark::new(3, 0)));
-    assert!(pathless.rearm);
+    assert_eq!(pathless_ordinary.reconcile, Some(EventWatermark::new(3, 0)));
+    assert!(pathless_ordinary.rearm);
+
     let later_exact = record_watch_event(
         &authority,
         &counters,
         data_root,
         &daemon_root,
-        Ok(NativeWatchEvent::ordinary(vec![provider_file])),
+        Ok(NativeWatchEvent::ordinary(vec![provider_file.clone()])),
         EventWatermark::new(3, 1),
     );
     assert_eq!(later_exact.routes.len(), 1);
     assert!(later_exact.reconcile.is_none());
-    let rescan = NativeWatchEvent::rescan(vec![
-        data_root.join("catalogs/explicit-sources/catalog.lock")
-    ]);
 
-    let rescan_batch = record_watch_event(
+    // Path-scoped rescan on a provider route marks only that route dirty without rearming.
+    let pathed_route_rescan = record_and_observe_watch_event(
+        &authority,
+        &counters,
+        &wakeup,
+        data_root,
+        &daemon_root,
+        Ok(NativeWatchEvent::rescan(vec![provider_file])),
+        EventWatermark::new(3, 2),
+    );
+    assert_eq!(
+        pathed_route_rescan.routes.get(&route),
+        Some(&EventWatermark::new(3, 2))
+    );
+    assert!(pathed_route_rescan.reconcile.is_none());
+    assert!(!pathed_route_rescan.rearm);
+    wakeup.signal_source_watch(pathed_route_rescan);
+    let pathed_wake = wakeup.wait(Duration::from_millis(50));
+    assert!(pathed_wake.filesystem);
+    assert_eq!(
+        pathed_wake.source_watch.routes.get(&route),
+        Some(&EventWatermark::new(3, 2))
+    );
+    assert!(pathed_wake.source_watch.reconcile.is_none());
+    assert!(!pathed_wake.source_watch.rearm);
+
+    // Path-scoped rescan on an unrelated file does not rearm or schedule routes.
+    let unrelated_rescan = record_watch_event(
         &authority,
         &counters,
         data_root,
         &daemon_root,
-        Ok(rescan),
-        EventWatermark::new(3, 2),
+        Ok(NativeWatchEvent::rescan(vec![
+            data_root.join("catalogs/explicit-sources/catalog.lock")
+        ])),
+        EventWatermark::new(3, 3),
     );
-    assert!(rescan_batch.is_empty());
-    let mut burst = SourceWatchBatch::default();
-    for sequence in 3..32 {
-        burst.merge(record_watch_event(
+    assert!(unrelated_rescan.is_empty());
+
+    // Pathless rescan (inotify Q_OVERFLOW / Flag::Rescan) must never be dropped:
+    // bursts coalesce to the max watermark and retain uncertainty recovery + rearm.
+    let mut overflow_burst = SourceWatchBatch::default();
+    for sequence in 4..32 {
+        let batch = record_and_observe_watch_event(
             &authority,
             &counters,
+            &wakeup,
             data_root,
             &daemon_root,
             Ok(NativeWatchEvent::rescan(Vec::new())),
             EventWatermark::new(3, sequence),
-        ));
+        );
+        overflow_burst.merge(batch.clone());
+        wakeup.signal_source_watch(batch);
     }
-    assert!(burst.is_empty(), "rescan bursts stay coalesced and non-destructive");
+    assert_eq!(overflow_burst.reconcile, Some(EventWatermark::new(3, 31)));
+    assert!(
+        overflow_burst.rearm,
+        "pathless overflow rescan must retain uncertainty recovery and rearm"
+    );
+    let overflow_wake = wakeup.wait(Duration::from_millis(50));
+    assert!(overflow_wake.filesystem);
+    assert_eq!(
+        overflow_wake.source_watch.reconcile,
+        Some(EventWatermark::new(3, 31))
+    );
+    assert!(overflow_wake.source_watch.rearm);
 
     let error_batch = record_watch_event(
         &authority,
@@ -985,9 +1032,9 @@ fn rescan_bursts_do_not_rearm_healthy_watcher_but_backend_errors_recover() {
         data_root,
         &daemon_root,
         Err(NativeWatchError),
-        EventWatermark::new(3, 3),
+        EventWatermark::new(3, 32),
     );
-    assert_eq!(error_batch.reconcile, Some(EventWatermark::new(3, 3)));
+    assert_eq!(error_batch.reconcile, Some(EventWatermark::new(3, 32)));
     assert!(error_batch.rearm);
     let counters = counters.lock().unwrap();
     assert_eq!(counters.rescan_notifications, 30);
