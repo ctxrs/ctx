@@ -20,10 +20,9 @@ use super::{
     ClaudePhysicalLocator, ClaudeSessionKey,
 };
 
-#[cfg(unix)]
 #[allow(
     dead_code,
-    reason = "the shared test runtime includes helpers this discovery-only test does not use"
+    reason = "the shared test runtime includes helpers this test module does not use"
 )]
 #[path = "../../../tests/runtime.rs"]
 mod runtime;
@@ -538,15 +537,93 @@ fn claude_record_ownership_observes_markers_on_calls_and_results() {
 }
 
 #[test]
-fn claude_direct_append_checkpoint_is_versioned_and_exact() {
+fn claude_projector_rejects_unknown_and_foreign_provider_checkpoints() {
+    use chrono::{DateTime, Utc};
+    use ctx_history_provider_runtime::{CaptureError, JsonlFamilyProjectionMode};
+
+    let temp = tempfile::tempdir().unwrap();
+    let claude_home = temp.path().join(".claude");
+    let transcript = claude_home.join("projects/project/session-checkpoint.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(&transcript, b"{\"type\":\"user\"}\n").unwrap();
+
     let adapter = super::claude_jsonl_adapter::<runtime::LowerTestRuntimeBinding>();
-    assert!(adapter.accepts_direct_append_checkpoint(
-        &TypedKey::utf8("claude.append-checkpoint.v1",).unwrap()
-    ));
-    assert!(!adapter.accepts_direct_append_checkpoint(
-        &TypedKey::utf8("claude.append-checkpoint.v0",).unwrap()
-    ));
-    assert!(!adapter.accepts_direct_append_checkpoint(
-        &TypedKey::bytes(b"claude.append-checkpoint.v1".to_vec(),).unwrap()
-    ));
+    let inventory = adapter.discover(&claude_home).unwrap();
+    let [leaf] = inventory.accepted_leaves().collect::<Vec<_>>()[..] else {
+        panic!("one Claude leaf expected");
+    };
+    let opened = std::sync::Arc::new(
+        ctx_history_provider_runtime::source_io::open_provider_source_file(leaf.source_path())
+            .unwrap(),
+    );
+
+    let v1 = TypedKey::utf8("claude.append-checkpoint.v1").unwrap();
+    let v0 = TypedKey::utf8("claude.append-checkpoint.v0").unwrap();
+    let v2 = TypedKey::utf8("claude.append-checkpoint.v2").unwrap();
+    let bytes = TypedKey::bytes(b"claude.append-checkpoint.v1".to_vec()).unwrap();
+
+    for mode in [
+        JsonlFamilyProjectionMode::Cold,
+        JsonlFamilyProjectionMode::Replacement,
+        JsonlFamilyProjectionMode::CertifiedAppend,
+    ] {
+        let projector = adapter
+            .projector_with_provider_checkpoint(
+                leaf,
+                std::sync::Arc::clone(&opened),
+                DateTime::<Utc>::UNIX_EPOCH,
+                None,
+                None,
+                mode,
+            )
+            .unwrap();
+        let emitted = projector.provider_checkpoint().unwrap().unwrap();
+        assert_eq!(emitted, v1);
+        assert!(adapter.accepts_direct_append_checkpoint(&emitted));
+    }
+
+    assert!(adapter
+        .projector_with_provider_checkpoint(
+            leaf,
+            std::sync::Arc::clone(&opened),
+            DateTime::<Utc>::UNIX_EPOCH,
+            Some(&v1),
+            None,
+            JsonlFamilyProjectionMode::CertifiedAppend,
+        )
+        .is_ok());
+
+    for invalid in [&v0, &v2, &bytes] {
+        assert!(!adapter.accepts_direct_append_checkpoint(invalid));
+        let error = match adapter.projector_with_provider_checkpoint(
+            leaf,
+            std::sync::Arc::clone(&opened),
+            DateTime::<Utc>::UNIX_EPOCH,
+            Some(invalid),
+            None,
+            JsonlFamilyProjectionMode::CertifiedAppend,
+        ) {
+            Ok(_) => panic!("expected invalid checkpoint {invalid:?} to be rejected"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, CaptureError::InvalidPayload(_)));
+    }
+
+    for mode in [
+        JsonlFamilyProjectionMode::Cold,
+        JsonlFamilyProjectionMode::Replacement,
+    ] {
+        let error = match adapter.projector_with_provider_checkpoint(
+            leaf,
+            std::sync::Arc::clone(&opened),
+            DateTime::<Utc>::UNIX_EPOCH,
+            Some(&v1),
+            None,
+            mode,
+        ) {
+            Ok(_) => panic!("expected checkpoint outside CertifiedAppend to be rejected"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, CaptureError::InvalidPayload(_)));
+    }
 }

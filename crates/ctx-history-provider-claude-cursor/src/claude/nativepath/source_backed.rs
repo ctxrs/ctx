@@ -123,6 +123,10 @@ where
         JsonlFamilyAppendMode::ProjectorPreflight(true)
     }
 
+    fn bind_admitted_eof(&self) -> bool {
+        true
+    }
+
     /// Claude Code only appends to a session transcript. Replacing the file
     /// (new object) or truncating it is still rejected by the shared reader,
     /// and exhaustive reconciliation keeps authenticating the full prefix.
@@ -163,10 +167,19 @@ where
         leaf: &ProviderJsonlLeaf,
         _source_file: Arc<OpenedProviderSourceFile>,
         _imported_at: DateTime<Utc>,
-        _checkpoint: Option<&TypedKey>,
+        checkpoint: Option<&TypedKey>,
         base_event_lookup: Option<ProviderBaseEventLookup<B>>,
         mode: JsonlFamilyProjectionMode,
     ) -> Result<Box<dyn JsonlFamilyProjector<Runtime = ProviderJsonlRuntime<B>>>> {
+        if let Some(checkpoint) = checkpoint {
+            if mode != JsonlFamilyProjectionMode::CertifiedAppend
+                || !self.accepts_direct_append_checkpoint(checkpoint)
+            {
+                return Err(CaptureError::InvalidPayload(
+                    "unsupported Claude provider checkpoint".to_owned(),
+                ));
+            }
+        }
         let binding = decode_binding(leaf)?;
         if !source_key(binding.source_root_lineage, &binding.key)?
             .exact_descriptor_eq(leaf.source())

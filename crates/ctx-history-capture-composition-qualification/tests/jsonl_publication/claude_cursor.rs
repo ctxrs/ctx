@@ -1466,3 +1466,117 @@ fn direct_claude_append_with_incompatible_repeated_kind_quarantines_the_source()
         before
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn direct_claude_append_authenticates_partial_tail_and_rescans_on_in_place_rewrite() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    use ctx_history_source_io::read_metrics::track_source_reads;
+
+    let temp = crate::test_support_paths::tempdir().unwrap();
+    let (projects, index) = (temp.path().join("projects"), temp.path().join("index"));
+    let session = "direct-partial-tail-claude-session";
+    let transcript = projects.join("project").join(format!("{session}.jsonl"));
+    let kept = format!("kept prefix observation {}", "padding ".repeat(16_384));
+    let lead = claude_message("user", "lead-event", session, "prefix-before-rewrite");
+    let kept_row = claude_message("user", "kept-event", session, &kept);
+    write_transcript(&transcript, &[lead.clone(), kept_row]);
+    let prefix_len = fs::metadata(&transcript).unwrap().len();
+    assert!(prefix_len > 128 * 1024);
+
+    let append_bytes = |bytes: &[u8]| {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    };
+    let registry = registry(
+        CaptureProvider::Claude,
+        "claude_projects_jsonl_tree",
+        &projects,
+    );
+
+    // Refresh 1 admits complete records plus a partial tail; honest completion
+    // stays on the direct-append path without rereading the certified prefix.
+    let honest = format!(
+        "{}\n",
+        claude_message("assistant", "honest-tail", session, "completed honestly")
+    );
+    let split = honest.len() / 2;
+    append_bytes(&honest.as_bytes()[..split]);
+    assert!(
+        refresh_source_backed_generation(&index, &registry, writer_options())
+            .unwrap()
+            .failed_routes
+            .is_empty()
+    );
+    assert_eq!(
+        certified_prefix_bytes(&index, CaptureProvider::Claude),
+        prefix_len
+    );
+
+    append_bytes(&honest.as_bytes()[split..]);
+    let honest_reads = track_source_reads(&transcript);
+    let honest_refresh = refresh_incremental(&index, &registry, &transcript);
+    assert!(
+        honest_refresh.failed_routes.is_empty()
+            && honest_refresh.logical_source_failures.is_empty()
+    );
+    assert!(honest_reads.bytes() < prefix_len / 2);
+    drop(honest_reads);
+
+    // Admit another partial tail, then rewrite that tail (and a same-length
+    // prefix marker) in place while extending past the prior EOF.
+    let tail_start = fs::metadata(&transcript).unwrap().len();
+    let orig_tail = claude_message("assistant", "tail-2", session, "original tail").to_string();
+    let partial_len = orig_tail.len() / 2;
+    append_bytes(&orig_tail.as_bytes()[..partial_len]);
+    assert!(refresh_incremental(&index, &registry, &transcript)
+        .failed_routes
+        .is_empty());
+    assert_eq!(
+        certified_prefix_bytes(&index, CaptureProvider::Claude),
+        tail_start
+    );
+
+    let rewritten = format!(
+        "{}\n",
+        claude_message("assistant", "tail-2", session, "rewritten tail past eof")
+    );
+    let mutated_lead =
+        claude_message("user", "lead-event", session, "prefix-after--rewrite").to_string();
+    assert_eq!(mutated_lead.len(), lead.to_string().len());
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&transcript)
+        .unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(mutated_lead.as_bytes()).unwrap();
+    file.seek(SeekFrom::Start(tail_start)).unwrap();
+    file.write_all(rewritten.as_bytes()).unwrap();
+    file.flush().unwrap();
+    drop(file);
+
+    let final_len = fs::metadata(&transcript).unwrap().len();
+    let rewrite_reads = track_source_reads(&transcript);
+    let rescanned = refresh_incremental(&index, &registry, &transcript);
+    assert!(rescanned.failed_routes.is_empty() && rescanned.logical_source_failures.is_empty());
+    assert!(rewrite_reads.bytes() >= final_len);
+    assert_eq!(
+        certified_prefix_bytes(&index, CaptureProvider::Claude),
+        final_len
+    );
+    assert_literal_bodies(
+        &indexed_records(&index, CaptureProvider::Claude, session),
+        &[
+            "prefix-after--rewrite",
+            kept.as_str(),
+            "completed honestly",
+            "rewritten tail past eof",
+        ],
+    );
+}
