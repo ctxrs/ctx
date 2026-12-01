@@ -713,6 +713,52 @@ fn manual_background_reads_published_generation_without_ipc_admission() -> Resul
 }
 
 #[test]
+fn scheduled_background_reads_published_generation_without_ipc_admission() -> Result<()> {
+    struct ScheduledAvailability;
+    impl crate::DaemonAvailabilityPort for ScheduledAvailability {
+        fn ensure_available(
+            &self,
+            _data_root: &Path,
+            trigger: crate::DaemonTrigger,
+            demand: crate::DaemonAvailabilityDemand,
+        ) -> Result<crate::DaemonAvailability> {
+            assert_eq!(trigger, crate::DaemonTrigger::Search);
+            assert_eq!(demand, crate::DaemonAvailabilityDemand::Background);
+            Ok(crate::DaemonAvailability::Scheduled)
+        }
+    }
+    let data_root = short_data_root()?;
+    ctx_history_platform::platform_security::establish_private_data_root(data_root.path())?;
+    let generation = super::publish_authoritative_empty_generation_for_test(
+        &source_backed_index_root(data_root.path()),
+        "scheduled-background-fixture",
+        ctx_history_refresh::RefreshOperation::Refresh,
+        ctx_history_capture::SourceBackedRefreshScope::All,
+        None,
+    )?
+    .generation_id;
+    let (observation, exchanges) = foreground_transport_fixture(
+        data_root.path(),
+        |_| bail!("scheduled background search must not submit an IPC refresh"),
+        || {
+            coordinate_source_backed_refresh(
+                &ScheduledAvailability,
+                data_root.path(),
+                SourceBackedRefreshMode::Background,
+            )
+        },
+    )?;
+    let observation = observation?;
+    assert!(exchanges.is_empty());
+    assert_eq!(observation.status, "scheduled");
+    assert!(observation.request_id.is_none());
+    assert!(observation.daemon_available);
+    assert_eq!(observation.pin.generation_id(), generation);
+    assert!(!crate::paths_status::daemon_source_backed_refresh_job_path(data_root.path()).exists());
+    Ok(())
+}
+
+#[test]
 fn optional_background_queue_full_reads_pin_without_acceptance() -> Result<()> {
     for retain_peer in [false, true] {
         let data_root = short_data_root()?;

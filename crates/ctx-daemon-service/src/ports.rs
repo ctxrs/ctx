@@ -224,6 +224,10 @@ pub enum DaemonAvailabilityDemand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonAvailability {
     Available,
+    /// Persistent daemon is running in `scheduled` mode: keep it alive for
+    /// scheduled ticks and semantic queries, but read the currently published
+    /// snapshot on background search without submitting an automatic refresh.
+    Scheduled,
     Disabled,
 }
 

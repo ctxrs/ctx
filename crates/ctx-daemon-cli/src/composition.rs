@@ -35,6 +35,13 @@ pub struct DaemonConfig {
     pub scheduled_import_interval: Option<Duration>,
 }
 
+impl DaemonConfig {
+    /// Whether this daemon configuration watches the filesystem (`auto` mode).
+    pub const fn watches_filesystem(&self) -> bool {
+        self.enabled && self.scheduled_import_interval.is_none()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AnalyticsConfig {
     pub enabled: bool,

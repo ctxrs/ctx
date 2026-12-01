@@ -797,6 +797,9 @@ where
         SourceBackedRefreshMode::Background if observation.status == "admission_rejected" => {
             "admission_rejected"
         }
+        SourceBackedRefreshMode::Background if observation.status == "scheduled" => {
+            "existing_generation"
+        }
         SourceBackedRefreshMode::Background if observation.daemon_available => "daemon_background",
         SourceBackedRefreshMode::Background => "daemon_unavailable",
         SourceBackedRefreshMode::Wait => "completed",
