@@ -7,9 +7,9 @@ use std::{
 
 use ctx_history_platform::platform_security::resolve_provider_source_path;
 
-use super::{platform, AuthorityOpenError};
+use super::{diagnostics::is_loop_or_not_a_directory, platform, AuthorityOpenError};
 
-const MAX_RELOCATION_SYMLINK_HOPS: usize = 40;
+pub(super) const MAX_RELOCATION_SYMLINK_HOPS: usize = 32;
 pub(super) const ROUTE_CHANGED_DURING_OPEN_REASON: &str =
     "provider source directory route changed during open";
 
@@ -18,6 +18,7 @@ enum PendingComponent {
     CurDir,
     ParentDir,
     Normal(OsString),
+    RequireDir,
 }
 
 #[cfg_attr(
@@ -35,7 +36,10 @@ pub(super) fn open_relocated_named_source(
         path,
         rejected_reason,
         resolve_provider_source_path,
-        |dir| platform::open_absolute(dir).map(|_| ()),
+        |dir| match platform::open_absolute(dir)? {
+            platform::OpenedPath::Directory { .. } => Ok(()),
+            platform::OpenedPath::File { .. } => Err(AuthorityOpenError::Rejected(rejected_reason)),
+        },
         platform::open_absolute,
     )
 }
@@ -56,14 +60,23 @@ where
         resolve_relocated_path_checking_hops(path, rejected_reason, &mut validate_dir)?;
     let resolved =
         resolve_path(path).map_err(|error| map_resolution_error(error, rejected_reason))?;
-    if resolved != hop_resolved {
-        return Err(AuthorityOpenError::Rejected(
-            ROUTE_CHANGED_DURING_OPEN_REASON,
-        ));
-    }
 
     let opened = open_resolved(&resolved)?;
     let (opened_is_dir, opened_stamp) = opened_kind_and_stamp(&opened)?;
+    if resolved != hop_resolved {
+        // Case-insensitive filesystems (default macOS APFS) return on-disk
+        // case from `canonicalize` while the hop walk retains literal
+        // spelling. Accept only if opening `hop_resolved` with O_NOFOLLOW
+        // proves it names the exact same object.
+        let hop_opened = open_resolved(&hop_resolved).map_err(map_post_open_reopen_error)?;
+        let (hop_is_dir, hop_stamp) =
+            opened_kind_and_stamp(&hop_opened).map_err(map_post_open_reopen_error)?;
+        if opened_is_dir != hop_is_dir || !platform::same_object(&opened_stamp, &hop_stamp) {
+            return Err(AuthorityOpenError::Rejected(
+                ROUTE_CHANGED_DURING_OPEN_REASON,
+            ));
+        }
+    }
 
     let rechecked_resolved = resolve_path(path).map_err(map_post_open_resolution_error)?;
     if rechecked_resolved != resolved {
@@ -97,36 +110,56 @@ where
         return Err(AuthorityOpenError::Rejected(rejected_reason));
     }
     let mut current = PathBuf::from("/");
+    let mut current_is_dir = true;
     let mut pending = VecDeque::new();
     for component in components {
         push_pending_component(&mut pending, component, rejected_reason)?;
     }
 
     let mut hops = 0usize;
+    let mut active_symlink_depth = 0usize;
     while let Some(component) = pending.pop_front() {
         match component {
             PendingComponent::CurDir => {}
             PendingComponent::ParentDir => {
+                if !current_is_dir {
+                    return Err(AuthorityOpenError::Rejected(rejected_reason));
+                }
                 // Validate the directory before backing out through `..` so a
                 // symlink target cannot detour through an unqualified mount.
                 validate_dir(&current)?;
                 current.pop();
+                current_is_dir = true;
+            }
+            PendingComponent::RequireDir => {
+                active_symlink_depth = active_symlink_depth.saturating_sub(1);
+                if !current_is_dir {
+                    return Err(AuthorityOpenError::Rejected(rejected_reason));
+                }
+                validate_dir(&current)?;
             }
             PendingComponent::Normal(name) => {
+                if !current_is_dir {
+                    return Err(AuthorityOpenError::Rejected(rejected_reason));
+                }
                 let candidate = current.join(&name);
-                let metadata = std::fs::symlink_metadata(&candidate)
-                    .map_err(|error| map_resolution_error(error, rejected_reason))?;
+                let metadata = match std::fs::symlink_metadata(&candidate) {
+                    Ok(metadata) => metadata,
+                    Err(error)
+                        if active_symlink_depth > 0 && error.kind() == io::ErrorKind::NotFound =>
+                    {
+                        return Err(AuthorityOpenError::Rejected(rejected_reason));
+                    }
+                    Err(error) => return Err(map_resolution_error(error, rejected_reason)),
+                };
                 if metadata.file_type().is_symlink() {
                     hops += 1;
                     if hops > MAX_RELOCATION_SYMLINK_HOPS {
                         return Err(AuthorityOpenError::Rejected(rejected_reason));
                     }
                     // Validate the directory containing every symlink hop,
-                    // including chained hops, before following the link.
+                    // including chained hops, before reading or following it.
                     validate_dir(&current)?;
-                    if !std::fs::metadata(&candidate).is_ok_and(|target| target.is_dir()) {
-                        return Err(AuthorityOpenError::Rejected(rejected_reason));
-                    }
                     let target = std::fs::read_link(&candidate)
                         .map_err(|error| map_resolution_error(error, rejected_reason))?;
                     let mut target_components = target.components();
@@ -135,6 +168,7 @@ where
                             return Err(AuthorityOpenError::Rejected(rejected_reason));
                         }
                         current = PathBuf::from("/");
+                        current_is_dir = true;
                     }
                     let mut prepended = Vec::new();
                     for target_component in target_components {
@@ -144,11 +178,14 @@ where
                             rejected_reason,
                         )?;
                     }
+                    active_symlink_depth += 1;
+                    pending.push_front(PendingComponent::RequireDir);
                     for target_component in prepended.into_iter().rev() {
                         pending.push_front(target_component);
                     }
                 } else {
                     current = candidate;
+                    current_is_dir = metadata.file_type().is_dir();
                 }
             }
         }
@@ -202,7 +239,17 @@ fn opened_kind_and_stamp(
     }
 }
 
+fn is_route_changed_io_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied
+    ) || is_loop_or_not_a_directory(error)
+}
+
 fn map_resolution_error(error: io::Error, rejected_reason: &'static str) -> AuthorityOpenError {
+    if is_loop_or_not_a_directory(&error) {
+        return AuthorityOpenError::Rejected(rejected_reason);
+    }
     if error.raw_os_error().is_some() || error.kind() == io::ErrorKind::NotFound {
         AuthorityOpenError::Io(error)
     } else {
@@ -211,12 +258,7 @@ fn map_resolution_error(error: io::Error, rejected_reason: &'static str) -> Auth
 }
 
 fn map_post_open_resolution_error(error: io::Error) -> AuthorityOpenError {
-    if error.raw_os_error().is_none()
-        || matches!(
-            error.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied
-        )
-    {
+    if error.raw_os_error().is_none() || is_route_changed_io_error(&error) {
         AuthorityOpenError::Rejected(ROUTE_CHANGED_DURING_OPEN_REASON)
     } else {
         AuthorityOpenError::Io(error)
@@ -228,24 +270,10 @@ fn map_post_open_reopen_error(error: AuthorityOpenError) -> AuthorityOpenError {
         AuthorityOpenError::Rejected(_) => {
             AuthorityOpenError::Rejected(ROUTE_CHANGED_DURING_OPEN_REASON)
         }
-        AuthorityOpenError::Io(ref io_error)
-            if matches!(
-                io_error.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::InvalidData
-                    | io::ErrorKind::PermissionDenied
-            ) =>
-        {
+        AuthorityOpenError::Io(ref io_error) if is_route_changed_io_error(io_error) => {
             AuthorityOpenError::Rejected(ROUTE_CHANGED_DURING_OPEN_REASON)
         }
-        AuthorityOpenError::SystemIo { ref source, .. }
-            if matches!(
-                source.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::InvalidData
-                    | io::ErrorKind::PermissionDenied
-            ) =>
-        {
+        AuthorityOpenError::SystemIo { ref source, .. } if is_route_changed_io_error(source) => {
             AuthorityOpenError::Rejected(ROUTE_CHANGED_DURING_OPEN_REASON)
         }
         other => other,
