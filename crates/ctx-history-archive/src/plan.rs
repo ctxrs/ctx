@@ -374,7 +374,10 @@ fn original_member_bytes(
             };
             let key = (hex(&source.identity().digest()), mapped_session.digest());
             if let Some(previous) = bytes.insert(key, info.clone()) {
-                if previous.path != info.path || previous.bytes != info.bytes {
+                if previous.path != info.path
+                    || previous.sha256 != info.sha256
+                    || previous.bytes != info.bytes
+                {
                     return Err(invalid(
                         "source has conflicting committed archive member metadata",
                     ));
