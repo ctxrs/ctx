@@ -158,7 +158,7 @@ fn covered_records(
             if event > expected_event {
                 missing = true;
             } else if event == expected_event {
-                if expected != &record {
+                if expected.encode_stored()? != record.encode_stored()? {
                     missing = true;
                 }
                 next = next_record(&mut reader, &mut line)?;
@@ -260,9 +260,24 @@ pub fn prune(root: &Path, apply: bool) -> Result<PruneReceipt> {
     let mut candidates = Vec::new();
     let mut receipt = PruneReceipt::default();
     let staged = archives.join(PRUNE_DIRECTORY);
-    if staged.try_exists()? {
+    let staged_exists = match fs::symlink_metadata(&staged) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(invalid("invalid staged archive pruning payload"));
+            }
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    if staged_exists {
         count_staged(&staged, &mut receipt)?;
     }
+    let staged_ids = receipt
+        .eligible_snapshot_ids
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
     for entry in fs::read_dir(&archives)? {
         let entry = entry?;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -271,6 +286,7 @@ pub fn prune(root: &Path, apply: bool) -> Result<PruneReceipt> {
         if deferred_generations
             || !is_digest(&name)
             || keep.contains(&name)
+            || staged_ids.contains(&name)
             || !entry.file_type()?.is_dir()
         {
             continue;
@@ -308,7 +324,7 @@ pub fn prune(root: &Path, apply: bool) -> Result<PruneReceipt> {
             candidates.push((name, path));
         }
     }
-    if apply && (!deferred_generations && !candidates.is_empty() || staged.try_exists()?) {
+    if apply && (!deferred_generations && !candidates.is_empty() || staged_exists) {
         ensure_private_directory(&staged)?;
         sweep(&staged, &mut receipt)?;
         if !deferred_generations {
