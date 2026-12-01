@@ -3,7 +3,8 @@
 pub mod summary;
 
 use crate::{
-    hex, invalid, ArchiveIdentity, ExportReceipt, Result, Selection, StableEntityId, VerifiedIndex,
+    hex, invalid, ArchiveIdentity, ExportReceipt, Result, Selection, SessionMember, SourceKey,
+    StableEntityId, VerifiedIndex,
 };
 use ctx_history_index::{
     CoreEventRangeDomain, CoreEventRangeFilters, CoreEventRangeSelection,
@@ -124,7 +125,8 @@ pub fn plan_export_with_control_and_pagination(
     control()?;
     let index = VerifiedIndex::open_pinned(root.join("search/lexical"))?;
     let origins = original_identities(root, &index)?;
-    let member_bytes = original_member_bytes(root, &index)?;
+    let archive_owned = crate::is_archive_root(root)?;
+    let member_bytes = original_member_bytes(root, &index, archive_owned)?;
     let identities: BTreeSet<_> = origins
         .values()
         .map(|i| (i.origin.clone(), i.view.clone()))
@@ -200,6 +202,7 @@ pub fn plan_export_with_control_and_pagination(
         next_after: None,
     };
     let mut all_conversations = Vec::new();
+    let mut aggregate_members = BTreeSet::new();
     {
         let mut sessions =
             db.prepare("SELECT stable,matches FROM selected_sessions ORDER BY id")?;
@@ -208,6 +211,7 @@ pub fn plan_export_with_control_and_pagination(
             control()?;
             let session: StableEntityId = serde_json::from_str(&row.get::<_, String>(0)?)?;
             let mut conversation = ConversationPreview::new(session, row.get(1)?);
+            let indexed_session_digest = session.digest();
             let mut cursor = None;
             loop {
                 control()?;
@@ -234,13 +238,25 @@ pub fn plan_export_with_control_and_pagination(
             }
             preview.selected_conversations += 1;
             preview.scope.add(&conversation.scope);
-            if let Some(bytes) = member_bytes.get(&session.digest()) {
-                conversation.member_bytes = *bytes;
+            if archive_owned {
+                let member = member_bytes.get(&indexed_session_digest).ok_or_else(|| {
+                    invalid(
+                        "committed archive member metadata is missing for selected conversation",
+                    )
+                })?;
+                conversation.member_bytes = member.bytes;
+                if aggregate_members.insert(member.path.clone()) {
+                    preview.member_bytes = preview
+                        .member_bytes
+                        .checked_add(member.bytes)
+                        .ok_or_else(|| invalid("member byte count overflow"))?;
+                }
+            } else {
+                preview.member_bytes = preview
+                    .member_bytes
+                    .checked_add(conversation.member_bytes)
+                    .ok_or_else(|| invalid("member byte count overflow"))?;
             }
-            preview.member_bytes = preview
-                .member_bytes
-                .checked_add(conversation.member_bytes)
-                .ok_or_else(|| invalid("member byte count overflow"))?;
             all_conversations.push(conversation);
         }
     }
@@ -276,27 +292,69 @@ pub fn plan_export_with_control_and_pagination(
     })
 }
 
-fn original_member_bytes(root: &Path, index: &VerifiedIndex) -> Result<BTreeMap<[u8; 32], u64>> {
+#[derive(Clone)]
+struct OriginalMemberInfo {
+    path: String,
+    bytes: u64,
+}
+
+fn original_member_bytes(
+    root: &Path,
+    index: &VerifiedIndex,
+    archive_owned: bool,
+) -> Result<BTreeMap<[u8; 32], OriginalMemberInfo>> {
     let mut bytes = BTreeMap::new();
-    if !crate::is_archive_root(root)? {
+    if !archive_owned {
         return Ok(bytes);
     }
+    let mut requested = BTreeMap::<String, Vec<(SourceKey, String)>>::new();
     for certificate in &index.try_manifest()?.sources {
-        let owned = crate::retained::OwnedMember::decode(certificate.observation())?;
-        if !crate::is_digest(&owned.snapshot) {
-            return Err(invalid("invalid committed original-member reference"));
-        }
-        let archive = root.join("archives").join(&owned.snapshot);
-        let manifest = crate::io::read_manifest(&archive)?;
-        if manifest.snapshot_id()? != owned.snapshot {
+        if certificate.observation().source().source_format() != "ctx_archive_v1" {
             return Err(invalid(
-                "owned archive manifest differs from committed snapshot",
+                "archive-owned export requires committed original-member references",
             ));
         }
+        let owned = crate::retained::OwnedMember::decode(certificate.observation())?;
+        if !crate::is_digest(&owned.snapshot)
+            || !owned
+                .member
+                .strip_prefix("members/")
+                .and_then(|s| s.strip_suffix(".jsonl"))
+                .is_some_and(crate::is_digest)
+        {
+            return Err(invalid("invalid committed original-member reference"));
+        }
+        requested
+            .entry(owned.snapshot)
+            .or_default()
+            .push((certificate.observation().source().clone(), owned.member));
+    }
+    for (snapshot, references) in requested {
+        let archive = root.join("archives").join(&snapshot);
+        let mut found = BTreeMap::<String, SessionMember>::new();
         crate::io::visit_members(&archive, |member| {
-            bytes.insert(member.session_id.digest(), member.bytes);
+            if references.iter().any(|(_, path)| path == &member.path) {
+                found.insert(member.path.clone(), member);
+            }
             Ok(())
         })?;
+        for (source, path) in references {
+            let member = found
+                .get(&path)
+                .ok_or_else(|| invalid("committed archive member is missing from inventory"))?;
+            let mapped_session = crate::restore::session_for_source(&source, member.session_id)?;
+            let info = OriginalMemberInfo {
+                path: path.clone(),
+                bytes: member.bytes,
+            };
+            if let Some(previous) = bytes.insert(mapped_session.digest(), info.clone()) {
+                if previous.path != info.path || previous.bytes != info.bytes {
+                    return Err(invalid(
+                        "source has conflicting committed archive member metadata",
+                    ));
+                }
+            }
+        }
     }
     Ok(bytes)
 }
