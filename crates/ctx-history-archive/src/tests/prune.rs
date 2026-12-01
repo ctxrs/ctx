@@ -112,19 +112,92 @@ fn an_interrupted_staged_prune_resumes_without_changing_the_active_export() {
     assert_eq!(prune(&root, false).unwrap().eligible_snapshots, 1);
 
     let staged = archives.join(".prune");
-    ctx_history_platform::platform_security::ensure_private_directory(&staged).unwrap();
-    let pending = staged.join(&old.snapshot_id);
-    fs::rename(archives.join(&old.snapshot_id), &pending).unwrap();
-    fs::remove_file(pending.join("inventory.jsonl")).unwrap();
+    let _hook = PruneTestHookGuard::set(|stage, _| match stage {
+        PruneStage::BeforeSweepRemove => Err(invalid("sweep interrupted")),
+        PruneStage::BeforeRename => Ok(()),
+    });
+    assert!(prune(&root, true).is_err());
+    drop(_hook);
+    assert!(!archives.join(&old.snapshot_id).exists());
+    assert!(staged.join(&old.snapshot_id).is_dir());
     let staged_preview = prune(&root, false).unwrap();
-    assert_eq!(staged_preview.eligible_snapshots, 1);
+    assert_eq!(
+        staged_preview.eligible_snapshot_ids,
+        vec![old.snapshot_id.clone()]
+    );
     assert!(staged_preview.eligible_bytes > 0);
-    assert_eq!(prune(&root, true).unwrap().reclaimed_snapshots, 1);
+    let reclaimed = prune(&root, true).unwrap();
+    assert_eq!(
+        reclaimed.reclaimed_snapshot_ids,
+        vec![old.snapshot_id.clone()]
+    );
     assert!(!staged.exists());
     let exported = temp.path().join("reexport");
     export_data_root(&root, &exported, identity(), &Selection::default()).unwrap();
     events.sort_by_key(|event| event.event_id.digest());
     assert_eq!(archive_records(&exported), events);
+}
+
+#[test]
+fn an_interrupted_rename_leaves_the_verified_snapshot_for_retry() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("archive-root");
+    let archives = root.join("archives");
+    let source = source();
+    let mut events = vec![record(&source, "growing", 1, "one")];
+    let (old, first) = restore_version(temp.path(), &root, 1, &events, None);
+    events.push(record(&source, "growing", 2, "two"));
+    let (_, second) = restore_version(temp.path(), &root, 2, &events, Some(&first));
+    events.push(record(&source, "growing", 3, "three"));
+    restore_version(temp.path(), &root, 3, &events, Some(&second));
+
+    let _hook = PruneTestHookGuard::set(|stage, _| match stage {
+        PruneStage::BeforeRename => Err(invalid("rename interrupted")),
+        PruneStage::BeforeSweepRemove => Ok(()),
+    });
+    assert!(prune(&root, true).is_err());
+    drop(_hook);
+    assert!(archives.join(&old.snapshot_id).is_dir());
+    assert!(!archives.join(".prune").join(&old.snapshot_id).exists());
+    assert_eq!(
+        prune(&root, true).unwrap().reclaimed_snapshot_ids,
+        vec![old.snapshot_id]
+    );
+}
+
+#[test]
+fn staged_payload_is_swept_even_when_a_reader_defers_generation_pruning() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("archive-root");
+    let archives = root.join("archives");
+    let source = source();
+    let mut events = vec![record(&source, "growing", 1, "one")];
+    let (old, first) = restore_version(temp.path(), &root, 1, &events, None);
+    events.push(record(&source, "growing", 2, "two"));
+    let (second_receipt, second) = restore_version(temp.path(), &root, 2, &events, Some(&first));
+    events.push(record(&source, "growing", 3, "three"));
+    let (_, third) = restore_version(temp.path(), &root, 3, &events, Some(&second));
+
+    let _hook = PruneTestHookGuard::set(|stage, _| match stage {
+        PruneStage::BeforeSweepRemove => Err(invalid("sweep interrupted")),
+        PruneStage::BeforeRename => Ok(()),
+    });
+    assert!(prune(&root, true).is_err());
+    drop(_hook);
+    assert!(archives.join(".prune").join(&old.snapshot_id).is_dir());
+
+    let reader = VerifiedIndex::open_pinned_generation(
+        &root.join("search/lexical"),
+        &second_receipt.generation_id,
+    )
+    .unwrap();
+    events.push(record(&source, "other", 1, "four"));
+    restore_version(temp.path(), &root, 4, &events, Some(&third));
+    let deferred = prune(&root, true).unwrap();
+    assert!(deferred.deferred_generations);
+    assert_eq!(deferred.reclaimed_snapshot_ids, vec![old.snapshot_id]);
+    assert!(!archives.join(".prune").exists());
+    drop(reader);
 }
 
 #[test]

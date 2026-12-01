@@ -8,8 +8,8 @@ use std::{
 };
 
 use ctx_history_index_generation::{
-    load_active_generation_pointer, load_generation_retention_lease, sync_directory,
-    try_generation_directory_reclaim_authority, INDEX_GENERATIONS_DIRECTORY,
+    is_generation_directory_name, load_active_generation_pointer, load_generation_retention_lease,
+    sync_directory, try_generation_directory_reclaim_authority, INDEX_GENERATIONS_DIRECTORY,
 };
 use ctx_history_platform::platform_security::ensure_private_directory;
 use serde::Serialize;
@@ -21,10 +21,56 @@ use crate::{
 
 const PRUNE_DIRECTORY: &str = ".prune";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PruneStage {
+    BeforeRename,
+    BeforeSweepRemove,
+}
+
+#[cfg(test)]
+pub struct PruneTestHookGuard(Option<Box<dyn FnMut(PruneStage, &Path) -> Result<()>>>);
+
+#[cfg(test)]
+thread_local! {
+    static PRUNE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(PruneStage, &Path) -> Result<()>>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+impl PruneTestHookGuard {
+    pub fn set<F>(hook: F) -> Self
+    where
+        F: FnMut(PruneStage, &Path) -> Result<()> + 'static,
+    {
+        Self(PRUNE_TEST_HOOK.with(|active| active.replace(Some(Box::new(hook)))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for PruneTestHookGuard {
+    fn drop(&mut self) {
+        PRUNE_TEST_HOOK.with(|active| active.replace(self.0.take()));
+    }
+}
+
+fn prune_checkpoint(stage: PruneStage, path: &Path) -> Result<()> {
+    #[cfg(test)]
+    return PRUNE_TEST_HOOK.with(|active| match active.borrow_mut().as_mut() {
+        Some(hook) => hook(stage, path),
+        None => Ok(()),
+    });
+    #[cfg(not(test))]
+    {
+        let _ = (stage, path);
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub struct PruneReceipt {
+    pub eligible_snapshot_ids: Vec<String>,
     pub eligible_snapshots: u64,
     pub eligible_bytes: u64,
+    pub reclaimed_snapshot_ids: Vec<String>,
     pub reclaimed_snapshots: u64,
     pub reclaimed_bytes: u64,
     pub deferred_generations: bool,
@@ -173,6 +219,7 @@ pub fn prune(root: &Path, apply: bool) -> Result<PruneReceipt> {
         .map(|slot| slot.directory())
         .collect::<BTreeSet<_>>();
     let mut inactive_guards = Vec::new();
+    let mut deferred_generations = false;
     for entry in fs::read_dir(lexical.join(INDEX_GENERATIONS_DIRECTORY))? {
         let entry = entry?;
         let name = entry.file_name();
@@ -181,16 +228,7 @@ pub fn prune(root: &Path, apply: bool) -> Result<PruneReceipt> {
         };
         // The index-generation crate owns this directory and deliberately
         // ignores non-generation siblings such as staging and lock files.
-        // Only its exact generation-directory shape participates in
-        // reclamation.
-        let Some(suffix) = name.strip_prefix("generation-") else {
-            continue;
-        };
-        if suffix.len() != 32
-            || !suffix
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
+        if !is_generation_directory_name(name) {
             continue;
         }
         if !entry.file_type()?.is_dir() {
@@ -202,10 +240,8 @@ pub fn prune(root: &Path, apply: bool) -> Result<PruneReceipt> {
             else {
                 // A reader can keep a generation beyond the pointer's recovery slot. Preserve
                 // possible archive references until that exact generation can be reclaimed.
-                return Ok(PruneReceipt {
-                    deferred_generations: true,
-                    ..PruneReceipt::default()
-                });
+                deferred_generations = true;
+                continue;
             };
             inactive_guards.push(guard);
         }
@@ -229,7 +265,11 @@ pub fn prune(root: &Path, apply: bool) -> Result<PruneReceipt> {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if !is_digest(&name) || keep.contains(&name) || !entry.file_type()?.is_dir() {
+        if deferred_generations
+            || !is_digest(&name)
+            || keep.contains(&name)
+            || !entry.file_type()?.is_dir()
+        {
             continue;
         }
         let path = entry.path();
@@ -259,23 +299,30 @@ pub fn prune(root: &Path, apply: bool) -> Result<PruneReceipt> {
         })?;
         if covered {
             let bytes = snapshot_bytes(&path)?;
+            receipt.eligible_snapshot_ids.push(name.clone());
             checked_add(&mut receipt.eligible_snapshots, 1)?;
             checked_add(&mut receipt.eligible_bytes, bytes)?;
             candidates.push((name, path));
         }
     }
-    if apply && (!candidates.is_empty() || staged.try_exists()?) {
+    if apply && (!deferred_generations && !candidates.is_empty() || staged.try_exists()?) {
         ensure_private_directory(&staged)?;
         sweep(&staged, &mut receipt)?;
-        for (name, path) in candidates {
-            fs::rename(path, staged.join(name))?;
-            sync_directory(&archives)?;
-            sync_directory(&staged)?;
+        if !deferred_generations {
+            for (name, path) in candidates {
+                prune_checkpoint(PruneStage::BeforeRename, &path)?;
+                fs::rename(path, staged.join(name))?;
+                sync_directory(&archives)?;
+                sync_directory(&staged)?;
+            }
+            sweep(&staged, &mut receipt)?;
         }
-        sweep(&staged, &mut receipt)?;
         fs::remove_dir(&staged)?;
         sync_directory(&archives)?;
     }
+    receipt.eligible_snapshot_ids.sort();
+    receipt.reclaimed_snapshot_ids.sort();
+    receipt.deferred_generations = deferred_generations;
     Ok(receipt)
 }
 
@@ -289,6 +336,9 @@ fn count_staged(staged: &Path, receipt: &mut PruneReceipt) -> Result<()> {
             return Err(invalid("invalid staged archive pruning payload"));
         }
         checked_add(&mut receipt.eligible_snapshots, 1)?;
+        receipt
+            .eligible_snapshot_ids
+            .push(entry.file_name().to_string_lossy().into_owned());
         checked_add(&mut receipt.eligible_bytes, snapshot_bytes(&entry.path())?)?;
     }
     Ok(())
@@ -302,13 +352,20 @@ fn sweep(staged: &Path, receipt: &mut PruneReceipt) -> Result<()> {
                 return Err(invalid("invalid staged archive pruning payload"));
             }
             let path = entry.path();
+            prune_checkpoint(PruneStage::BeforeSweepRemove, &path)?;
             Ok((snapshot_bytes(&path)?, path))
         })
         .collect::<Result<Vec<_>>>()?;
     for (bytes, path) in pending {
-        fs::remove_dir_all(path)?;
+        fs::remove_dir_all(&path)?;
         sync_directory(staged)?;
         checked_add(&mut receipt.reclaimed_snapshots, 1)?;
+        receipt.reclaimed_snapshot_ids.push(
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_owned(),
+        );
         checked_add(&mut receipt.reclaimed_bytes, bytes)?;
     }
     Ok(())

@@ -32,6 +32,8 @@ pub use plan::{
 };
 pub use provenance::source_identities;
 pub use prune::{prune, PruneReceipt};
+#[cfg(test)]
+pub(crate) use prune::{PruneStage, PruneTestHookGuard};
 pub use restore::{
     is_archive_root, map_record, mapped_event, mapped_session, mapped_source, prepare_restore_root,
     restore, ImportBinding, RestoreOptions, RestoreReceipt,
