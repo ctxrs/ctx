@@ -467,18 +467,22 @@ where
             &config_reload.to_json(),
         )?;
         ctx_daemon_runtime::block_daemon_main_before_ready_for_test(data_root)?;
-        // `scheduled` indexing mode keeps the daemon without a filesystem
-        // watcher and refreshes on its own timer instead.
-        let mut watch_runtime = (!finite_worker
-            && runtime.config.daemon.scheduled_import_interval.is_none())
-        .then(|| DaemonWatchRuntime::new(Arc::clone(&wakeup), ports.config));
+        // Keep the catalog and route authority alive in both daemon modes.
+        // Scheduled mode deliberately omits only the native filesystem
+        // watcher, so periodic maintenance still has the same authority.
+        let mut watch_runtime = (!finite_worker)
+            .then(|| DaemonWatchRuntime::new(Arc::clone(&wakeup), ports.config));
         if let Some(watch_runtime) = watch_runtime.as_mut() {
             watch_runtime.reconcile_catalog_and_route_authority(
                 data_root,
                 refresh_service
                     .as_ref()
                     .and(runtime.source_refresh_coordinator.as_deref()),
-                WatchCatalogReconcileTrigger::Startup,
+                if runtime.config.daemon.scheduled_import_interval.is_some() {
+                    WatchCatalogReconcileTrigger::ScheduledStartup
+                } else {
+                    WatchCatalogReconcileTrigger::Startup
+                },
                 false,
             );
             if let (Some(source_refresh), Some(catalog)) = (
@@ -594,6 +598,23 @@ where
                     &config_reload.to_json(),
                 )?;
                 break;
+            }
+            if !finite_worker {
+                let watcher_required = runtime.config.daemon.scheduled_import_interval.is_none();
+                if let Some(watch_runtime) = watch_runtime.as_mut() {
+                    if watcher_required && watch_runtime.file_watcher.is_none() {
+                        watch_runtime.reconcile_catalog_and_route_authority(
+                            data_root,
+                            refresh_service
+                                .as_ref()
+                                .and(runtime.source_refresh_coordinator.as_deref()),
+                            WatchCatalogReconcileTrigger::Startup,
+                            false,
+                        );
+                    } else if !watcher_required {
+                        watch_runtime.stop_watcher();
+                    }
+                }
             }
             ensure_daemon_ipc_services_healthy(query_service.as_ref(), refresh_service.as_ref())?;
             if !finite_worker {
@@ -827,18 +848,18 @@ where
             let source_retry_due = retry_wakeup_due
                 && runtime.history_retry.consecutive_failures > 0
                 && runtime.history_retry.ready();
-            if safety_due && watch_runtime.is_none() {
-                // Scheduled mode owns no watcher; keep the safety deadline
-                // moving so it cannot turn into a zero-length wait.
-                next_safety_reconcile = Instant::now() + safety_interval;
-            }
             if let Some(watch_runtime) = watch_runtime.as_mut() {
                 if safety_due {
                     next_safety_reconcile = Instant::now() + safety_interval;
+                    let safety_trigger = if runtime.config.daemon.scheduled_import_interval.is_some() {
+                        WatchCatalogReconcileTrigger::ScheduledSafetyTimeout
+                    } else {
+                        WatchCatalogReconcileTrigger::SafetyTimeout
+                    };
                     watch_runtime.reconcile_catalog_and_route_authority(
                         data_root,
                         source_refresh,
-                        WatchCatalogReconcileTrigger::SafetyTimeout,
+                        safety_trigger,
                         false,
                     );
                     if let (Some(source_refresh), Some(catalog)) =

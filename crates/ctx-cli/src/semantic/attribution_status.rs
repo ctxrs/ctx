@@ -28,7 +28,7 @@ pub(super) fn with_maintenance(
     let Ok(config) = AppConfig::load(data_root) else {
         return diagnostic;
     };
-    if config.automatic_indexing_enabled()
+    if config.indexing_runs_daemon()
         && config.blame.enabled
         && matches!(
             maintenance,

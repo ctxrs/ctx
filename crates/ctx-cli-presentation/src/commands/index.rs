@@ -219,9 +219,21 @@ fn append_indexing_mode(document: &mut Document, report: &Value, ui: &Ui) {
     if !document.is_empty() {
         document.push_blank();
     }
+    let interval_text = (mode == "scheduled")
+        .then(|| {
+            report
+                .pointer("/indexing/effective_interval_minutes")
+                .and_then(Value::as_u64)
+                .map(|minutes| format!("{minutes} minutes"))
+        })
+        .flatten();
+    let mut values = vec![Field::new("Indexing mode", mode)];
+    if let Some(interval) = interval_text.as_deref() {
+        values.push(Field::new("Refresh interval", interval));
+    }
     document.append(fields(
         ui.stdout_context(),
-        &[Field::new("Indexing mode", mode)],
+        &values,
     ));
 }
 
@@ -231,7 +243,15 @@ fn render_index_mode(report: &Value, changed: bool, ui: &Ui) -> Document {
         .and_then(Value::as_str)
         .unwrap_or("unknown");
     if !changed {
-        return fields(ui.stdout_context(), &[Field::new("Indexing mode", mode)]);
+        let interval = report
+            .pointer("/indexing/effective_interval_minutes")
+            .and_then(Value::as_u64)
+            .map(|minutes| format!("{minutes} minutes"));
+        let mut values = vec![Field::new("Indexing mode", mode)];
+        if let Some(interval) = interval.as_deref() {
+            values.push(Field::new("Refresh interval", interval));
+        }
+        return fields(ui.stdout_context(), &values);
     }
 
     let requested_mode = report

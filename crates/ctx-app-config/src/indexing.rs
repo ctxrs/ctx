@@ -205,7 +205,7 @@ mod tests {
         assert_eq!(config.indexing.mode.as_str(), "scheduled");
         assert!(config.indexing.mode.runs_daemon());
         assert!(!config.indexing.mode.watches_filesystem());
-        assert!(config.automatic_indexing_enabled());
+        assert!(config.indexing_runs_daemon());
         assert_eq!(
             config.indexing.scheduled_interval(),
             Some(std::time::Duration::from_secs(

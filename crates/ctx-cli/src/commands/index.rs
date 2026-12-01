@@ -29,6 +29,7 @@ impl ctx_cli_presentation::commands::index::IndexModePort for CliIndexMode {
         Ok(index_mode_report(
             data_root,
             config.indexing.mode.as_str(),
+            &config,
             None,
             None,
         ))
@@ -55,6 +56,7 @@ impl ctx_cli_presentation::commands::index::IndexModePort for CliIndexMode {
         Ok(index_mode_report(
             data_root,
             applied.indexing.mode.as_str(),
+            &applied,
             Some(mode.as_str()),
             Some(update),
         ))
@@ -82,6 +84,7 @@ pub(crate) fn run_index(
 fn index_mode_report(
     data_root: &Path,
     mode: &str,
+    config: &config::AppConfig,
     requested_mode: Option<&str>,
     update: Option<ctx_daemon_cli::IndexingModeUpdate>,
 ) -> Value {
@@ -89,6 +92,8 @@ fn index_mode_report(
         "schema_version": 2,
         "indexing": {
             "mode": mode,
+            "interval_minutes": config.indexing.interval_minutes,
+            "effective_interval_minutes": config.indexing.scheduled_interval().map(|duration| duration.as_secs() / 60),
         },
         "config_path": data_root.join(CONFIG_FILE),
         "read_only": update.is_none(),
@@ -120,6 +125,8 @@ fn index_readiness_snapshot(data_root: &Path) -> Result<Value> {
         "initialized": source.initialized,
         "indexing": {
             "mode": config.indexing.mode.as_str(),
+            "interval_minutes": config.indexing.interval_minutes,
+            "effective_interval_minutes": config.indexing.scheduled_interval().map(|duration| duration.as_secs() / 60),
         },
         "lexical": {
             "status": source_lexical.get("status"),

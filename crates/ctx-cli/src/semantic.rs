@@ -55,7 +55,7 @@ impl ImportSemanticCompletion {
         }
 
         let executor = config.semantic_embedding_executor().clone();
-        if config.automatic_indexing_enabled()
+        if config.indexing_runs_daemon()
             && matches!(config.daemon.mode, ctx_app_config::DaemonMode::Full)
         {
             return Self::Daemon {

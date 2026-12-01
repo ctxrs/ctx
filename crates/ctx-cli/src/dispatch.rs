@@ -564,7 +564,7 @@ pub(crate) fn run_cli() -> Result<()> {
                 .expect("search has a telemetry draft")
                 .search_mut(),
             ctx_history_cli::HistoryCliConfig {
-                daemon_enabled: config.automatic_indexing_enabled(),
+                daemon_enabled: config.indexing_runs_daemon(),
                 semantic_search_enabled: config.semantic_search_enabled(),
                 semantic_executor: config.semantic_embedding_executor().clone(),
                 local_usage_enabled: config.local_usage.enabled,

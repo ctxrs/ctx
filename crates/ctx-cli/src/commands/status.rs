@@ -62,7 +62,11 @@ pub(crate) fn status_read_model_authorized_with_components(
         object.remove("catalog");
         object.insert(
             "indexing".to_owned(),
-            json!({"mode": config.indexing.mode.as_str()}),
+            json!({
+                "mode": config.indexing.mode.as_str(),
+                "interval_minutes": config.indexing.interval_minutes,
+                "effective_interval_minutes": config.indexing.scheduled_interval().map(|duration| duration.as_secs() / 60),
+            }),
         );
         object.insert("upgrade".to_owned(), upgrade);
         object.insert(

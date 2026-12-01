@@ -17,6 +17,10 @@ use ctx_history_refresh::EventWatermark;
 #[derive(Clone, Copy, Debug)]
 pub(super) enum WatchCatalogReconcileTrigger {
     Startup,
+    /// Build the catalog and route authority for scheduled mode without
+    /// creating a native filesystem watcher.
+    ScheduledStartup,
+    ScheduledSafetyTimeout,
     RuntimeActivation,
     SafetyTimeout,
     CatalogControl(EventWatermark),
@@ -26,21 +30,18 @@ pub(super) enum WatchCatalogReconcileTrigger {
 
 impl WatchCatalogReconcileTrigger {
     fn requests_catalog_refresh(self) -> bool {
-        matches!(self, Self::Startup | Self::CatalogControl(_))
+        matches!(self, Self::Startup | Self::ScheduledStartup | Self::ScheduledSafetyTimeout | Self::CatalogControl(_))
     }
 
     fn attempts_pending_catalog(self) -> bool {
         matches!(
             self,
-            Self::Startup | Self::SafetyTimeout | Self::CatalogControl(_)
+            Self::Startup | Self::ScheduledStartup | Self::ScheduledSafetyTimeout | Self::SafetyTimeout | Self::CatalogControl(_)
         )
     }
 
     fn ensures_watcher(self) -> bool {
-        matches!(
-            self,
-            Self::Startup | Self::SafetyTimeout | Self::CatalogControl(_)
-        )
+        matches!(self, Self::Startup | Self::SafetyTimeout | Self::CatalogControl(_))
     }
 
     fn reconciles_roots(self) -> bool {
@@ -89,6 +90,10 @@ impl DaemonWatchRuntime {
             provider_root_refresh_pending: false,
             config,
         }
+    }
+
+    pub(super) fn stop_watcher(&mut self) {
+        self.file_watcher.take();
     }
 
     #[cfg(test)]

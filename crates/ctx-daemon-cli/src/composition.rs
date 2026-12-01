@@ -74,7 +74,7 @@ impl DaemonRuntimeConfig {
             config.upgrade.channel.clone(),
             config.upgrade.interval,
             DaemonConfig {
-                enabled: config.automatic_indexing_enabled(),
+                enabled: config.indexing_runs_daemon(),
                 mode: match config.daemon.mode {
                     ctx_app_config::DaemonMode::Full => DaemonMode::Full,
                     ctx_app_config::DaemonMode::SourceRefreshOnly => DaemonMode::SourceRefreshOnly,

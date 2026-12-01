@@ -356,8 +356,13 @@ impl Default for AppConfig {
 impl AppConfig {
     /// Whether a long-lived background daemon maintains the index (`auto`
     /// or `scheduled`).
-    pub const fn automatic_indexing_enabled(&self) -> bool {
+    pub const fn indexing_runs_daemon(&self) -> bool {
         self.indexing.mode.runs_daemon()
+    }
+
+    /// Whether background indexing reacts to filesystem events.
+    pub const fn indexing_watches_filesystem(&self) -> bool {
+        self.indexing.mode.watches_filesystem()
     }
 
     pub const fn indexing_memory_mb(&self) -> Option<usize> {
