@@ -57,10 +57,15 @@ fn pruning_keeps_the_recovery_and_reader_generations_and_preserves_exports() {
     let before = export_data_root(&root, &before_path, identity(), &Selection::default()).unwrap();
     let preview = prune(&root, false).unwrap();
     assert_eq!(preview.eligible_snapshots, 1);
+    assert_eq!(preview.eligible_snapshot_ids, vec![old.snapshot_id.clone()]);
     assert_eq!(preview.reclaimed_snapshots, 0);
     assert!(retained.join(&old.snapshot_id).is_dir());
     let removal = prune(&root, true).unwrap();
     assert_eq!(removal.reclaimed_snapshots, 1);
+    assert_eq!(
+        removal.reclaimed_snapshot_ids,
+        vec![old.snapshot_id.clone()]
+    );
     assert_eq!(removal.reclaimed_bytes, preview.eligible_bytes);
     assert!(!retained.join(&old.snapshot_id).exists());
     assert!(retained.join(&previous.snapshot_id).is_dir());
