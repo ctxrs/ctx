@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use super::*;
 use ctx_history_index::{CoreEventRangeFilters, CoreEventRangeSelection};
 
@@ -266,4 +268,59 @@ fn preview_exposes_exact_member_bytes_and_identity_digests() {
     .unwrap();
     assert!(paged.preview().conversations.is_empty());
     assert_eq!(paged.preview().member_bytes, conversation.member_bytes);
+}
+
+#[test]
+fn preview_pagination_partitions_deterministically_without_changing_aggregates() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("root");
+    let records: Vec<_> = (0..5)
+        .map(|index| {
+            event(
+                &format!("page-{index}"),
+                index,
+                Some(150),
+                Some("/workspace/ALPHA"),
+            )
+        })
+        .collect();
+    publish(&root.join("search/lexical"), &records, 1);
+    let all = CoreEventRangeSelection::all(Default::default()).unwrap();
+    let complete = plan_export(&root, identity(), &Selection::default(), &all)
+        .unwrap()
+        .preview()
+        .clone();
+    let mut after = None;
+    let mut seen = BTreeSet::new();
+    let mut pages = 0;
+    loop {
+        let page = plan_export_with_pagination(
+            &root,
+            identity(),
+            &Selection::default(),
+            &all,
+            2,
+            after.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(
+            page.preview().selected_conversations,
+            complete.selected_conversations
+        );
+        assert_eq!(page.preview().member_bytes, complete.member_bytes);
+        assert_eq!(
+            page.preview().scope.matched_records,
+            complete.scope.matched_records
+        );
+        for conversation in &page.preview().conversations {
+            assert!(seen.insert(conversation.core_session_digest.clone()));
+        }
+        pages += 1;
+        match page.preview().next_after.clone() {
+            Some(cursor) => after = Some(cursor),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(seen.len(), complete.selected_conversations as usize);
 }

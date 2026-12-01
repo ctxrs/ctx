@@ -239,11 +239,16 @@ pub fn plan_export_with_control_and_pagination(
             preview.selected_conversations += 1;
             preview.scope.add(&conversation.scope);
             if archive_owned {
-                let member = member_bytes.get(&indexed_session_digest).ok_or_else(|| {
-                    invalid(
+                let member = member_bytes
+                    .get(&(
+                        conversation.core_source_digest.clone(),
+                        indexed_session_digest,
+                    ))
+                    .ok_or_else(|| {
+                        invalid(
                         "committed archive member metadata is missing for selected conversation",
                     )
-                })?;
+                    })?;
                 conversation.member_bytes = member.bytes;
                 if aggregate_members.insert(member.path.clone()) {
                     preview.member_bytes = preview
@@ -302,7 +307,7 @@ fn original_member_bytes(
     root: &Path,
     index: &VerifiedIndex,
     archive_owned: bool,
-) -> Result<BTreeMap<[u8; 32], OriginalMemberInfo>> {
+) -> Result<BTreeMap<(String, [u8; 32]), OriginalMemberInfo>> {
     let mut bytes = BTreeMap::new();
     if !archive_owned {
         return Ok(bytes);
@@ -347,7 +352,8 @@ fn original_member_bytes(
                 path: path.clone(),
                 bytes: member.bytes,
             };
-            if let Some(previous) = bytes.insert(mapped_session.digest(), info.clone()) {
+            let key = (hex(&source.identity().digest()), mapped_session.digest());
+            if let Some(previous) = bytes.insert(key, info.clone()) {
                 if previous.path != info.path || previous.bytes != info.bytes {
                     return Err(invalid(
                         "source has conflicting committed archive member metadata",

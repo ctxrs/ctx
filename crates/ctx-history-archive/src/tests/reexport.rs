@@ -141,8 +141,29 @@ fn only_committed_revisions_are_reexported_and_missing_sessions_remain_additive(
         .expected_predecessors
         .insert(old.path, old.sha256);
     restore(&update, &root, &authorized).unwrap();
+    let all = ctx_history_index::CoreEventRangeSelection::all(Default::default()).unwrap();
+    let preview = plan_export(&root, identity(), &Selection::default(), &all)
+        .unwrap()
+        .preview()
+        .clone();
     let current = temp.path().join("current");
     backup(&root, &current);
+    let mut exported_sizes: Vec<_> = members(&current)
+        .into_iter()
+        .map(|member| member.bytes)
+        .collect();
+    let mut preview_sizes: Vec<_> = preview
+        .conversations
+        .iter()
+        .map(|conversation| conversation.member_bytes)
+        .collect();
+    exported_sizes.sort_unstable();
+    preview_sizes.sort_unstable();
+    assert_eq!(preview_sizes, exported_sizes);
+    assert_eq!(
+        preview.member_bytes,
+        exported_sizes.iter().copied().sum::<u64>()
+    );
     let mut expected = vec![corrected, sibling];
     expected.sort_by_key(|r| r.event_id.digest());
     assert_eq!(archive_records(&current), expected);
