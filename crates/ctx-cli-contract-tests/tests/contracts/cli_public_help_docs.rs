@@ -140,6 +140,14 @@ fn help_exposes_session_retrieval_commands() {
         .stdout
         .clone();
     let help = String::from_utf8(output).unwrap();
+    let prune_help = ctx(&temp)
+        .args(["archive", "prune", "--help"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert!(String::from_utf8(prune_help).unwrap().contains("--apply"));
     let commands = help
         .split("Commands:")
         .nth(1)
@@ -1344,16 +1352,3 @@ fn removed_public_commands_are_rejected() {
     }
 }
 
-#[test]
-fn archive_prune_help_exposes_apply() {
-    let temp = tempdir();
-    let output = ctx(&temp)
-        .args(["archive", "prune", "--help"])
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    let help = String::from_utf8(output).unwrap();
-    assert!(help.contains("--apply"), "{help}");
-}
