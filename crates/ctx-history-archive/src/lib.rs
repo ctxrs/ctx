@@ -26,7 +26,10 @@ pub use ctx_history_index::{CoreEventRangeFilters, CoreEventRangeSelection, Veri
 pub use export::{export, export_session, export_with_control};
 pub use io::{verify, verify_member, visit_member_records, visit_members, visit_records};
 pub use plan::summary::{ConversationPreview, ExportPreview, ScopeCounts, WorkspaceValue};
-pub use plan::{plan_export, plan_export_with_control, ExportPlan};
+pub use plan::{
+    plan_export, plan_export_with_control, plan_export_with_pagination, ExportPlan,
+    DEFAULT_PREVIEW_LIMIT, MAX_PREVIEW_LIMIT,
+};
 pub use provenance::source_identities;
 pub use prune::{prune, PruneReceipt};
 pub use restore::{

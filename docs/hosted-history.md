@@ -132,8 +132,14 @@ on export.
 structured scope information. An empty selection explicitly reports no matching
 conversations and creates no archive. An interrupted or incomplete traversal
 fails without publishing an archive. At most 100 conversations and eight distinct
-workspace values per displayed conversation are shown; display truncation does
-not truncate selection or counts.
+workspace values per displayed conversation are shown by default. Use `--limit`
+from 1 through 1000 and `--after <core-session-digest>` for preview pagination.
+Pagination changes only the displayed rows. Aggregate selection counts and
+`member_bytes` remain for the complete selection, and `next_after` is returned
+when another page exists. Each displayed conversation includes its full Core
+session and source digests and exact serialized `member_bytes`. These digests
+can be passed directly to `--session` and `--source` on export. Display
+truncation does not truncate selection or counts.
 
 Each invocation pins one generation through selection and export. Separate
 preview and export invocations recompute from their own reported generations, so

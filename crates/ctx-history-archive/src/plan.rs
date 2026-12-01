@@ -17,7 +17,8 @@ use std::{
 use summary::{ConversationPreview, ExportPreview, ScopeCounts};
 
 const PAGE_SIZE: usize = 64;
-const PREVIEW_CONVERSATIONS: usize = 100;
+pub const DEFAULT_PREVIEW_LIMIT: usize = 100;
+pub const MAX_PREVIEW_LIMIT: usize = 1000;
 
 pub struct ExportPlan {
     root: PathBuf,
@@ -58,7 +59,26 @@ pub fn plan_export(
     explicit: &Selection,
     query: &CoreEventRangeSelection,
 ) -> Result<ExportPlan> {
-    plan_export_with_control(root, identity, explicit, query, || Ok(()))
+    plan_export_with_pagination(root, identity, explicit, query, DEFAULT_PREVIEW_LIMIT, None)
+}
+
+pub fn plan_export_with_pagination(
+    root: &Path,
+    identity: ArchiveIdentity,
+    explicit: &Selection,
+    query: &CoreEventRangeSelection,
+    limit: usize,
+    after: Option<&str>,
+) -> Result<ExportPlan> {
+    plan_export_with_control_and_pagination(
+        root,
+        identity,
+        explicit,
+        query,
+        limit,
+        after,
+        || Ok(()),
+    )
 }
 
 /// Any interrupted traversal fails without returning a partial selection.
@@ -67,13 +87,44 @@ pub fn plan_export_with_control(
     identity: ArchiveIdentity,
     explicit: &Selection,
     query: &CoreEventRangeSelection,
+    control: impl FnMut() -> Result<()>,
+) -> Result<ExportPlan> {
+    plan_export_with_control_and_pagination(
+        root,
+        identity,
+        explicit,
+        query,
+        DEFAULT_PREVIEW_LIMIT,
+        None,
+        control,
+    )
+}
+
+pub fn plan_export_with_control_and_pagination(
+    root: &Path,
+    identity: ArchiveIdentity,
+    explicit: &Selection,
+    query: &CoreEventRangeSelection,
+    limit: usize,
+    after: Option<&str>,
     mut control: impl FnMut() -> Result<()>,
 ) -> Result<ExportPlan> {
+    if !(1..=MAX_PREVIEW_LIMIT).contains(&limit) {
+        return Err(invalid("--limit must be between 1 and 1000"));
+    }
+    if let Some(after) = after {
+        if !crate::is_digest(after) {
+            return Err(invalid(
+                "--after expects a full 64-character lowercase Core session digest",
+            ));
+        }
+    }
     identity.validate()?;
     explicit.validate()?;
     control()?;
     let index = VerifiedIndex::open_pinned(root.join("search/lexical"))?;
     let origins = original_identities(root, &index)?;
+    let member_bytes = original_member_bytes(root, &index)?;
     let identities: BTreeSet<_> = origins
         .values()
         .map(|i| (i.origin.clone(), i.view.clone()))
@@ -142,10 +193,13 @@ pub fn plan_export_with_control(
         until_unix_ms: query.until_unix_ms(),
         selection_complete: true,
         selected_conversations: 0,
+        member_bytes: 0,
         scope: ScopeCounts::default(),
         conversations: Vec::new(),
         conversations_truncated: false,
+        next_after: None,
     };
+    let mut all_conversations = Vec::new();
     {
         let mut sessions =
             db.prepare("SELECT stable,matches FROM selected_sessions ORDER BY id")?;
@@ -165,6 +219,10 @@ pub fn plan_export_with_control(
                 )?;
                 for event in page.items {
                     control()?;
+                    conversation.member_bytes = conversation
+                        .member_bytes
+                        .checked_add(event.core_record.encode_stored()?.len() as u64 + 1)
+                        .ok_or_else(|| invalid("member byte count overflow"))?;
                     conversation.observe(&event, query);
                 }
                 if page.terminal {
@@ -176,13 +234,36 @@ pub fn plan_export_with_control(
             }
             preview.selected_conversations += 1;
             preview.scope.add(&conversation.scope);
-            if preview.conversations.len() < PREVIEW_CONVERSATIONS {
-                preview.conversations.push(conversation);
-            } else {
-                preview.conversations_truncated = true;
+            if let Some(bytes) = member_bytes.get(&session.digest()) {
+                conversation.member_bytes = *bytes;
             }
+            preview.member_bytes = preview
+                .member_bytes
+                .checked_add(conversation.member_bytes)
+                .ok_or_else(|| invalid("member byte count overflow"))?;
+            all_conversations.push(conversation);
         }
     }
+    let start = after
+        .map(|cursor| {
+            all_conversations
+                .iter()
+                .position(|conversation| conversation.core_session_digest.as_str() > cursor)
+                .unwrap_or(all_conversations.len())
+        })
+        .unwrap_or(0);
+    let end = start.saturating_add(limit).min(all_conversations.len());
+    preview.conversations = all_conversations[start..end].to_vec();
+    preview.conversations_truncated = end < all_conversations.len();
+    preview.next_after = preview
+        .conversations_truncated
+        .then(|| {
+            preview
+                .conversations
+                .last()
+                .map(|conversation| conversation.core_session_digest.clone())
+        })
+        .flatten();
     control()?;
     Ok(ExportPlan {
         root: root.to_owned(),
@@ -193,6 +274,31 @@ pub fn plan_export_with_control(
         db,
         preview,
     })
+}
+
+fn original_member_bytes(root: &Path, index: &VerifiedIndex) -> Result<BTreeMap<[u8; 32], u64>> {
+    let mut bytes = BTreeMap::new();
+    if !crate::is_archive_root(root)? {
+        return Ok(bytes);
+    }
+    for certificate in &index.try_manifest()?.sources {
+        let owned = crate::retained::OwnedMember::decode(certificate.observation())?;
+        if !crate::is_digest(&owned.snapshot) {
+            return Err(invalid("invalid committed original-member reference"));
+        }
+        let archive = root.join("archives").join(&owned.snapshot);
+        let manifest = crate::io::read_manifest(&archive)?;
+        if manifest.snapshot_id()? != owned.snapshot {
+            return Err(invalid(
+                "owned archive manifest differs from committed snapshot",
+            ));
+        }
+        crate::io::visit_members(&archive, |member| {
+            bytes.insert(member.session_id.digest(), member.bytes);
+            Ok(())
+        })?;
+    }
+    Ok(bytes)
 }
 
 fn original_identities(

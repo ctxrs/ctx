@@ -1344,6 +1344,7 @@ fn removed_public_commands_are_rejected() {
     }
 }
 
+
 #[test]
 fn archive_prune_help_exposes_apply() {
     let temp = tempdir();

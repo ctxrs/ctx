@@ -39,9 +39,11 @@ pub struct ExportPreview {
     pub until_unix_ms: Option<i64>,
     pub selection_complete: bool,
     pub selected_conversations: u64,
+    pub member_bytes: u64,
     pub scope: ScopeCounts,
     pub conversations: Vec<ConversationPreview>,
     pub conversations_truncated: bool,
+    pub next_after: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -52,6 +54,9 @@ pub struct WorkspaceValue {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConversationPreview {
+    pub core_session_digest: String,
+    pub core_source_digest: String,
+    pub member_bytes: u64,
     pub ctx_session_id: String,
     pub provider: String,
     pub provider_session_id: Option<String>,
@@ -67,6 +72,9 @@ impl ConversationPreview {
     pub(super) fn new(session: StableEntityId, matched_records: u64) -> Self {
         let ctx_session_id = session.as_uuid().to_string();
         Self {
+            core_session_digest: crate::hex(&session.digest()),
+            core_source_digest: String::new(),
+            member_bytes: 0,
             show_session_command: format!("ctx show session {ctx_session_id} --mode log"),
             ctx_session_id,
             provider: String::new(),
@@ -87,6 +95,7 @@ impl ConversationPreview {
             self.provider.clone_from(&event.provider);
             self.provider_session_id
                 .clone_from(&event.provider_session_id);
+            self.core_source_digest = crate::hex(&event.core_record.source.identity().digest());
         }
         self.scope.retained_records += 1;
         if let Some(time) = event.core_record.occurred_at_unix_ms {
