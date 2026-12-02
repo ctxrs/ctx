@@ -101,7 +101,8 @@ Reads local storage state and returns:
 - `initialized`;
 - `data_root`;
 - `config_path`;
-- `indexing`, with effective `mode` (`auto` or `manual`);
+- `indexing`, with effective `mode` (`auto`, `manual`, or `scheduled`),
+  optional `interval_minutes`, and `effective_interval_minutes`;
 - `history_epoch`;
 - `lexical`;
 - `refresh`;
@@ -352,6 +353,7 @@ ctx index --format json
 ctx index mode --format json
 ctx index mode auto --format json
 ctx index mode manual --format json
+ctx index mode scheduled --interval-minutes 15 --format json
 ctx index watch --format jsonl
 ctx index wait --format json
 ```
@@ -359,7 +361,8 @@ ctx index wait --format json
 `ctx index --format json` returns the one-shot readiness snapshot. Each watch
 line uses the same read-only shape: `schema_version: 2`, `initialized`, `indexing`,
 `lexical`, `refresh`, `semantic`, `daemon`, and `read_only`.
-`indexing.mode` is `auto` or `manual`. Lexical counts and certified source bytes
+`indexing.mode` is `auto`, `manual`, or `scheduled` (with optional
+`indexing.interval_minutes` and `indexing.effective_interval_minutes`). Lexical counts and certified source bytes
 describe the currently verified generation. Refresh progress contains only
 values reported by the active refresh job; no synthetic work units, failure
 counts, rates, or remaining time are added. The one-shot and watch snapshots
@@ -367,15 +370,18 @@ preserve `refresh.structured_outcome` and `refresh.automatic_retry` with the
 same shapes and status meanings as `ctx status --format json`.
 
 `ctx index mode --format json` returns `schema_version: 2`, `indexing.mode`,
-`config_path`, and `read_only: true`. Supplying `auto` or `manual`
-persists the mode and returns `read_only: false` plus
+optional `indexing.interval_minutes`, `indexing.effective_interval_minutes`,
+`config_path`, and `read_only: true`. Supplying `auto`, `manual`, or `scheduled`
+persists the mode (and `--interval-minutes` when provided) and returns
+`read_only: false` plus
 `indexing.requested_mode`, `indexing.overridden`, `daemon.running`, optional
 `daemon.pid`, `daemon.persistent`, and `daemon.supervisor`. `overridden` is true
 when a process-level control keeps a different effective mode. Mode changes
-reconcile supervision to that effective mode. When auto remains effective, ctx
-installs or repairs supervision and starts the persistent daemon; manual mode
-stops it and removes persistent supervision. Explicit import and search
-`--refresh wait` can still use finite workers.
+reconcile supervision to that effective mode. When `auto` or `scheduled` remains
+effective, ctx installs or repairs supervision and runs the persistent daemon
+(`auto` watches the filesystem; `scheduled` refreshes on the configured interval
+without watching); `manual` mode stops it and removes persistent supervision.
+Explicit import and search `--refresh wait` can still use finite workers.
 
 Wait returns one object with `schema_version: 2`, `status` (`ready`, `blocked`, or
 `timeout`), `selection`, the final `readiness` snapshot, and

@@ -13,14 +13,17 @@ The public indexing modes are:
 
 | Mode | Meaning |
 | --- | --- |
-| `auto` | Default. Permit persistent background maintenance to keep indexes current. |
+| `auto` | Default. Permit persistent background maintenance with filesystem watching to keep indexes current. |
+| `scheduled` | Keep the persistent background daemon running without filesystem watching and refresh incrementally on `[indexing].interval_minutes` (default 10 minutes). |
 | `manual` | Run no persistent daemon. `ctx import` and `ctx search --refresh wait` can start finite workers for explicit updates. |
 
-`ctx index mode` reads the mode; `ctx index mode auto` and
-`ctx index mode manual` persist changes and immediately reconcile supervision.
-When auto remains effective, ctx installs or repairs supervision and starts the
-daemon; manual mode stops it and removes supervision.
-The canonical config is `[indexing] mode = "auto"|"manual"`.
+`ctx index mode` reads the mode; `ctx index mode auto`,
+`ctx index mode scheduled`, and `ctx index mode manual` persist changes and
+immediately reconcile supervision.
+When `auto` or `scheduled` remains effective, ctx installs or repairs
+supervision and runs the daemon; `manual` mode stops it and removes supervision.
+The canonical config is `[indexing] mode = "auto"|"manual"|"scheduled"` (with
+optional `[indexing] interval_minutes = 1..1440` for `scheduled` mode).
 
 After an automatic Core publication, the daemon advances opted-in semantic
 indexing through bounded durable turns until that Core generation is ready

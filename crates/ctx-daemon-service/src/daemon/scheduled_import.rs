@@ -86,9 +86,19 @@ impl ScheduledImport {
                     self.next_due = now;
                     self.next_due_wall = now_wall;
                 } else if self.busy_retry_pending {
-                    let retry = BUSY_RETRY.min(new_interval);
-                    self.next_due = self.next_due.min(now + retry);
-                    self.next_due_wall = self.next_due_wall.min(now_wall + retry);
+                    let next_monotonic = self.last_tick + new_interval;
+                    let next_wall = self.last_tick_wall + new_interval;
+                    if next_monotonic > now && next_wall > now_wall {
+                        // The lengthened interval puts the next tick in the
+                        // future, so the deferred busy retry is no longer due.
+                        self.busy_retry_pending = false;
+                        self.next_due = next_monotonic;
+                        self.next_due_wall = next_wall;
+                    } else {
+                        let retry = BUSY_RETRY.min(new_interval);
+                        self.next_due = self.next_due.min(now + retry);
+                        self.next_due_wall = self.next_due_wall.min(now_wall + retry);
+                    }
                 } else {
                     self.next_due = self.last_tick + new_interval;
                     self.next_due_wall = self.last_tick_wall + new_interval;
@@ -438,5 +448,75 @@ mod tests {
             )
             .expect("backward wall-clock step must not delay monotonic schedule");
         assert_eq!(demand(&ntp_engine, &ntp_refresh), "incremental");
+    }
+
+    #[test]
+    fn lengthening_interval_while_busy_retry_pending_recomputes_next_due() {
+        let temp = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let now_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let busy_engine = engine();
+        let mut schedule = ScheduledImport::new(now, now_wall, Some(INTERVAL));
+        schedule
+            .submit_if_due(
+                temp.path(),
+                Some(INTERVAL),
+                Some(&busy_engine),
+                now,
+                now_wall,
+            )
+            .expect("initial startup refresh");
+
+        // At t = 10m the engine still has a pending request, setting busy_retry_pending = true.
+        let at_due = now + INTERVAL;
+        let at_due_wall = now_wall + INTERVAL;
+        assert_eq!(
+            schedule.submit_if_due(
+                temp.path(),
+                Some(INTERVAL),
+                Some(&busy_engine),
+                at_due,
+                at_due_wall,
+            ),
+            None
+        );
+        assert_eq!(
+            schedule.bound_wait(Duration::from_secs(3600), Some(INTERVAL), at_due, at_due_wall),
+            BUSY_RETRY
+        );
+
+        // Ten seconds later the user lengthens the interval to 1440m: the 60s
+        // busy retry must be cleared and next_due recomputed to last_tick + 1440m.
+        let day = Duration::from_secs(1440 * 60);
+        let at_change = at_due + Duration::from_secs(10);
+        let at_change_wall = at_due_wall + Duration::from_secs(10);
+        let idle_engine = engine();
+        assert_eq!(
+            schedule.submit_if_due(
+                temp.path(),
+                Some(day),
+                Some(&idle_engine),
+                at_change,
+                at_change_wall,
+            ),
+            None
+        );
+        assert_eq!(
+            schedule.bound_wait(day, Some(day), at_change, at_change_wall),
+            day - (INTERVAL + Duration::from_secs(10))
+        );
+        // Even past the old 60s retry window, nothing fires before 1440m.
+        let past_old_retry = at_due + BUSY_RETRY + Duration::from_secs(5);
+        let past_old_retry_wall = at_due_wall + BUSY_RETRY + Duration::from_secs(5);
+        assert_eq!(
+            schedule.submit_if_due(
+                temp.path(),
+                Some(day),
+                Some(&idle_engine),
+                past_old_retry,
+                past_old_retry_wall,
+            ),
+            None
+        );
     }
 }
