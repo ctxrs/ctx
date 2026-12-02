@@ -660,6 +660,7 @@ where
                         .as_ref()
                         .map(|service| service.activity.as_ref()),
                     source_refresh,
+                    wakeup: Some(wakeup.as_ref()),
                 },
                 DaemonSchedulerPorts {
                     generation_published: ports.generation_published,
@@ -731,6 +732,28 @@ where
                 continue;
             }
             if continue_immediately {
+                if let Some(wake) = wakeup.try_take() {
+                    if wake.shutdown {
+                        break;
+                    }
+                    if let Some(watch_runtime) = watch_runtime.as_mut() {
+                        if let Some(trigger) = watch_reconcile_trigger_for_wake(&wake) {
+                            watch_runtime.reconcile_catalog_and_route_authority(
+                                data_root,
+                                source_refresh,
+                                trigger,
+                                wake.source_watch.rearm,
+                            );
+                        }
+                        if let Some(source_refresh) = source_refresh {
+                            source_refresh.record_watch_routes_with_members(
+                                wake.source_watch.routes,
+                                wake.source_watch.members,
+                                source_route_ledger_now_ms(),
+                            );
+                        }
+                    }
+                }
                 continue;
             }
             let now = Instant::now();

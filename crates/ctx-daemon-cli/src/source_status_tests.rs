@@ -1340,3 +1340,77 @@ fn lexical_report_exposes_upgrade_scope_and_live_progress_only_during_upgrade() 
         Value::Null
     );
 }
+
+#[test]
+fn refresh_report_distinguishes_semantic_catch_up_wait_from_admission_and_running() {
+    let daemon = json!({
+        "running": true,
+        "started_at_ms": 1_000,
+        "jobs": {
+            "semantic_index": {
+                "enabled": true,
+                "status": "budget_exhausted",
+            }
+        }
+    });
+    let active_semantic = json!({
+        "status": "budget_exhausted",
+        "core_generation_id": "gen-1",
+        "source_generation_ready": false,
+        "source_work_remaining": true,
+        "last_run_at_ms": 1_200,
+        "sources_completed": 3,
+        "sources_total": 10,
+    });
+
+    for state in ["admission_pending", "queued"] {
+        let report = refresh_report_with_semantic(
+            Some(&json!({"request_state": state, "published_generation": "gen-1"})),
+            Some("gen-1"),
+            &daemon,
+            Some(&active_semantic),
+        );
+        assert_eq!(report["status"], "pending");
+        assert_eq!(report["reason"], "waiting_for_semantic_catch_up");
+    }
+
+    // Actively running Core refresh is NOT waiting for semantic catch-up.
+    let running = refresh_report_with_semantic(
+        Some(&json!({"request_state": "running", "published_generation": "gen-1"})),
+        Some("gen-1"),
+        &daemon,
+        Some(&active_semantic),
+    );
+    assert_eq!(running["reason"], "core_refresh_pending");
+
+    // Stale semantic receipt from a previous generation or stopped daemon never overrides reason.
+    let wrong_gen = refresh_report_with_semantic(
+        Some(&json!({"request_state": "admission_pending", "published_generation": "gen-2"})),
+        Some("gen-2"),
+        &daemon,
+        Some(&active_semantic),
+    );
+    assert_eq!(wrong_gen["reason"], "core_refresh_pending");
+
+    let stale_run = refresh_report_with_semantic(
+        Some(&json!({"request_state": "admission_pending", "published_generation": "gen-1"})),
+        Some("gen-1"),
+        &daemon,
+        Some(&json!({
+            "status": "budget_exhausted",
+            "core_generation_id": "gen-1",
+            "source_generation_ready": false,
+            "source_work_remaining": true,
+            "last_run_at_ms": 500,
+        })),
+    );
+    assert_eq!(stale_run["reason"], "core_refresh_pending");
+
+    let stopped = refresh_report_with_semantic(
+        Some(&json!({"request_state": "admission_pending", "published_generation": "gen-1"})),
+        Some("gen-1"),
+        &json!({"running": false, "jobs": {"semantic_index": {"enabled": true}}}),
+        Some(&active_semantic),
+    );
+    assert_eq!(stopped["reason"], "core_refresh_pending");
+}

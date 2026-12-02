@@ -483,6 +483,15 @@ ctx_cli_integration_test(
 )
 
 ctx_cli_integration_test(
+    name = "semantic_core_fairness_tests",
+    src = "tests/semantic_core_fairness.rs",
+    extra_env = {
+        "RUST_TEST_THREADS": "1",
+    },
+    tags = ["exclusive"],
+)
+
+ctx_cli_integration_test(
     name = "sessions_tests",
     src = "tests/sessions.rs",
     extra_crates = ["chrono"],

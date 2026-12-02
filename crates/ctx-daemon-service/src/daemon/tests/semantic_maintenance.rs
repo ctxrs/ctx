@@ -126,6 +126,7 @@ fn zero_eligible_maintenance_runs_when_query_activation_has_no_auth() -> Result<
             semantic_enabled,
             query_activity: None,
             source_refresh: None,
+            wakeup: None,
         },
         DaemonSchedulerPorts {
             generation_published: &GENERATION_PUBLISHED,

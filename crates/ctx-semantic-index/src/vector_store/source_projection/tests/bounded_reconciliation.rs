@@ -140,3 +140,174 @@ fn ordinary_reconciliation_still_drains_a_multi_page_source() -> Result<()> {
     assert_eq!(builder.calls.len(), record_count);
     Ok(())
 }
+
+#[test]
+fn bounded_reconciliation_stops_at_budget_yields_on_demand_and_reports_source_counts() -> Result<()>
+{
+    let fixture = Fixture::new(4)?;
+    let index = fixture.publish(
+        "bounded-drain-counts",
+        &[
+            (0, bodies("alpha", 1)),
+            (1, bodies("beta", 1)),
+            (2, bodies("gamma", 1)),
+            (3, bodies("delta", 1)),
+        ],
+    )?;
+    let mut store = open_store(&fixture.semantic_path)?;
+    let mut builder = CoreBuilder::default();
+    let mut embedder = MarkerEmbedder::default();
+
+    let mut progress_updates = Vec::new();
+    let first = store.reconcile_source_backed_index_with_budget_and_progress_details(
+        &index,
+        &mut builder,
+        &mut embedder,
+        &mut || Ok(()),
+        &mut |update| {
+            progress_updates.push(update);
+            Ok(())
+        },
+        SourceBackedReconciliationBudget {
+            max_boundaries: 2,
+            max_duration: std::time::Duration::from_secs(60),
+        },
+        &mut || false,
+    )?;
+    assert!(!first.ready());
+    assert!(first.work_remaining());
+    assert_eq!(progress_updates.len(), 2);
+    assert_eq!(first.sources_completed(), Some(1));
+    assert_eq!(first.sources_total(), Some(4));
+
+    let mut yielded_updates = Vec::new();
+    let yielded = store.reconcile_source_backed_index_with_budget_and_progress_details(
+        &index,
+        &mut builder,
+        &mut embedder,
+        &mut || Ok(()),
+        &mut |update| {
+            yielded_updates.push(update);
+            Ok(())
+        },
+        SourceBackedReconciliationBudget {
+            max_boundaries: 100,
+            max_duration: std::time::Duration::from_secs(60),
+        },
+        &mut || true,
+    )?;
+    assert!(!yielded.ready());
+    assert!(yielded.work_remaining());
+    assert_eq!(yielded_updates.len(), 1);
+
+    let mut final_outcome = None;
+    for _ in 0..20 {
+        let next = store.reconcile_source_backed_index_with_budget_and_progress_details(
+            &index,
+            &mut builder,
+            &mut embedder,
+            &mut || Ok(()),
+            &mut |_| Ok(()),
+            SourceBackedReconciliationBudget {
+                max_boundaries: 4,
+                max_duration: std::time::Duration::from_secs(60),
+            },
+            &mut || false,
+        )?;
+        if next.ready() {
+            final_outcome = Some(next);
+            break;
+        }
+    }
+    let finished = final_outcome.ok_or_else(|| anyhow!("bounded reconciliation did not finish"))?;
+    assert_eq!(finished.sources_completed(), Some(4));
+    assert_eq!(finished.sources_total(), Some(4));
+    assert_eq!(active_events(&store)?, 4);
+    Ok(())
+}
+
+#[test]
+fn active_source_staging_carries_over_across_core_generation_advances_without_reembedding(
+) -> Result<()> {
+    let fixture = Fixture::new(3)?;
+    let page_limit = source_event_page_limit(semantic_model_contract());
+    let multi_page_count = page_limit + 1;
+    let g1 = fixture.publish(
+        "carryover-g1",
+        &[
+            (0, bodies("multi-page-stable", multi_page_count)),
+            (1, bodies("other-v1", 1)),
+        ],
+    )?;
+    let g2 = fixture.publish(
+        "carryover-g2",
+        &[
+            (0, bodies("multi-page-stable", multi_page_count)),
+            (1, bodies("other-v2", 1)),
+        ],
+    )?;
+    let g3 = fixture.publish(
+        "carryover-g3",
+        &[
+            (0, bodies("multi-page-stable", multi_page_count)),
+            (1, bodies("other-v2", 1)),
+            (2, bodies("added-in-g3", 1)),
+        ],
+    )?;
+
+    let mut store = open_store(&fixture.semantic_path)?;
+    let mut builder = CoreBuilder::default();
+    let mut embedder = MarkerEmbedder::default();
+
+    // Boundary 1 on G1: stages page 1 of source 0 (not yet finalized).
+    let b1 = store
+        .reconcile_source_backed_index_one_durable_boundary_with_checkpoint_and_progress(
+            &g1,
+            &mut builder,
+            &mut embedder,
+            &mut || Ok(()),
+            &mut |_| Ok(()),
+        )?;
+    assert!(!b1.ready());
+    assert_eq!(b1.records_embedded(), page_limit);
+
+    // Core advances to G2 (source 1 changed; source 0 unchanged).
+    // Boundary 1 on G2 must resume source 0 at page 2 without re-embedding page 1.
+    let b2 = store
+        .reconcile_source_backed_index_one_durable_boundary_with_checkpoint_and_progress(
+            &g2,
+            &mut builder,
+            &mut embedder,
+            &mut || Ok(()),
+            &mut |_| Ok(()),
+        )?;
+    assert!(!b2.ready());
+    assert_eq!(b2.records_embedded(), 1);
+    assert_eq!(builder.calls.len(), multi_page_count);
+
+    // Core advances again to G3 (source 2 added; source 0 still unchanged and scan-complete).
+    // Boundary 1 on G3 must finalize source 0 into Flat without re-embedding a single record.
+    let b3 = store
+        .reconcile_source_backed_index_one_durable_boundary_with_checkpoint_and_progress(
+            &g3,
+            &mut builder,
+            &mut embedder,
+            &mut || Ok(()),
+            &mut |_| Ok(()),
+        )?;
+    assert!(!b3.ready());
+    assert_eq!(b3.records_embedded(), 0);
+    assert_eq!(b3.sources_completed(), Some(1));
+    assert_eq!(b3.sources_total(), Some(3));
+    assert_eq!(builder.calls.len(), multi_page_count);
+
+    // Finish remaining sources on G3 cleanly (sources 1 and 2 only; source 0 already receipted).
+    let finished = store.reconcile_source_backed_index(&g3, &mut builder, &mut embedder)?;
+    assert!(finished.ready());
+    assert_eq!(finished.sources_completed(), Some(3));
+    assert_eq!(finished.sources_total(), Some(3));
+    assert_eq!(finished.records_embedded(), 2);
+    assert_eq!(builder.calls.len(), multi_page_count + 2);
+    assert_eq!(active_events(&store)?, multi_page_count + 2);
+    Ok(())
+}
