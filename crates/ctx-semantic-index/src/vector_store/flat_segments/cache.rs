@@ -88,23 +88,112 @@ fn verify_catalog_pages_metadata(root: &Path, manifest: &Manifest) -> FlatResult
     Ok(())
 }
 
-fn verify_segment_artifacts_metadata(root: &Path, manifest: &Manifest) -> FlatResult<()> {
-    let segments_dir = segments_directory(root);
-    for segment in &manifest.segments {
-        for artifact in [&segment.vectors, &segment.metadata, &segment.mutations] {
-            let path = segments_dir.join(&artifact.file);
-            let metadata = symlink_metadata_file(&path)?;
-            if metadata.len() != artifact.file_bytes {
-                return Err(FlatStoreError::Corrupt(format!(
-                    "{} has {} bytes, manifest requires {}",
-                    artifact.file,
-                    metadata.len(),
-                    artifact.file_bytes
-                )));
-            }
-        }
+fn verify_artifact_metadata(segments_dir: &Path, artifact: &ArtifactDescriptor) -> FlatResult<()> {
+    let path = segments_dir.join(&artifact.file);
+    let metadata = symlink_metadata_file(&path)?;
+    if metadata.len() != artifact.file_bytes {
+        return Err(FlatStoreError::Corrupt(format!(
+            "{} has {} bytes, manifest requires {}",
+            artifact.file,
+            metadata.len(),
+            artifact.file_bytes
+        )));
     }
     Ok(())
+}
+
+fn verify_segment_artifacts_metadata(
+    root: &Path,
+    manifest: &Manifest,
+    active_vector_generations: Option<&HashSet<u64>>,
+) -> FlatResult<()> {
+    if manifest.active_events == 0 {
+        return Ok(());
+    }
+    let segments_dir = segments_directory(root);
+    let mut artifacts = Vec::new();
+    for segment in &manifest.segments {
+        if segment.mutation_count > 0
+            && segment.generation
+                >= source_snapshot_generation(manifest, &segment.source_identity_digest)
+        {
+            artifacts.push(&segment.mutations);
+        }
+        if segment.vector_count > 0
+            && active_vector_generations.is_none_or(|active| active.contains(&segment.generation))
+        {
+            artifacts.push(&segment.vectors);
+            artifacts.push(&segment.metadata);
+        }
+    }
+    let workers = parallel_segment_workers(artifacts.len(), 512);
+    if workers <= 1 {
+        for artifact in artifacts {
+            verify_artifact_metadata(&segments_dir, artifact)?;
+        }
+        return Ok(());
+    }
+    let chunk_size = artifacts.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let handles = artifacts
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let segments_dir = segments_dir.as_path();
+                scope.spawn(move || {
+                    for artifact in chunk {
+                        verify_artifact_metadata(segments_dir, artifact)?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut first_error = None;
+        for handle in handles {
+            let result = handle.join().map_err(|_| {
+                FlatStoreError::Corrupt("flat artifact metadata verifier panicked".to_owned())
+            })?;
+            if let Err(error) = result {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            Err(error)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn cached_active_vector_generations(
+    root: &Path,
+    selected: &SelectedManifest,
+) -> Option<HashSet<u64>> {
+    let canonical = cache_root_key(root);
+    let contract = &selected.envelope.manifest.model;
+    let cache = FLAT_STORE_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = cache.iter().find(|entry| {
+        entry_matches_root(entry, root, &canonical)
+            && entry.contract == *contract
+            && entry.selected.envelope.manifest.generation == selected.envelope.manifest.generation
+            && entry.selected.generation_hash == selected.generation_hash
+    })?;
+    let pinned = entry.pinned.as_ref()?;
+    if pinned.generation() != selected.envelope.manifest.generation
+        || pinned.generation_hash() != selected.generation_hash
+    {
+        return None;
+    }
+    Some(
+        entry
+            .active_segments
+            .keys()
+            .map(|(generation, _, _, _)| *generation)
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -390,7 +479,11 @@ impl FlatSegmentStore {
                 .as_ref()
                 .map(|selected| {
                     verify_catalog_pages_metadata(&self.root, &selected.envelope.manifest)?;
-                    verify_segment_artifacts_metadata(&self.root, &selected.envelope.manifest)?;
+                    verify_segment_artifacts_metadata(
+                        &self.root,
+                        &selected.envelope.manifest,
+                        None,
+                    )?;
                     let selected = Arc::new(selected.clone());
                     let receipts_summary =
                         summarize_manifest_receipts(&selected.envelope.manifest)?;
@@ -408,9 +501,13 @@ impl FlatSegmentStore {
             self.clear_pinned()?;
             return Ok(None);
         };
-        if let Err(error) =
-            verify_segment_artifacts_metadata(&self.root, &selected.envelope.manifest)
-        {
+        let active_vector_generations = cached_active_vector_generations(&self.root, &selected);
+        if let Err(error) = verify_segment_artifacts_metadata(
+            &self.root,
+            &selected.envelope.manifest,
+            active_vector_generations.as_ref(),
+        ) {
+            self.clear_pinned()?;
             evict_store_cache(&self.root);
             return Err(error);
         }

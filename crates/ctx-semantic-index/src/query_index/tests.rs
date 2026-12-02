@@ -743,9 +743,22 @@ fn hydrate_scan_hits_rejects_malformed_nan_duplicate_and_out_of_bounds_hits() ->
     assert!(err.to_string().contains("query_ordinal"), "got: {err}");
 
     let err = pin
-        .hydrate_scan_hits(&index, vec![valid_hit.clone(), valid_hit], 1, 10)
+        .hydrate_scan_hits(&index, vec![valid_hit.clone(), valid_hit.clone()], 1, 10)
         .expect_err("duplicate event_id must be rejected");
     assert!(err.to_string().contains("duplicate event"), "got: {err}");
+
+    let mut lower_hit = valid_hit.clone();
+    lower_hit.similarity_bits = 0.5_f32.to_bits();
+    let mut higher_hit = valid_hit;
+    higher_hit.event_id = Uuid::now_v7();
+    higher_hit.similarity_bits = 0.9_f32.to_bits();
+    let err = pin
+        .hydrate_scan_hits(&index, vec![lower_hit, higher_hit], 1, 10)
+        .expect_err("non-monotonic scores must be rejected");
+    assert!(
+        err.to_string().contains("descending similarity"),
+        "got: {err}"
+    );
     Ok(())
 }
 
@@ -837,19 +850,35 @@ fn build_ready_source_backed_store(data_root: &Path) -> Result<VerifiedIndex> {
     Ok(index)
 }
 
-fn find_flat_segment_file(data_root: &Path, needle: &str) -> Result<PathBuf> {
+fn list_flat_segment_files(data_root: &Path, needle: &str) -> Result<Vec<(String, PathBuf, u64)>> {
     let dir = source_backed_semantic_vector_path(data_root).join("flat_segments");
+    let mut matches = Vec::new();
     for entry in std::fs::read_dir(&dir)? {
         let path = entry?.path();
-        if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.contains(needle))
-        {
-            return Ok(path);
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.contains(needle) {
+            let len = std::fs::symlink_metadata(&path)?.len();
+            matches.push((name.to_owned(), path, len));
         }
     }
-    Err(anyhow!("missing flat artifact matching {needle}"))
+    matches.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(matches)
+}
+
+fn find_flat_segment_file(data_root: &Path, needle: &str) -> Result<PathBuf> {
+    let matches = list_flat_segment_files(data_root, needle)?;
+    let selected = match needle {
+        "-vectors-" | "-metadata-" => matches
+            .into_iter()
+            .max_by(|left, right| left.2.cmp(&right.2).then_with(|| left.0.cmp(&right.0))),
+        "-mutations-" => matches.into_iter().next_back(),
+        _ => matches.into_iter().next(),
+    };
+    selected
+        .map(|(_, path, _)| path)
+        .ok_or_else(|| anyhow!("missing flat artifact matching {needle}"))
 }
 
 #[test]
@@ -920,5 +949,56 @@ fn preflight_readiness_fails_closed_on_missing_truncated_or_symlinked_flat_artif
         assert_eq!(not_ready.code(), "semantic_generation_unreadable");
     }
 
+    Ok(())
+}
+
+#[test]
+fn preflight_readiness_skips_inactive_segment_artifacts_and_still_checks_active_ones_after_pinning(
+) -> Result<()> {
+    let contract = semantic_model_contract();
+    let temp = tempfile::tempdir()?;
+    let index = build_ready_source_backed_store(temp.path())?;
+
+    // Pin once to populate FLAT_STORE_CACHE.pinned and active_segments.
+    let pin = SemanticQueryPin::preflight(&index, temp.path(), contract)?;
+    assert_eq!(
+        pin.pinned
+            .as_ref()
+            .map(crate::PinnedFlatGeneration::active_event_count),
+        Some(1)
+    );
+
+    // build_ready_source_backed_store creates gen 1 (active vectors/metadata,
+    // superseded mutations) and gen 2 (zero-vector Base catalog, active mutations).
+    let vectors = list_flat_segment_files(temp.path(), "-vectors-")?;
+    let metadata = list_flat_segment_files(temp.path(), "-metadata-")?;
+    let mutations = list_flat_segment_files(temp.path(), "-mutations-")?;
+    assert_eq!(vectors.len(), 2, "expected active + empty Base vectors");
+    assert_eq!(metadata.len(), 2, "expected active + empty Base metadata");
+    assert_eq!(
+        mutations.len(),
+        2,
+        "expected superseded + active Base mutations"
+    );
+
+    // Removing the zero-vector Base vectors/metadata (gen 2) and superseded
+    // mutations (gen 1) must not fail preflight_readiness.
+    std::fs::remove_file(&vectors[1].1)?;
+    std::fs::remove_file(&metadata[1].1)?;
+    std::fs::remove_file(&mutations[0].1)?;
+    assert!(SemanticQueryPin::preflight_readiness(
+        &index,
+        temp.path(),
+        contract
+    )?);
+
+    // Removing an active artifact while pinned must still fail closed.
+    std::fs::remove_file(&vectors[0].1)?;
+    let err = SemanticQueryPin::preflight_readiness(&index, temp.path(), contract)
+        .expect_err("missing active vectors must fail preflight_readiness even when pinned");
+    let not_ready = err
+        .downcast_ref::<SemanticNotReady>()
+        .expect("must return typed SemanticNotReady");
+    assert_eq!(not_ready.code(), "semantic_generation_unreadable");
     Ok(())
 }

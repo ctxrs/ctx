@@ -449,6 +449,7 @@ fn hydrate_positive_hits(
     candidate_limit: usize,
 ) -> Result<Vec<EventSearchCandidate>> {
     let mut seen_event_ids = std::collections::HashSet::with_capacity(positive_hits.len());
+    let mut previous_score: Option<f32> = None;
     for hit in &positive_hits {
         let score = f32::from_bits(hit.similarity_bits);
         if !score.is_finite() || score <= 0.0 {
@@ -457,6 +458,13 @@ fn hydrate_positive_hits(
                 hit.event_id
             ));
         }
+        if previous_score.is_some_and(|previous| score > previous) {
+            return Err(anyhow!(
+                "semantic scan hit for event {} is not ordered by descending similarity",
+                hit.event_id
+            ));
+        }
+        previous_score = Some(score);
         if hit.start_char > hit.end_char {
             return Err(anyhow!(
                 "semantic scan hit for event {} has inverted span {}..{}",

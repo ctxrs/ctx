@@ -70,7 +70,12 @@ impl DaemonSemanticScanCache {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = None;
+            if guard
+                .as_ref()
+                .is_some_and(|state| state.core_generation_id != opened.generation_id())
+            {
+                *guard = None;
+            }
             return Ok(None);
         }
         let index = Arc::new(opened);
