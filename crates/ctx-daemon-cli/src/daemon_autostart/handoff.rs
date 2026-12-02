@@ -124,7 +124,7 @@ struct ExpectedProcessIdentity {
     executable: PathBuf,
 }
 
-trait CooperativeStopPort: Send {
+pub(super) trait CooperativeStopPort: Send {
     fn request_stop(&mut self);
 }
 
@@ -464,7 +464,7 @@ fn begin_daemon_upgrade_handoff_with(
     Ok(handoff)
 }
 
-fn wait_for_cooperative_stop(
+pub(super) fn wait_for_cooperative_stop(
     data_root: &Path,
     deadline: Instant,
     poll_interval: StdDuration,
@@ -475,7 +475,7 @@ fn wait_for_cooperative_stop(
             return false;
         }
         std::thread::sleep(poll_interval);
-        if daemon_lock_is_active(data_root) {
+        if Instant::now() < deadline && daemon_lock_is_active(data_root) {
             // Re-send cooperative stop while waiting: an initial IPC request
             // can race with daemon endpoint binding or time out under load.
             cooperative_stop.request_stop();

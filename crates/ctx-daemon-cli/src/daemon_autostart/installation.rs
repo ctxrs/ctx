@@ -151,6 +151,8 @@ pub(super) fn open_installation_daemon_quiescence_lock_at(path: &Path) -> Result
     ctx_daemon_runtime::open_installation_quiescence_lock(path)
 }
 
+const DAEMON_INSTALLATION_WAKE_INTERVAL: StdDuration = StdDuration::from_millis(250);
+
 pub(super) fn wait_for_installation_daemon_quiescence_for(
     executable: &Path,
     attempt_id: &str,
@@ -158,12 +160,13 @@ pub(super) fn wait_for_installation_daemon_quiescence_for(
     let (lock_path, registration_root) =
         ctx_upgrade_engine::installation_daemon_coordination_paths_for(executable)?;
     create_installation_daemon_coordination_parent(&lock_path)?;
-    wake_registered_installation_daemons(&registration_root);
-    wait_for_installation_daemon_quiescence_at(
+    wait_for_installation_daemon_quiescence_with_wake_at(
         &lock_path,
         &registration_root,
         attempt_id,
         DAEMON_INSTALLATION_QUIESCE_TIMEOUT,
+        DAEMON_INSTALLATION_WAKE_INTERVAL,
+        || wake_registered_installation_daemons(&registration_root),
     )
 }
 
@@ -186,19 +189,40 @@ fn wake_registered_installation_daemons(registration_root: &Path) {
     }
 }
 
+#[cfg(test)]
 pub(super) fn wait_for_installation_daemon_quiescence_at(
     lock_path: &Path,
     registration_root: &Path,
     attempt_id: &str,
     timeout: StdDuration,
 ) -> Result<()> {
-    ctx_daemon_runtime::wait_for_installation_quiescence(
+    wait_for_installation_daemon_quiescence_with_wake_at(
+        lock_path,
+        registration_root,
+        attempt_id,
+        timeout,
+        DAEMON_INSTALLATION_WAKE_INTERVAL,
+        || wake_registered_installation_daemons(registration_root),
+    )
+}
+
+pub(super) fn wait_for_installation_daemon_quiescence_with_wake_at(
+    lock_path: &Path,
+    registration_root: &Path,
+    attempt_id: &str,
+    timeout: StdDuration,
+    wake_interval: StdDuration,
+    wake: impl FnMut(),
+) -> Result<()> {
+    ctx_daemon_runtime::wait_for_installation_quiescence_with_wake(
         lock_path,
         registration_root,
         attempt_id,
         timeout,
         DAEMON_UPGRADE_POLL_INTERVAL,
+        wake_interval,
         3_600,
+        wake,
     )
 }
 
