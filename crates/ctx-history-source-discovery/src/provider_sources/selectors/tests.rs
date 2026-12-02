@@ -469,3 +469,21 @@ fn xml_reader_rejects_duplicate_attributes_after_many_unique_names() {
         Err(SelectorReadError::Parse)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn source_path_error_maps_filesystem_loop_to_symlink_unsupported() {
+    let loop_io = SourceIoError::Io(std::io::Error::from_raw_os_error(libc::ELOOP));
+    assert_eq!(
+        source_path_error(loop_io),
+        SourcePathError::Unsupported(SYMLINK_PROVIDER_SOURCE_REASON)
+    );
+    let loop_system_io = SourceIoError::SystemIo {
+        operation: "provider source open",
+        source: std::io::Error::from_raw_os_error(libc::ELOOP),
+    };
+    assert_eq!(
+        source_path_error(loop_system_io),
+        SourcePathError::Unsupported(SYMLINK_PROVIDER_SOURCE_REASON)
+    );
+}

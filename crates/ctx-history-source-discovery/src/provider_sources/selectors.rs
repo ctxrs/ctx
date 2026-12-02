@@ -745,12 +745,29 @@ fn revalidate_opened_path(opened: &OpenedProviderSourcePath) -> ctx_history_sour
     }
 }
 
+fn is_filesystem_loop_error(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 fn source_path_error(error: SourceIoError) -> SourcePathError {
     match error {
         SourceIoError::Io(error) | SourceIoError::SystemIo { source: error, .. }
             if error.kind() == ErrorKind::NotFound =>
         {
             SourcePathError::Missing
+        }
+        SourceIoError::Io(error) | SourceIoError::SystemIo { source: error, .. }
+            if is_filesystem_loop_error(&error) =>
+        {
+            SourcePathError::Unsupported(SYMLINK_PROVIDER_SOURCE_REASON)
         }
         SourceIoError::Io(error) | SourceIoError::SystemIo { source: error, .. } => {
             SourcePathError::Unavailable(error.kind())
