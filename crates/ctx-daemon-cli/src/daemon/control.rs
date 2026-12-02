@@ -1,10 +1,7 @@
 use std::time::Duration;
 
-use serde_json::Value;
-
 use super::*;
 
-const DISABLED_INDEXING_MODE_FILE: &str = "disabled-indexing-mode.json";
 const LIFECYCLE_WAKEUP_TIMEOUT: Duration = Duration::from_millis(500);
 const LIFECYCLE_WAKEUP_RESPONSE_MAX_BYTES: u64 = 16 * 1024;
 
@@ -47,9 +44,6 @@ pub fn run_daemon_command(
                     let started = Instant::now();
                     let telemetry_root = data_root.clone();
                     let result = run_daemon_enabled_update(application, args, data_root, true, ui);
-                    if result.is_ok() {
-                        clear_disabled_indexing_mode(&telemetry_root);
-                    }
                     application.observe_daemon_operation(
                         &telemetry_root,
                         ctx_daemon_application::DaemonObservedOperation::Enable,
@@ -76,11 +70,6 @@ pub fn run_daemon_command(
                     let started = Instant::now();
                     let telemetry_root = data_root.clone();
                     let result = run_daemon_disable(application, args, data_root, ui);
-                    if result.is_ok() {
-                        if let Some(previous) = previous.filter(|mode| mode.runs_daemon()) {
-                            record_disabled_indexing_mode(&telemetry_root, previous);
-                        }
-                    }
                     application.observe_daemon_operation(
                         &telemetry_root,
                         ctx_daemon_application::DaemonObservedOperation::Disable,
@@ -196,58 +185,22 @@ pub fn update_indexing_mode(
             })
         },
     )?;
-    if mode.runs_daemon() {
-        clear_disabled_indexing_mode(data_root);
-        if previous_mode == Some(ctx_app_config::IndexingMode::Scheduled)
-            && mode == ctx_app_config::IndexingMode::Scheduled
-        {
-            // Wake a running scheduled daemon so an updated interval takes
-            // effect immediately rather than waiting for the previous deadline.
-            let _ = ctx_daemon_service::daemon_source_refresh_request(
-                data_root,
-                crate::compact_json(json!({
-                    "schema_version": 1,
-                    "op": "lifecycle_wakeup",
-                })),
-                LIFECYCLE_WAKEUP_TIMEOUT,
-                LIFECYCLE_WAKEUP_RESPONSE_MAX_BYTES,
-            );
-        }
-    } else if let Some(previous) = previous_mode.filter(|prev| prev.runs_daemon()) {
-        record_disabled_indexing_mode(data_root, previous);
+    if previous_mode == Some(ctx_app_config::IndexingMode::Scheduled)
+        && mode == ctx_app_config::IndexingMode::Scheduled
+    {
+        // Wake a running scheduled daemon so an updated interval takes
+        // effect immediately rather than waiting for the previous deadline.
+        let _ = ctx_daemon_service::daemon_source_refresh_request(
+            data_root,
+            crate::compact_json(json!({
+                "schema_version": 1,
+                "op": "lifecycle_wakeup",
+            })),
+            LIFECYCLE_WAKEUP_TIMEOUT,
+            LIFECYCLE_WAKEUP_RESPONSE_MAX_BYTES,
+        );
     }
     Ok(update)
-}
-
-fn disabled_indexing_mode_path(data_root: &Path) -> PathBuf {
-    data_root.join("daemon").join(DISABLED_INDEXING_MODE_FILE)
-}
-
-fn record_disabled_indexing_mode(data_root: &Path, previous: ctx_app_config::IndexingMode) {
-    if !previous.runs_daemon() {
-        return;
-    }
-    let _ = ctx_daemon_runtime::write_private_json_file(
-        &disabled_indexing_mode_path(data_root),
-        &json!({
-            "schema_version": 1,
-            "mode": previous.as_str(),
-        }),
-    );
-}
-
-fn read_disabled_indexing_mode(data_root: &Path) -> Option<ctx_app_config::IndexingMode> {
-    let text = std::fs::read_to_string(disabled_indexing_mode_path(data_root)).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    match value.get("mode").and_then(Value::as_str)? {
-        "auto" => Some(ctx_app_config::IndexingMode::Automatic),
-        "scheduled" => Some(ctx_app_config::IndexingMode::Scheduled),
-        _ => None,
-    }
-}
-
-fn clear_disabled_indexing_mode(data_root: &Path) {
-    let _ = std::fs::remove_file(disabled_indexing_mode_path(data_root));
 }
 
 fn resolve_daemon_enable_mode(data_root: &Path) -> Result<ctx_app_config::IndexingMode> {
@@ -255,7 +208,7 @@ fn resolve_daemon_enable_mode(data_root: &Path) -> Result<ctx_app_config::Indexi
     if current.runs_daemon() {
         return Ok(current);
     }
-    Ok(read_disabled_indexing_mode(data_root).unwrap_or(ctx_app_config::IndexingMode::Automatic))
+    Ok(ctx_app_config::IndexingMode::Automatic)
 }
 
 fn apply_indexing_mode(
@@ -346,6 +299,7 @@ mod tests {
         DaemonApplication, DaemonApplicationHost, DaemonConfigSnapshot, DaemonEndpointObservation,
         DaemonHostRunRequest, DaemonMode, DaemonTrigger,
     };
+    use serde_json::Value;
 
     use super::*;
 
@@ -654,49 +608,22 @@ mod tests {
     }
 
     #[test]
-    fn daemon_enable_after_disable_restores_previously_configured_scheduled_mode() {
+    fn daemon_enable_preserves_active_scheduled_mode_and_defaults_manual_to_auto() {
         let temp = tempfile::tempdir().unwrap();
         let data_root = temp.path();
 
-        // Configured as scheduled with custom interval.
         ctx_app_config::set_indexing_mode(data_root, IndexingMode::Scheduled).unwrap();
-        ctx_app_config::set_indexing_interval_minutes(data_root, 15).unwrap();
         assert_eq!(
             resolve_daemon_enable_mode(data_root).unwrap(),
             IndexingMode::Scheduled,
             "enable while already scheduled must keep scheduled"
         );
 
-        // Simulate disable: record previous mode and persist manual.
-        let previous = ctx_app_config::persisted_indexing_mode(data_root).unwrap();
-        ctx_app_config::set_indexing_mode(data_root, IndexingMode::Manual).unwrap();
-        record_disabled_indexing_mode(data_root, previous);
-        assert_eq!(
-            resolve_daemon_enable_mode(data_root).unwrap(),
-            IndexingMode::Scheduled
-        );
-
-        // Repeated disable while already manual must not overwrite the remembered mode.
-        let second_previous = ctx_app_config::persisted_indexing_mode(data_root).unwrap();
-        record_disabled_indexing_mode(data_root, second_previous);
-        assert_eq!(
-            resolve_daemon_enable_mode(data_root).unwrap(),
-            IndexingMode::Scheduled
-        );
-
-        // Re-enable restores scheduled and keeps the configured interval_minutes.
-        let restored = resolve_daemon_enable_mode(data_root).unwrap();
-        ctx_app_config::set_indexing_mode(data_root, restored).unwrap();
-        clear_disabled_indexing_mode(data_root);
-        let config = ctx_app_config::AppConfig::load(data_root).unwrap();
-        assert_eq!(config.indexing.mode, IndexingMode::Scheduled);
-        assert_eq!(config.indexing.interval_minutes, Some(15));
-
-        // Fresh manual config with no remembered mode defaults to auto.
         ctx_app_config::set_indexing_mode(data_root, IndexingMode::Manual).unwrap();
         assert_eq!(
             resolve_daemon_enable_mode(data_root).unwrap(),
-            IndexingMode::Automatic
+            IndexingMode::Automatic,
+            "enable from manual must select auto"
         );
     }
 }
