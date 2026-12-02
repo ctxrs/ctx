@@ -79,16 +79,11 @@ pub(super) fn is_retained_type(family: Option<OpenCodeNativeSchemaFamily>, value
             | "skill"
             | "shell"
             | "compaction"
-            | "idle"
     ) || (family != Some(OpenCodeNativeSchemaFamily::MessagePart)
         && normalize_token(value) == "message")
 }
 
-pub(super) fn is_ignored_type(
-    family: OpenCodeNativeSchemaFamily,
-    value: &str,
-    _body: &Value,
-) -> bool {
+pub(super) fn is_ignored_type(family: OpenCodeNativeSchemaFamily, value: &str) -> bool {
     let token = normalize_token(value);
     // These session_message records describe provider state transitions. They
     // carry no conversation content and are deliberately omitted from Core,

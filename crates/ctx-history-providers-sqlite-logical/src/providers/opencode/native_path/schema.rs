@@ -173,9 +173,11 @@ impl OpenCodeNativeSchema {
         };
 
         let migration_completed = migration_v1_v2_completed(conn, &tables)?;
+        let has_session_v2 = tables.contains("session_v2");
         let (family, event_has_type) = select_schema_family(
             dialect,
             migration_completed,
+            has_session_v2,
             session_message,
             session_entry,
             message,
@@ -183,10 +185,13 @@ impl OpenCodeNativeSchema {
             message_part_join,
         )?;
 
-        let session_table = if tables.contains("session_v2")
+        let session_table = if has_session_v2
             && (!tables.contains("session")
-                || matches!(family, OpenCodeNativeSchemaFamily::SessionMessageSeq))
-        {
+                || matches!(
+                    family,
+                    OpenCodeNativeSchemaFamily::SessionMessageSeq
+                        | OpenCodeNativeSchemaFamily::SessionMessageSynthesizedSeq
+                )) {
             "session_v2"
         } else {
             "session"
@@ -227,26 +232,30 @@ impl OpenCodeNativeSchema {
             has_session_part,
             event_has_type,
             preserve_legacy_session_identity: migration_completed
-                && message.is_some_and(|(_, populated)| populated)
-                && part.is_some_and(|(_, populated)| populated),
+                && part.is_some()
+                && (message.is_some_and(|(_, populated)| populated)
+                    || part.is_some_and(|(_, populated)| populated)),
             message_part_indexed_streaming,
             event_validation_traversals,
         })
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_schema_family(
     dialect: &OpenCodeSqliteDialect,
     migration_completed: bool,
+    has_session_v2: bool,
     session_message: Option<(OpenCodeNativeSchemaFamily, bool, CurrentTableRows)>,
     session_entry: Option<(OpenCodeNativeSchemaFamily, bool, CurrentTableRows)>,
     message: Option<(bool, bool)>,
     part: Option<(bool, bool)>,
     message_part_join: bool,
 ) -> Result<(OpenCodeNativeSchemaFamily, bool)> {
-    // OpenCode leaves the v1 tables in place after upgrading. They remain the
-    // authority until its durable completion marker is written. In-progress,
-    // failed, malformed, and absent markers therefore continue to read v1.
+    // OpenCode leaves the v1 tables in place after upgrading. When v1 still has
+    // data, it remains the authority until its durable completion marker is
+    // written. In-progress, failed, malformed, and absent markers therefore
+    // continue to read populated v1 tables.
     if !migration_completed {
         if message_part_join || part.is_some_and(|(_, populated)| populated) {
             return Ok((
@@ -255,14 +264,6 @@ fn select_schema_family(
             ));
         }
         if let Some((has_type, true)) = message {
-            return Ok((OpenCodeNativeSchemaFamily::LegacyMessage, has_type));
-        }
-        // A live v1 schema remains authoritative until OpenCode records
-        // completion, even when its tables currently contain only metadata.
-        if let Some((has_type, _)) = part {
-            return Ok((OpenCodeNativeSchemaFamily::MessagePart, has_type));
-        }
-        if let Some((has_type, _)) = message {
             return Ok((OpenCodeNativeSchemaFamily::LegacyMessage, has_type));
         }
     }
@@ -306,7 +307,16 @@ fn select_schema_family(
     // An entirely empty database still has one stable schema identity. Table
     // presence is used only after proving that every supported representation
     // is empty, so an empty migration table can never hide populated history.
-    if let Some((family, has_type, _)) = session_message {
+    if let Some((family, has_type, _)) =
+        session_message.filter(|_| has_session_v2 || (part.is_none() && message.is_none()))
+    {
+        Ok((family, has_type))
+    } else if !has_session_v2 && message.is_some() && part.is_some() {
+        Ok((
+            OpenCodeNativeSchemaFamily::MessagePart,
+            part.is_some_and(|(has_type, _)| has_type),
+        ))
+    } else if let Some((family, has_type, _)) = session_message {
         Ok((family, has_type))
     } else if let Some((family, has_type, _)) = session_entry {
         Ok((family, has_type))
@@ -480,7 +490,9 @@ fn index_has_column_prefix(conn: &Connection, table: &str, expected: &[&str]) ->
                 |((column, descending, collation, _), expected)| {
                     column.as_deref() == Some(*expected)
                         && !descending
-                        && collation.as_deref() == Some("BINARY")
+                        && collation
+                            .as_deref()
+                            .is_some_and(|collation| collation.eq_ignore_ascii_case("BINARY"))
                 },
             )
         {

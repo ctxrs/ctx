@@ -34,6 +34,8 @@ mod snapshot_memory;
 mod sqlite_diagnostics;
 #[path = "tests/temp_authority.rs"]
 mod temp_authority;
+#[path = "tests/v2_authority_regressions.rs"]
+mod v2_authority_regressions;
 
 const OVER_LIMIT_OPTIONAL_METADATA_BYTES: usize = 64 * 1024 + 1;
 

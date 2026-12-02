@@ -55,6 +55,7 @@ pub(super) const PARENT_OVERSIZED_TEXT: i64 = 1 << 1;
 pub(super) const SESSION_PART_OVERSIZED_TEXT: i64 = 1 << 2;
 pub(super) const SESSION_PART_UNSUPPORTED_STORAGE: i64 = 1 << 3;
 pub(super) const SESSION_PART_MALFORMED_JSON: i64 = 1 << 4;
+pub(super) const SESSION_PART_SESSION_MISMATCH: i64 = 1 << 5;
 const KNOWN_OVERSIZED_TEXT: i64 = SOURCE_OVERSIZED_TEXT | PARENT_OVERSIZED_TEXT;
 const LOGICAL_SCAN_PROGRESS_ROW_CADENCE: u64 = 4_096;
 const SQLITE_SOURCE_INVALID_REASON: &str =
@@ -407,9 +408,9 @@ fn observe_logical_source_with_progress_scoped(
     .map_err(|error| diagnose_provider_query_error(error, SqliteFailurePhase::Schema))?;
     let source =
         identity::source_key_for_schema_with_base(dialect, &schema, source_scope, base_sources)?;
-    let preserve_legacy_session_identity = schema.preserve_legacy_session_identity
-        || (schema.family == OpenCodeNativeSchemaFamily::SessionMessageSeq
-            && source.schema_variant() == "opencode-family-message_part-v1");
+    let preserve_legacy_session_identity = schema.family
+        == OpenCodeNativeSchemaFamily::SessionMessageSeq
+        && source.schema_variant() == "opencode-family-message_part-v1";
     let schema = if preserve_legacy_session_identity == schema.preserve_legacy_session_identity {
         schema
     } else {
@@ -575,7 +576,6 @@ fn stream_logical_rows(
             let document = match core_record(
                 source,
                 schema.family,
-                schema.preserve_legacy_session_identity,
                 path,
                 session,
                 event,

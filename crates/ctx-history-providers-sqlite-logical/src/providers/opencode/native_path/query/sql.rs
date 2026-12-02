@@ -135,8 +135,9 @@ pub(super) fn source_backed_fallback_sort_key_sql(schema: &OpenCodeNativeSchema)
 
 fn row_sort_key_sql(schema: &OpenCodeNativeSchema, table: &str, order: &str) -> String {
     let payload_bytes = if table == "session_message" && schema.has_session_part {
+        let max_bytes = 2 * MAX_PROVIDER_SQLITE_VALUE_BYTES;
         format!(
-            "{} + coalesce((select sum({}) from session_part p where p.message_id = x.id), 0)",
+            "min({max_bytes}, {} + coalesce((select sum({}) from session_part p where p.message_id collate binary = x.id collate binary), 0))",
             hydrated_payload_bytes(schema, "x"),
             original_payload_bytes(schema, "p"),
         )
@@ -275,14 +276,9 @@ fn hydrated_payload_bytes(schema: &OpenCodeNativeSchema, alias: &str) -> String 
 }
 
 fn original_payload_bytes(schema: &OpenCodeNativeSchema, alias: &str) -> String {
-    if schema.bounded_payloads {
-        format!(
-            "coalesce({alias}.{}, 0)",
-            crate::provider_sources::SqliteSourceColumnBound::BYTES_COLUMN
-        )
-    } else {
-        format!("octet_length({alias}.data)")
-    }
+    let column = format!("{alias}.data");
+    let bytes = schema.payload_bytes_sql(alias);
+    format!("case when typeof({column}) in ('text', 'blob') then coalesce({bytes}, 0) else 0 end")
 }
 
 fn oversized_text_disposition(

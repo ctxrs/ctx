@@ -119,23 +119,6 @@ fn bounded_and_full_snapshots_keep_the_same_records_bytes_and_rejections() {
                     1782259200000,1782259200000,'{\"text\":\"valid sibling\"}');",
                 )
                 .unwrap();
-            if table == "session_message" {
-                source
-                    .execute_batch(
-                        "CREATE TABLE session_v2(id TEXT PRIMARY KEY,parent_id TEXT,directory TEXT,agent TEXT,time_created INTEGER,time_updated INTEGER);
-                         INSERT INTO session_v2 SELECT id,parent_id,directory,agent,time_created,time_updated FROM session;
-                         CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT NOT NULL,time_created INTEGER NOT NULL,time_updated INTEGER NOT NULL);
-                         INSERT INTO kv VALUES('migration.v1-v2','{\"phase\":\"completed\"}',1,1);",
-                    )
-                    .unwrap();
-            } else if table == "session_entry" {
-                source
-                    .execute_batch(
-                        "CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT NOT NULL,time_created INTEGER NOT NULL,time_updated INTEGER NOT NULL);
-                         INSERT INTO kv VALUES('migration.v1-v2','{\"phase\":\"completed\"}',1,1);",
-                    )
-                    .unwrap();
-            }
             if table == "session_entry" || mode == "fallback" {
                 source
                     .execute_batch("ALTER TABLE session_message DROP COLUMN seq")

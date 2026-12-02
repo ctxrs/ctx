@@ -96,7 +96,7 @@ pub(super) fn project_json(
         .as_ref()
         .and_then(|value| object_text(&value.value, "role"));
     let effective_type = effective_type(column_type, body_role, body_type, parent_role);
-    if is_ignored_type(family, &effective_type, &body.value) {
+    if is_ignored_type(family, &effective_type) {
         if body.duplicate_key || parent.as_ref().is_some_and(|value| value.duplicate_key) {
             return OpenCodeJsonProjection::Rejected(OpenCodeNativeRejectionKind::MalformedJson);
         }

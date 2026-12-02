@@ -108,7 +108,7 @@ fn current_file_parts_are_ignored_without_indexing_attachment_payloads() {
 }
 
 #[test]
-fn unsupported_current_parts_emit_bounded_row_diagnostics() {
+fn newer_schema_current_parts_are_retained_without_rejection() {
     let temp = crate::test_support_paths::tempdir().unwrap();
     let database = temp.path().join("unsupported-current-part-opencode.db");
     drop(write_current_schema(

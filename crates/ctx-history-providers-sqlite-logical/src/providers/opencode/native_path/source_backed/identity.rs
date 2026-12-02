@@ -62,10 +62,20 @@ pub(super) fn source_key_for_schema_with_base(
     base_sources: &[CertifiedSource],
 ) -> OpenCodeSourceBackedResult<SourceKey> {
     let current = source_key_for_schema(dialect, schema, source_scope)?;
+    if schema.family != OpenCodeNativeSchemaFamily::SessionMessageSeq {
+        return Ok(current);
+    }
     Ok(base_sources
         .iter()
         .find(|base| {
-            schema_family_for_source(dialect, base.observation().source(), source_scope).is_some()
+            base.counts().retained_records > 0
+                && matches!(
+                    schema_family_for_source(dialect, base.observation().source(), source_scope),
+                    Some(
+                        OpenCodeNativeSchemaFamily::MessagePart
+                            | OpenCodeNativeSchemaFamily::SessionMessageSeq
+                    )
+                )
         })
         .map_or(current, |base| base.observation().source().clone()))
 }
