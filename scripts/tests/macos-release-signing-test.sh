@@ -365,7 +365,7 @@ cat >"${fake_bin}/stat" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "${1:-}" == "-f" && "${2:-}" == "%Lp" ]]; then
-  exec /usr/bin/stat -c '%a' "$3"
+  printf '%o\n' "$((8#$(/usr/bin/stat -c '%a' "$3") & 8#777))"; exit
 fi
 exec /usr/bin/stat "$@"
 SH
