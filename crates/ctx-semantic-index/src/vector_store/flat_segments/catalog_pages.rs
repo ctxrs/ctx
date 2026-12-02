@@ -17,13 +17,17 @@ impl CatalogPageDescriptor {
     pub(super) fn file_name(&self) -> String {
         format!("{CATALOG_PAGE_PREFIX}{}.json", self.sha256)
     }
+
+    pub(super) fn file_bytes(&self) -> u64 {
+        self.file_bytes
+    }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CatalogPage {
-    source_snapshots: Vec<SourceSnapshot>,
-    segments: Vec<SegmentDescriptor>,
+pub(super) struct CatalogPage {
+    pub(super) source_snapshots: Vec<SourceSnapshot>,
+    pub(super) segments: Vec<SegmentDescriptor>,
 }
 
 fn catalog_bucket(source: &str) -> u8 {
@@ -36,15 +40,38 @@ pub(super) fn is_catalog_page_name(name: &str) -> bool {
         .is_some_and(|digest| decode_sha256(digest).is_some())
 }
 
+#[derive(Serialize)]
+struct ManifestStorageHeader<'a> {
+    schema_version: u32,
+    generation: u64,
+    created_unix_millis: u64,
+    model: &'a FlatModelContract,
+    active_events: u64,
+    active_chunks: u64,
+    source_snapshots: &'a [SourceSnapshot],
+    segments: &'a [SegmentDescriptor],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    catalog_pages: &'a [CatalogPageDescriptor],
+}
+
 // Schema 4's inline representation must retain its original digest on read.
 // Schema 5 authenticates immutable page descriptors instead of embedding them.
 pub(super) fn manifest_storage_bytes(manifest: &Manifest) -> FlatResult<Vec<u8>> {
-    let mut stored = manifest.clone();
-    if stored.schema_version == MANIFEST_SCHEMA_VERSION {
-        stored.source_snapshots.clear();
-        stored.segments.clear();
+    if manifest.schema_version == MANIFEST_SCHEMA_VERSION {
+        let header = ManifestStorageHeader {
+            schema_version: manifest.schema_version,
+            generation: manifest.generation,
+            created_unix_millis: manifest.created_unix_millis,
+            model: &manifest.model,
+            active_events: manifest.active_events,
+            active_chunks: manifest.active_chunks,
+            source_snapshots: &[],
+            segments: &[],
+            catalog_pages: &manifest.catalog_pages,
+        };
+        return Ok(serde_json::to_vec(&header)?);
     }
-    Ok(serde_json::to_vec(&stored)?)
+    Ok(serde_json::to_vec(manifest)?)
 }
 
 pub(super) fn read_bounded_metadata(path: &Path, limit: u64) -> FlatResult<Vec<u8>> {
@@ -70,6 +97,15 @@ pub(super) fn read_bounded_metadata(path: &Path, limit: u64) -> FlatResult<Vec<u
 }
 
 pub(super) fn load_catalog_pages(root: &Path, envelope: &mut ManifestEnvelope) -> FlatResult<()> {
+    let _ = load_catalog_pages_with_cache(root, envelope, None)?;
+    Ok(())
+}
+
+pub(super) fn load_catalog_pages_with_cache(
+    root: &Path,
+    envelope: &mut ManifestEnvelope,
+    prior_pages: Option<&HashMap<(u8, String), Arc<CatalogPage>>>,
+) -> FlatResult<HashMap<(u8, String), Arc<CatalogPage>>> {
     let manifest = &mut envelope.manifest;
     if !manifest.segments.is_empty()
         || !manifest.source_snapshots.is_empty()
@@ -82,7 +118,9 @@ pub(super) fn load_catalog_pages(root: &Path, envelope: &mut ManifestEnvelope) -
             "invalid paged manifest root".to_owned(),
         ));
     }
+    let segments_dir = segments_directory(root);
     let mut previous_bucket = None;
+    let mut loaded_pages = HashMap::with_capacity(manifest.catalog_pages.len());
     for descriptor in &manifest.catalog_pages {
         if previous_bucket.is_some_and(|previous| previous >= descriptor.bucket)
             || descriptor.file_bytes == 0
@@ -93,33 +131,47 @@ pub(super) fn load_catalog_pages(root: &Path, envelope: &mut ManifestEnvelope) -
                 "invalid catalog page descriptor".to_owned(),
             ));
         }
-        let path = segments_directory(root).join(descriptor.file_name());
-        let bytes = read_bounded_metadata(&path, MAX_MANIFEST_BYTES)?;
-        if bytes.len() as u64 != descriptor.file_bytes
-            || encode_hex(Sha256::digest(&bytes).as_slice()) != descriptor.sha256
-        {
-            return Err(FlatStoreError::Corrupt(
-                "catalog page checksum or size mismatch".to_owned(),
-            ));
-        }
-        let page: CatalogPage = serde_json::from_slice(&bytes).map_err(|error| {
-            FlatStoreError::Corrupt(format!("invalid catalog page JSON: {error}"))
-        })?;
-        if (page.source_snapshots.is_empty() && page.segments.is_empty())
-            || page.source_snapshots.iter().any(|snapshot| {
-                catalog_bucket(&snapshot.source_identity_digest) != descriptor.bucket
-            })
-            || page
-                .segments
-                .iter()
-                .any(|segment| catalog_bucket(&segment.source_identity_digest) != descriptor.bucket)
-        {
-            return Err(FlatStoreError::Corrupt(
-                "catalog page source routing is invalid".to_owned(),
-            ));
-        }
-        manifest.source_snapshots.extend(page.source_snapshots);
-        manifest.segments.extend(page.segments);
+        let path = segments_dir.join(descriptor.file_name());
+        let cache_key = (descriptor.bucket, descriptor.sha256.clone());
+        let page = if let Some(cached) = prior_pages.and_then(|cache| cache.get(&cache_key)) {
+            let metadata = symlink_metadata_file(&path)?;
+            if metadata.len() != descriptor.file_bytes {
+                return Err(FlatStoreError::Corrupt(
+                    "catalog page checksum or size mismatch".to_owned(),
+                ));
+            }
+            Arc::clone(cached)
+        } else {
+            let bytes = read_bounded_metadata(&path, MAX_MANIFEST_BYTES)?;
+            if bytes.len() as u64 != descriptor.file_bytes
+                || encode_hex(Sha256::digest(&bytes).as_slice()) != descriptor.sha256
+            {
+                return Err(FlatStoreError::Corrupt(
+                    "catalog page checksum or size mismatch".to_owned(),
+                ));
+            }
+            let page: CatalogPage = serde_json::from_slice(&bytes).map_err(|error| {
+                FlatStoreError::Corrupt(format!("invalid catalog page JSON: {error}"))
+            })?;
+            if (page.source_snapshots.is_empty() && page.segments.is_empty())
+                || page.source_snapshots.iter().any(|snapshot| {
+                    catalog_bucket(&snapshot.source_identity_digest) != descriptor.bucket
+                })
+                || page.segments.iter().any(|segment| {
+                    catalog_bucket(&segment.source_identity_digest) != descriptor.bucket
+                })
+            {
+                return Err(FlatStoreError::Corrupt(
+                    "catalog page source routing is invalid".to_owned(),
+                ));
+            }
+            Arc::new(page)
+        };
+        manifest
+            .source_snapshots
+            .extend(page.source_snapshots.iter().cloned());
+        manifest.segments.extend(page.segments.iter().cloned());
+        loaded_pages.insert(cache_key, page);
         previous_bucket = Some(descriptor.bucket);
     }
     manifest.source_snapshots.sort_by(|left, right| {
@@ -127,7 +179,7 @@ pub(super) fn load_catalog_pages(root: &Path, envelope: &mut ManifestEnvelope) -
             .cmp(&right.source_identity_digest)
     });
     manifest.segments.sort_by_key(|segment| segment.generation);
-    Ok(())
+    Ok(loaded_pages)
 }
 
 pub(super) fn prepare_manifest(mut manifest: Manifest) -> FlatResult<PreparedManifest> {

@@ -52,12 +52,12 @@ pub use outcome::{SourceBackedSemanticOutcome, SourceBackedSemanticProgress};
 #[cfg(test)]
 use progress::SourceBackedReconciliationBoundaryLimit;
 pub use progress::SourceBackedReconciliationBudget;
-pub use state::SourceBackedGenerationPin;
 use state::{
     advance_frontier_progress, clear_active_source, commit_frontier_after_flat,
     count_completed_sources, source_projection_states, source_receipt_allows_vector_reuse,
     source_receipt_matches, SourceProjectionStates,
 };
+pub use state::{SourceBackedGenerationPin, SourceBackedGenerationReadiness};
 
 const SEARCH_DIRECTORY: &str = "search";
 const SEMANTIC_DIRECTORY: &str = "semantic";

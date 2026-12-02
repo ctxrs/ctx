@@ -92,6 +92,11 @@ pub(super) struct SourceProjectionAcknowledgement {
 pub(super) struct AcknowledgedSourceProjection {
     pub(super) flat: Option<PinnedFlatGeneration>,
     pub(super) projected_documents: u64,
+    pub(super) flat_generation: u64,
+    pub(super) flat_generation_hash: String,
+    pub(super) active_events: usize,
+    pub(super) active_chunks: usize,
+    pub(super) active_vector_bytes: u64,
 }
 
 pub(super) fn validate_generation(generation: &SourceBackedSemanticGeneration) -> Result<()> {

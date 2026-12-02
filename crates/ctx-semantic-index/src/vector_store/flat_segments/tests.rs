@@ -1,5 +1,6 @@
 use super::*;
 
+mod cache;
 mod catalog_pages;
 
 fn contract() -> FlatModelContract {
