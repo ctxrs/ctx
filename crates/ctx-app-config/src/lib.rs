@@ -362,11 +362,6 @@ impl AppConfig {
         self.indexing.mode.runs_daemon()
     }
 
-    /// Whether background indexing reacts to filesystem events.
-    pub const fn indexing_watches_filesystem(&self) -> bool {
-        self.indexing.mode.watches_filesystem()
-    }
-
     pub const fn indexing_memory_mb(&self) -> Option<usize> {
         self.indexing.memory_mb
     }
