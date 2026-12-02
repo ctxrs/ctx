@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     privacy::{preflight_record, RawRecordPreflight},
-    queue::{has_human_metadata, is_plain_prompt, parse_queue_record, QueueObservation},
+    queue::{is_human_prompt, parse_queue_record, QueueObservation},
     rows::{
         ClaudeEventIdentity, ClaudeEventKind, ClaudeNativeOrder, ClaudePhysicalLocator,
         ClaudeRetainedRow, ClaudeToolResult, ToolCallRequest,
@@ -646,8 +646,9 @@ fn parse_native_record_inner(
     let is_user = record.entry_type.as_deref() == Some("user")
         && role == Some("user")
         && record.role.as_deref().is_none_or(|role| role == "user")
-        && content.body.as_deref().is_some_and(is_plain_prompt)
-        && has_human_metadata(record.is_meta.as_ref(), record.origin.as_ref());
+        && content.body.as_deref().is_some_and(|body| {
+            is_human_prompt(body, record.is_meta.as_ref(), record.origin.as_ref())
+        });
     let is_turn = matches!(record.entry_type.as_deref(), Some("assistant" | "user"));
     let projection = retain_safe_record(record, raw_ordinal, locator);
     let rows = projection.rows;

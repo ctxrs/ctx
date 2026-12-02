@@ -136,3 +136,73 @@ fn claude_queue_replaces_a_late_delivery_and_replays_with_stable_identity() {
         incremental
     );
 }
+
+#[test]
+fn claude_queue_preserves_explicit_human_literal_control_tags() {
+    let f = ClaudeFixture::new("example-literal-queue");
+    let literal = "<system-reminder>example literal text</system-reminder>";
+    let with_origin = |mut entry: Value, kind: &str, is_meta: bool| {
+        entry["origin"] = json!({"kind": kind});
+        entry["isMeta"] = json!(is_meta);
+        entry
+    };
+    let human_enqueue = || with_origin(queue("enqueue", Some(literal)), "human", false);
+    write_transcript(
+        &f.transcript,
+        &[
+            f.msg("user", "first", "example first prompt"),
+            queue("enqueue", Some(literal)),
+            queue("dequeue", None),
+            with_origin(
+                queue("enqueue", Some("example machine text")),
+                "agent",
+                false,
+            ),
+            queue("dequeue", None),
+            with_origin(
+                queue("enqueue", Some("example unknown text")),
+                "unknown",
+                false,
+            ),
+            queue("dequeue", None),
+            with_origin(queue("enqueue", Some(literal)), "human", true),
+            queue("dequeue", None),
+            human_enqueue(),
+            queue("dequeue", None),
+        ],
+    );
+    f.cold_ok();
+    let pending = f.records();
+    assert_literal_bodies(&pending, &["example first prompt", literal]);
+    assert_eq!(pending[1].event_type, "queue_enqueue");
+
+    append_transcript(
+        &f.transcript,
+        &with_origin(f.msg("user", "delivered", literal), "human", false),
+    );
+    append_transcript(&f.transcript, &human_enqueue());
+    append_transcript(&f.transcript, &human_enqueue());
+    f.incremental_ok();
+
+    let records = f.records();
+    assert_literal_bodies(
+        &records,
+        &["example first prompt", literal, literal, literal],
+    );
+    assert_eq!(records[1].event_type, "message");
+    assert_ne!(records[1].event_id, pending[1].event_id);
+    assert_eq!(records[2].event_type, "queue_enqueue");
+    assert_eq!(records[3].event_type, "queue_enqueue");
+    assert_ne!(records[2].event_id, records[3].event_id);
+    f.incremental_ok();
+    assert_eq!(f.records(), records);
+
+    let replay_index = f.index.with_file_name("replay");
+    let receipt =
+        refresh_source_backed_generation(&replay_index, &f.registry, writer_options()).unwrap();
+    assert!(receipt.failed_routes.is_empty());
+    assert_eq!(
+        indexed_records(&replay_index, CaptureProvider::Claude, f.session),
+        records
+    );
+}

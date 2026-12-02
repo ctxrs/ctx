@@ -280,6 +280,7 @@ fn native_primary_owner(record: &CoreRecord) -> bool {
                     record.parser_revision.as_str(),
                     "claude-shared-jsonl-core-activity-v3-record-ownership"
                         | "claude-shared-jsonl-core-activity-v4-queue-enqueue"
+                        | "claude-shared-jsonl-core-activity-v5-queue-origin"
                 )
                 && record
                     .content

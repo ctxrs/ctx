@@ -51,7 +51,7 @@ const FALLBACK_EVENT_ID_DOMAIN: &[u8] = b"ctx-claude-fallback-event-id-v1\0";
 const LOGICAL_SESSION_KIND: &str = "claude-session";
 const LOGICAL_EVENT_KIND: &str = "claude-event";
 const SOURCE_SCHEMA_VARIANT: &str = "claude-nativepath-jsonl-v6";
-const PARSER_REVISION: &str = "claude-shared-jsonl-core-activity-v4-queue-enqueue";
+const PARSER_REVISION: &str = "claude-shared-jsonl-core-activity-v5-queue-origin";
 /// Provider checkpoint that admits a direct append resume. Checkpoints written
 /// before it existed carry no provider state and take the full path once.
 const APPEND_CHECKPOINT_V1: &str = "claude.append-checkpoint.v1";

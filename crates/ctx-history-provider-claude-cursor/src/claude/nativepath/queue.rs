@@ -74,25 +74,27 @@ pub(super) fn parse_queue_record(
     };
     let human_enqueue = matches!(operation, QueueObservation::Enqueue(_))
         && record.role.as_deref().is_none_or(|role| role == "user")
-        && record.message.is_none()
-        && has_human_metadata(record.is_meta.as_ref(), record.origin.as_ref());
+        && record.message.is_none();
     Ok((
         operation,
-        content.filter(|text| human_enqueue && is_plain_prompt(text)),
+        content.filter(|text| {
+            human_enqueue && is_human_prompt(text, record.is_meta.as_ref(), record.origin.as_ref())
+        }),
     ))
 }
 
-pub(super) fn has_human_metadata(is_meta: Option<&Value>, origin: Option<&Value>) -> bool {
-    is_meta.is_none_or(|value| value == false)
-        && origin.is_none_or(|value| value.get("kind").and_then(Value::as_str) == Some("human"))
-}
-
-pub(super) fn is_plain_prompt(text: &str) -> bool {
+pub(super) fn is_human_prompt(text: &str, is_meta: Option<&Value>, origin: Option<&Value>) -> bool {
     let text = text.trim();
-    if text.is_empty() || text.starts_with("[Request interrupted by user") {
+    if text.is_empty() || is_meta.is_some_and(|value| value != false) {
         return false;
     }
-    // Claude sometimes uses queue records for provider-generated text.
+    if let Some(origin) = origin {
+        return origin.get("kind").and_then(Value::as_str) == Some("human");
+    }
+    if text.starts_with("[Request interrupted by user") {
+        return false;
+    }
+    // Older queue records can lack an origin even for provider-generated text.
     let tag = text.strip_prefix('<').and_then(|value| {
         value
             .split(|c: char| c == '>' || c.is_ascii_whitespace())
