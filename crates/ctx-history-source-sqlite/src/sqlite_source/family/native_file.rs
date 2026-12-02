@@ -73,6 +73,7 @@ impl NativeFileState {
         self.platform.hash_into(digest);
     }
 
+    #[cfg(unix)]
     pub(super) fn read_named(
         path: &Path,
         expected_kind: ExpectedObjectKind,
@@ -232,16 +233,6 @@ fn platform_file_state_from_metadata(
             changed_seconds: metadata.ctime(),
             changed_nanoseconds: metadata.ctime_nsec(),
         },
-    ))
-}
-
-#[cfg(not(unix))]
-fn platform_file_state_from_metadata(
-    _metadata: &Metadata,
-) -> std::io::Result<(NativeFileIdentity, PlatformFileState)> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "named SQLite source identity requires an open-file identity API",
     ))
 }
 

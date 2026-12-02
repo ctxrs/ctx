@@ -5,7 +5,7 @@ use ctx_history_core::utc_now;
 use ctx_semantic_index::{
     source_backed_semantic_vector_path, SemanticBatchEmbedder, SemanticChunkDocument,
     SemanticNotReady, SemanticQueryPin, SemanticVectorStore, SourceBackedSemanticDocumentBuilder,
-    SourceBackedSemanticOutcome,
+    SourceBackedSemanticOutcome, SourceBackedSemanticProgress,
 };
 use ctx_semantic_model::{
     semantic_model_acquisition_integrity_error, semantic_model_key, ArtifactFetcher,
@@ -19,7 +19,9 @@ use crate::{DaemonConfigPort, DaemonRunArgs, DaemonTriggerCommandArg};
 use super::{
     daemon::DaemonRuntime,
     daemon_retry::{annotate_semantic_failure, classify_semantic_failure, DaemonRetryBackoff},
-    daemon_scheduler::{daemon_deadline_has_min_budget, daemon_run_start_mode},
+    daemon_scheduler::{
+        daemon_deadline_has_min_budget, daemon_run_start_mode, DAEMON_SEMANTIC_DRAIN_BUDGET,
+    },
     paths_status::{daemon_semantic_job_path, write_daemon_job_status, write_daemon_status},
     resource_policy::{
         semantic_background_resource_deferred, semantic_external_background_resource_deferred,
@@ -192,6 +194,7 @@ enum DaemonSemanticReconciliationBudget {
     OneDurableBoundary,
 }
 
+#[cfg(test)]
 pub(super) fn run_daemon_semantic_job(
     data_root: &Path,
     source_generation: &PinnedSourceBackedGeneration,
@@ -210,6 +213,31 @@ pub(super) fn run_daemon_semantic_job(
         artifact_fetcher,
         config,
         DaemonSemanticReconciliationBudget::Drain,
+        &mut || false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_daemon_semantic_job_with_yield(
+    data_root: &Path,
+    source_generation: &PinnedSourceBackedGeneration,
+    runtime: &mut DaemonRuntime,
+    deadline: Option<Instant>,
+    semantic_enabled: bool,
+    artifact_fetcher: &dyn ArtifactFetcher,
+    config: &dyn DaemonConfigPort,
+    should_yield: &mut dyn FnMut() -> bool,
+) -> Result<Value> {
+    run_daemon_semantic_job_with_budget(
+        data_root,
+        source_generation,
+        runtime,
+        deadline,
+        semantic_enabled,
+        artifact_fetcher,
+        config,
+        DaemonSemanticReconciliationBudget::Drain,
+        should_yield,
     )
 }
 
@@ -231,6 +259,7 @@ pub(super) fn run_daemon_semantic_job_one_durable_boundary(
         artifact_fetcher,
         config,
         DaemonSemanticReconciliationBudget::OneDurableBoundary,
+        &mut || false,
     )
 }
 
@@ -244,6 +273,7 @@ fn run_daemon_semantic_job_with_budget(
     artifact_fetcher: &dyn ArtifactFetcher,
     config: &dyn DaemonConfigPort,
     reconciliation_budget: DaemonSemanticReconciliationBudget,
+    should_yield: &mut dyn FnMut() -> bool,
 ) -> Result<Value> {
     let last_run_at_ms = utc_now().timestamp_millis();
     if !semantic_enabled {
@@ -272,13 +302,13 @@ fn run_daemon_semantic_job_with_budget(
         &index_contract,
     ) {
         Ok(_) => {
-            return Ok(daemon_semantic_job_json(
-                "ready",
-                None,
-                last_run_at_ms,
-                None,
-                None,
-            ));
+            let total_sources =
+                u64::try_from(source_generation.verified_index().certified_source_count())
+                    .unwrap_or(u64::MAX);
+            let mut job = daemon_semantic_job_json("ready", None, last_run_at_ms, None, None);
+            job["sources_completed"] = json!(total_sources);
+            job["sources_total"] = json!(total_sources);
+            return Ok(job);
         }
         Err(error)
             if error
@@ -330,6 +360,7 @@ fn run_daemon_semantic_job_with_budget(
                 source_generation,
                 &mut vector_store,
                 reconciliation_budget,
+                should_yield,
             )?;
             return Ok(daemon_semantic_reconciliation_job(
                 last_run_at_ms,
@@ -429,7 +460,7 @@ fn run_daemon_semantic_job_with_budget(
     let core_generation_id = source_generation.generation_id().to_owned();
     let source_contract_fingerprint =
         ctx_semantic_index::source_backed_semantic_contract_fingerprint(&index_contract)?;
-    let mut publish_progress = |sequence| {
+    let mut publish_progress = |update: SourceBackedSemanticProgress| {
         let mut progress = daemon_semantic_job_json(
             "budget_exhausted",
             None,
@@ -443,7 +474,9 @@ fn run_daemon_semantic_job_with_budget(
         progress["source_contract_fingerprint"] =
             Value::String(source_contract_fingerprint.clone());
         progress["core_generation_id"] = Value::String(core_generation_id.clone());
-        progress["semantic_progress_sequence"] = json!(sequence);
+        progress["semantic_progress_sequence"] = json!(update.sequence);
+        progress["sources_completed"] = json!(update.sources_completed);
+        progress["sources_total"] = json!(update.sources_total);
         progress["source_generation_ready"] = Value::Bool(false);
         progress["source_work_remaining"] = Value::Bool(true);
         write_daemon_job_status(&daemon_semantic_job_path(data_root), &progress)
@@ -456,6 +489,7 @@ fn run_daemon_semantic_job_with_budget(
         deadline,
         &mut publish_progress,
         reconciliation_budget,
+        should_yield,
     )?;
     Ok(daemon_semantic_reconciliation_job(
         last_run_at_ms,
@@ -524,14 +558,16 @@ fn verify_external_semantic_contract_before_store_open(
     executor.verify_contract()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reconcile_source_backed_semantic_page(
     _data_root: &Path,
     generation: &PinnedSourceBackedGeneration,
     vector_store: &mut SemanticVectorStore,
     executor: &dyn SemanticEmbeddingExecutor,
     deadline: Option<Instant>,
-    progress: &mut dyn FnMut(u64) -> Result<()>,
+    progress: &mut dyn FnMut(SourceBackedSemanticProgress) -> Result<()>,
     reconciliation_budget: DaemonSemanticReconciliationBudget,
+    should_yield: &mut dyn FnMut() -> bool,
 ) -> Result<(SourceBackedSemanticOutcome, usize)> {
     let index = generation.verified_index();
     let mut builder = SourceBackedSemanticDocumentBuilder::new(index);
@@ -542,15 +578,17 @@ fn reconcile_source_backed_semantic_page(
     };
     let outcome = match reconciliation_budget {
         DaemonSemanticReconciliationBudget::Drain => vector_store
-            .reconcile_source_backed_index_with_checkpoint_and_progress(
+            .reconcile_source_backed_index_with_budget_and_progress_details(
                 index,
                 &mut builder,
                 &mut embedder,
                 &mut || Ok(()),
                 progress,
+                DAEMON_SEMANTIC_DRAIN_BUDGET,
+                should_yield,
             )?,
         DaemonSemanticReconciliationBudget::OneDurableBoundary => vector_store
-            .reconcile_source_backed_index_one_durable_boundary_with_checkpoint_and_progress(
+            .reconcile_source_backed_index_one_durable_boundary_with_progress_details(
                 index,
                 &mut builder,
                 &mut embedder,
@@ -565,16 +603,24 @@ fn reconcile_empty_source_backed_semantic_page(
     generation: &PinnedSourceBackedGeneration,
     vector_store: &mut SemanticVectorStore,
     reconciliation_budget: DaemonSemanticReconciliationBudget,
+    should_yield: &mut dyn FnMut() -> bool,
 ) -> Result<(SourceBackedSemanticOutcome, usize)> {
     let index = generation.verified_index();
     let mut builder = SourceBackedSemanticDocumentBuilder::new(index);
     let mut embedder = EmptySourceSemanticEmbedder;
     let outcome = match reconciliation_budget {
-        DaemonSemanticReconciliationBudget::Drain => {
-            vector_store.reconcile_source_backed_index(index, &mut builder, &mut embedder)?
-        }
+        DaemonSemanticReconciliationBudget::Drain => vector_store
+            .reconcile_source_backed_index_with_budget_and_progress_details(
+                index,
+                &mut builder,
+                &mut embedder,
+                &mut || Ok(()),
+                &mut |_| Ok(()),
+                DAEMON_SEMANTIC_DRAIN_BUDGET,
+                should_yield,
+            )?,
         DaemonSemanticReconciliationBudget::OneDurableBoundary => vector_store
-            .reconcile_source_backed_index_one_durable_boundary_with_checkpoint_and_progress(
+            .reconcile_source_backed_index_one_durable_boundary_with_progress_details(
                 index,
                 &mut builder,
                 &mut embedder,
@@ -621,6 +667,12 @@ fn annotate_source_backed_semantic_progress(
     job["source_deleted_chunks"] = json!(outcome.deleted_chunks());
     job["source_generation_ready"] = json!(outcome.ready());
     job["source_work_remaining"] = json!(outcome.work_remaining());
+    if let Some(completed) = outcome.sources_completed() {
+        job["sources_completed"] = json!(completed);
+    }
+    if let Some(total) = outcome.sources_total() {
+        job["sources_total"] = json!(total);
+    }
 }
 
 struct RuntimeSourceSemanticEmbedder<'a> {

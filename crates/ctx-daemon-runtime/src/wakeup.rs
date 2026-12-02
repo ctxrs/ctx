@@ -248,6 +248,20 @@ impl<P: CoalescingWakePayload> Wakeup<P> {
         }
     }
 
+    pub fn try_take(&self) -> Option<Wake<P>> {
+        let mut state = self.lock_state();
+        if state.pending == 0 && state.payload.is_empty() {
+            return None;
+        }
+        let pending = std::mem::take(&mut state.pending);
+        Some(Wake {
+            filesystem: pending & WAKE_FILESYSTEM != 0,
+            shutdown: pending & WAKE_SHUTDOWN != 0,
+            timed_out: false,
+            payload: std::mem::take(&mut state.payload),
+        })
+    }
+
     pub fn pending_payload(&self) -> P {
         self.lock_state().payload.clone()
     }

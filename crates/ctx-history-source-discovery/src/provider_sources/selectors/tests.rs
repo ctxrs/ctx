@@ -469,3 +469,55 @@ fn xml_reader_rejects_duplicate_attributes_after_many_unique_names() {
         Err(SelectorReadError::Parse)
     );
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn source_path_error_maps_filesystem_loop_to_symlink_unsupported() {
+    #[derive(Debug)]
+    struct WrappedIo(std::io::Error);
+
+    impl std::fmt::Display for WrappedIo {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "wrapped: {}", self.0)
+        }
+    }
+
+    impl std::error::Error for WrappedIo {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[cfg(unix)]
+    let raw_code = libc::ELOOP;
+    #[cfg(windows)]
+    let raw_code = 1921; // ERROR_CANT_RESOLVE_FILENAME
+
+    let loop_io = SourceIoError::Io(std::io::Error::from_raw_os_error(raw_code));
+    assert_eq!(
+        source_path_error(loop_io),
+        SourcePathError::Unsupported(SYMLINK_PROVIDER_SOURCE_REASON)
+    );
+    let loop_system_io = SourceIoError::SystemIo {
+        operation: "provider source open",
+        source: std::io::Error::from_raw_os_error(raw_code),
+    };
+    assert_eq!(
+        source_path_error(loop_system_io),
+        SourcePathError::Unsupported(SYMLINK_PROVIDER_SOURCE_REASON)
+    );
+
+    let raw = std::io::Error::from_raw_os_error(raw_code);
+    let single_wrapped = std::io::Error::new(raw.kind(), WrappedIo(raw));
+    assert_eq!(single_wrapped.raw_os_error(), None);
+    let double_wrapped = std::io::Error::new(single_wrapped.kind(), WrappedIo(single_wrapped));
+    assert_eq!(double_wrapped.raw_os_error(), None);
+    let wrapped_system_io = SourceIoError::SystemIo {
+        operation: "provider source open",
+        source: double_wrapped,
+    };
+    assert_eq!(
+        source_path_error(wrapped_system_io),
+        SourcePathError::Unsupported(SYMLINK_PROVIDER_SOURCE_REASON)
+    );
+}

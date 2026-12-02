@@ -25,7 +25,8 @@ pub use vector_store::{
     semantic_core_content_is_control, source_backed_semantic_contract_fingerprint,
     source_backed_semantic_vector_path, PinnedFlatGeneration, SemanticBatchEmbedder,
     SemanticChunkDocument, SemanticDocumentBuilder, SemanticVectorStore, SourceBackedGenerationPin,
-    SourceBackedGenerationReadiness, SourceBackedSemanticOutcome,
+    SourceBackedGenerationReadiness, SourceBackedReconciliationBudget, SourceBackedSemanticOutcome,
+    SourceBackedSemanticProgress,
 };
 pub use vector_store_schema::{semantic_vector_failure_kind, SemanticVectorFailureKind};
 

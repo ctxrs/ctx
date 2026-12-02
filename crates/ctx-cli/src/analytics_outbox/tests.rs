@@ -782,9 +782,21 @@ fn root_scope_owns_snapshots_purge_reconciliation_and_recovery_counters() {
 fn aggregate_bounds_and_counter_cardinality_hold_across_root_churn() {
     let (_dir, path, a) = test_outbox();
     let b = AnalyticsOutbox::open_at(path.clone(), OTHER_ROOT, NOW).unwrap();
+    let mut seeded = OutboxState::empty();
     for index in 0..OUTBOX_MAX_ENTRIES {
-        a.append_at(ENDPOINT, &body(&event_id(index)), NOW).unwrap();
+        seeded.entries.push(OutboxEntry {
+            schema_version: OUTBOX_SCHEMA_VERSION,
+            entry_id: uuid::Uuid::new_v4().to_string(),
+            data_root_id: ROOT.to_owned(),
+            endpoint_fingerprint: endpoint_fingerprint(ENDPOINT),
+            queued_at_epoch_seconds: NOW,
+            attempts: 0,
+            next_attempt_at_epoch_seconds: 0,
+            kind: OutboxEntryKind::Ordinary,
+            payload: String::from_utf8(body(&event_id(index))).unwrap(),
+        });
     }
+    a.persist(&seeded).unwrap();
     b.append_at(ENDPOINT, &body(&event_id(999)), NOW).unwrap();
     let state = read_current(&path);
     assert_eq!(
@@ -804,29 +816,80 @@ fn aggregate_bounds_and_counter_cardinality_hold_across_root_churn() {
         outbox.append_at(ENDPOINT, &large, NOW).unwrap();
         assert!(fs::metadata(&path).unwrap().len() <= 2 * 1024 * 1024);
     }
-    assert!(read_current(&path).root(ROOT).dropped > 1);
+    let a_drops_large = read_current(&path).root(ROOT).dropped;
+    assert!(a_drops_large > 1);
 
     // Failed oversized appends create only counters, so no queued-entry bound
-    // can incidentally bound this path. Preserve counters for queued roots.
+    // can incidentally bound this path. Preserve counters for queued roots,
+    // including when the outbox is already near its 2 MiB aggregate byte bound.
     let oversized =
         serde_json::to_vec(&serde_json::json!({"padding": "x".repeat(OUTBOX_MAX_BODY_BYTES)}))
             .unwrap();
-    let a_drops = read_current(&path).root(ROOT).dropped;
-    for index in 1000..(1000 + 2 * OUTBOX_MAX_ENTRIES) {
+    let near_limit_churn = AnalyticsOutbox::open_at(path.clone(), &event_id(1000), NOW).unwrap();
+    assert!(near_limit_churn
+        .append_at(ENDPOINT, &oversized, NOW)
+        .is_err());
+    let near_limit_state = read_current(&path);
+    assert!(near_limit_state.roots.len() <= OUTBOX_MAX_ENTRIES);
+    assert!(near_limit_state.entries.len() <= OUTBOX_MAX_ENTRIES);
+    assert!(fs::metadata(&path).unwrap().len() <= 2 * 1024 * 1024);
+    assert_eq!(near_limit_state.root(ROOT).dropped, a_drops_large);
+    validate_state(&near_limit_state).unwrap();
+
+    // Exercise persisted root-churn eviction across the 128-root cap without
+    // re-reading and fsyncing 1.6 MiB of padding on every iteration.
+    let (_churn_dir, churn_path, churn_a) = test_outbox();
+    let mut churn_state = OutboxState::empty();
+    churn_state.entries.push(OutboxEntry {
+        schema_version: OUTBOX_SCHEMA_VERSION,
+        entry_id: uuid::Uuid::new_v4().to_string(),
+        data_root_id: ROOT.to_owned(),
+        endpoint_fingerprint: endpoint_fingerprint(ENDPOINT),
+        queued_at_epoch_seconds: NOW,
+        attempts: 0,
+        next_attempt_at_epoch_seconds: 0,
+        kind: OutboxEntryKind::Ordinary,
+        payload: String::from_utf8(body(&event_id(1))).unwrap(),
+    });
+    churn_state.root_mut(ROOT).dropped = a_drops_large;
+    let preseeded_roots = OUTBOX_MAX_ENTRIES - 8;
+    for index in 1000..(1000 + preseeded_roots) {
+        churn_state.root_mut(&event_id(index)).record_ordinary_drop(
+            AnalyticsDeliveryFailureClass::LocalIo,
+            Some(AnalyticsDeliveryFailureReason::OutboxOversized),
+        );
+    }
+    churn_a.persist(&churn_state).unwrap();
+    for index in (1000 + preseeded_roots)..(1000 + OUTBOX_MAX_ENTRIES + 8) {
         let id = event_id(index);
-        let outbox = AnalyticsOutbox::open_at(path.clone(), &id, NOW).unwrap();
+        let outbox = AnalyticsOutbox::open_at(churn_path.clone(), &id, NOW).unwrap();
         assert!(outbox.append_at(ENDPOINT, &oversized, NOW).is_err());
-        let state = read_current(&path);
+        let state = read_current(&churn_path);
         assert!(
-            state.roots.len() <= 128,
+            state.roots.len() <= OUTBOX_MAX_ENTRIES,
             "counter-only root records grew without bound"
         );
-        assert!(state.entries.len() <= 128);
-        assert!(fs::metadata(&path).unwrap().len() <= 2 * 1024 * 1024);
-        assert_eq!(state.root(ROOT).dropped, a_drops);
+        assert!(state.entries.len() <= OUTBOX_MAX_ENTRIES);
+        assert!(fs::metadata(&churn_path).unwrap().len() <= 2 * 1024 * 1024);
+        assert_eq!(state.root(ROOT).dropped, a_drops_large);
         validate_state(&state).unwrap();
     }
-    assert_eq!(read_current(&path).roots.len(), 128);
+    assert_eq!(read_current(&churn_path).roots.len(), OUTBOX_MAX_ENTRIES);
+
+    // Also verify the full 2x root-churn sweep against enforce_bounds directly.
+    let mut sweep = read_current(&churn_path);
+    for index in (1000 + OUTBOX_MAX_ENTRIES + 8)..(1000 + 2 * OUTBOX_MAX_ENTRIES) {
+        sweep.root_mut(&event_id(index)).record_ordinary_drop(
+            AnalyticsDeliveryFailureClass::LocalIo,
+            Some(AnalyticsDeliveryFailureReason::OutboxOversized),
+        );
+        let body = sweep.enforce_bounds().unwrap();
+        assert!(sweep.roots.len() <= OUTBOX_MAX_ENTRIES);
+        assert!(body.len() as u64 <= OUTBOX_MAX_BYTES);
+        assert_eq!(sweep.root(ROOT).dropped, a_drops_large);
+        validate_state(&sweep).unwrap();
+    }
+    assert_eq!(sweep.roots.len(), OUTBOX_MAX_ENTRIES);
 }
 
 #[test]

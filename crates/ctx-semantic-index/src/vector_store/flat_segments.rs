@@ -848,7 +848,11 @@ impl FlatSegmentStore {
         manifest.generation = generation;
         manifest.created_unix_millis = unix_millis();
         apply_publication_counts(&mut manifest, &existing, replacements, tombstones)?;
-        if source.source_identity_digest != UNSCOPED_SOURCE_IDENTITY {
+        if source.source_identity_digest == UNSCOPED_SOURCE_IDENTITY {
+            for snapshot in &mut manifest.source_snapshots {
+                snapshot.receipt = None;
+            }
+        } else {
             manifest.segments.retain(|segment| {
                 segment.source_identity_digest != UNSCOPED_SOURCE_IDENTITY
                     || segment.vector_count != 0
@@ -857,6 +861,7 @@ impl FlatSegmentStore {
         }
         manifest.segments.push(staged.descriptor.clone());
         let selected = publish_manifest(&self.root, manifest)?;
+        self.update_source_generation_selected(&selected)?;
         self.record_reconciliation_publication(&staged)?;
         self.clear_pinned_for_manifest(Some(&selected.envelope.manifest))?;
         self.touch_vectors(replacements)?;

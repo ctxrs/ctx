@@ -805,3 +805,33 @@ fn live_database_busy_or_locked_is_retryable_not_invalid() {
         );
     }
 }
+
+#[test]
+fn zero_byte_hermes_database_with_wal_leaves_provider_wal_untouched() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_root = temp.path().join("data");
+    fs::create_dir_all(&data_root).unwrap();
+    let hermes_dir = temp.path().join("hermes");
+    fs::create_dir_all(&hermes_dir).unwrap();
+    let database = hermes_dir.join("state.db");
+    let wal = hermes_dir.join("state.db-wal");
+    fs::write(&database, b"").unwrap();
+    let wal_bytes = b"hermes-provider-wal-payload".to_vec();
+    fs::write(&wal, &wal_bytes).unwrap();
+
+    let _ =
+        open_root_authorized_snapshot_with_progress(&data_root, &database, false, &mut |_| Ok(()));
+    assert!(
+        wal.exists(),
+        "exhaustive snapshot of 0-byte Hermes state.db must never unlink state.db-wal"
+    );
+    assert_eq!(fs::read(&wal).unwrap(), wal_bytes);
+
+    let _ =
+        open_root_authorized_snapshot_with_progress(&data_root, &database, true, &mut |_| Ok(()));
+    assert!(
+        wal.exists(),
+        "incremental snapshot of 0-byte Hermes state.db must never unlink state.db-wal"
+    );
+    assert_eq!(fs::read(&wal).unwrap(), wal_bytes);
+}

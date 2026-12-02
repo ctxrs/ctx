@@ -48,12 +48,14 @@ use manifest::{
     SourceTraversalPhase, SOURCE_INPUT_LEXICAL_SCHEMA_VERSION,
 };
 use outcome::merge_outcome;
-pub use outcome::SourceBackedSemanticOutcome;
+pub use outcome::{SourceBackedSemanticOutcome, SourceBackedSemanticProgress};
+#[cfg(test)]
 use progress::SourceBackedReconciliationBoundaryLimit;
+pub use progress::SourceBackedReconciliationBudget;
 use state::{
     advance_frontier_progress, clear_active_source, commit_frontier_after_flat,
-    source_projection_states, source_receipt_allows_vector_reuse, source_receipt_matches,
-    SourceProjectionStates,
+    count_completed_sources, source_projection_states, source_receipt_allows_vector_reuse,
+    source_receipt_matches, SourceProjectionStates,
 };
 pub use state::{SourceBackedGenerationPin, SourceBackedGenerationReadiness};
 
@@ -81,7 +83,7 @@ pub(super) struct SourceBackedSemanticGeneration {
     pub(super) core_generation_id: String,
     pub(super) semantic_policy_fingerprint: String,
     contract_fingerprint: String,
-    trusted_legacy_contract_fingerprint: Option<String>,
+    trusted_legacy_contract_fingerprints: Vec<String>,
     model_descriptor: String,
     semantic_policy: SemanticGenerationPolicy,
     sources: Vec<SourceBackedSemanticSource>,
@@ -147,7 +149,7 @@ impl SourceBackedSemanticGeneration {
             core_generation_id,
             semantic_policy_fingerprint,
             contract_fingerprint,
-            trusted_legacy_contract_fingerprint: None,
+            trusted_legacy_contract_fingerprints: Vec::new(),
             model_descriptor,
             semantic_policy,
             sources,
@@ -249,157 +251,8 @@ impl SemanticVectorStore {
             &mut || Ok(()),
             &mut |_| Ok(()),
             SourceBackedReconciliationBoundaryLimit::Unbounded,
+            &mut || false,
         )
-    }
-
-    #[allow(clippy::too_many_arguments)] // Authority/progress hooks and the boundary budget are independent controls.
-    fn reconcile_source_backed_generation_with_checkpoint(
-        &mut self,
-        index: &VerifiedIndex,
-        generation: &SourceBackedSemanticGeneration,
-        builder: &mut dyn SemanticDocumentBuilder,
-        embedder: &mut dyn SemanticBatchEmbedder,
-        checkpoint: &mut dyn FnMut() -> Result<()>,
-        progress: &mut dyn FnMut(u64) -> Result<()>,
-        boundary_limit: SourceBackedReconciliationBoundaryLimit,
-    ) -> Result<SourceBackedSemanticOutcome> {
-        validate_generation(generation)?;
-        if generation.core_generation_id != index.generation_id() {
-            return Err(anyhow!(
-                "source-backed semantic target does not match its pinned Core index"
-            ));
-        }
-        self.flat
-            .begin_source_generation_view()
-            .map_err(anyhow::Error::new)?;
-        let result = (|| {
-            self.recover_lost_flat_publication()?;
-            let full_rebuild_pending = self.full_rebuild_pending()?;
-            if !full_rebuild_pending
-                && self
-                    .acknowledged_source_projection(
-                        &generation.core_generation_id,
-                        None,
-                        Some(&generation.contract_fingerprint),
-                        Some(&generation.semantic_policy_fingerprint),
-                        false,
-                    )?
-                    .is_some()
-            {
-                return Ok(SourceBackedSemanticOutcome {
-                    ready: true,
-                    ..SourceBackedSemanticOutcome::default()
-                });
-            }
-
-            let mut frontier = self.begin_or_resume_source_generation(generation)?;
-            if full_rebuild_pending {
-                if let Some(outcome) =
-                    self.reconcile_pending_full_rebuild(&mut frontier, progress)?
-                {
-                    if boundary_limit.stops_after_full_rebuild(&outcome) {
-                        return Ok(outcome);
-                    }
-                }
-            }
-            let mut states =
-                source_projection_states(self.flat.source_states().map_err(anyhow::Error::new)?);
-            let mut workers = SourceProjectionWorkers { builder, embedder };
-            let mut total = SourceBackedSemanticOutcome::default();
-            loop {
-                if let Some(source_identity_digest) = frontier.active_source_identity_digest.clone()
-                {
-                    let next = if frontier.removing_source {
-                        self.reconcile_removed_source(
-                            &mut frontier,
-                            &source_identity_digest,
-                            &mut states,
-                            checkpoint,
-                            progress,
-                        )?
-                    } else {
-                        let source =
-                            generation.source(&source_identity_digest).ok_or_else(|| {
-                                SemanticVectorStoreError::reset_required(
-                            "active semantic source is absent from its pinned Core generation",
-                        )
-                            })?;
-                        if frontier.source_scan_complete {
-                            self.finish_active_source(
-                                &mut frontier,
-                                source,
-                                &mut states,
-                                checkpoint,
-                                progress,
-                            )?
-                        } else {
-                            self.reconcile_source_page(
-                                index,
-                                &mut frontier,
-                                source,
-                                generation,
-                                &mut workers,
-                                checkpoint,
-                                progress,
-                            )?
-                        }
-                    };
-                    let boundary_exhausted = boundary_limit.exhausted_by(&next);
-                    merge_outcome(&mut total, next);
-                    if boundary_exhausted {
-                        return Ok(total);
-                    }
-                    continue;
-                }
-
-                let next = match frontier.source_traversal_phase {
-                    SourceTraversalPhase::RemovingStaleSources => self
-                        .reconcile_next_stale_source(
-                            &mut frontier,
-                            generation,
-                            &mut states,
-                            checkpoint,
-                            progress,
-                        )?,
-                    SourceTraversalPhase::ReconcilingSources => self.reconcile_next_target_source(
-                        index,
-                        &mut frontier,
-                        generation,
-                        &mut workers,
-                        &mut states,
-                        checkpoint,
-                        progress,
-                    )?,
-                    SourceTraversalPhase::Finalizing => {
-                        let finished = self.finish_source_generation(
-                            &frontier, generation, &states, checkpoint, progress,
-                        )?;
-                        merge_outcome(&mut total, finished);
-                        total.work_remaining = false;
-                        return Ok(total);
-                    }
-                };
-                let boundary_exhausted = boundary_limit.exhausted_by(&next);
-                merge_outcome(&mut total, next);
-                if boundary_exhausted {
-                    return Ok(total);
-                }
-            }
-        })();
-        let end = self
-            .flat
-            .end_source_generation_view()
-            .map_err(anyhow::Error::new);
-        match (result, end) {
-            (Err(error), _) => Err(error),
-            (Ok(_), Err(error)) => Err(error),
-            (Ok(outcome), Ok(())) => {
-                if outcome.full_rebuild_boundary {
-                    self.refresh_idle_frontier_publication_after_full_rebuild()?;
-                }
-                Ok(outcome)
-            }
-        }
     }
 
     fn reconcile_next_stale_source(
@@ -881,7 +734,9 @@ impl SemanticVectorStore {
         let source_identity_digest = source.aggregate.source_identity_digest().to_owned();
         states.insert(source_identity_digest.clone(), Some(receipt));
         clear_active_source(frontier);
-        frontier.source_traversal_after_identity_digest = Some(source_identity_digest);
+        if frontier.source_traversal_phase == SourceTraversalPhase::ReconcilingSources {
+            frontier.source_traversal_after_identity_digest = Some(source_identity_digest);
+        }
         let transaction = self.conn.transaction()?;
         let sequence = commit_frontier_after_flat(
             &transaction,

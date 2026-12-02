@@ -142,6 +142,7 @@ fn run_daemon_scheduler_cycle_with_activity_and_notification(
             semantic_enabled,
             query_activity,
             source_refresh,
+            wakeup: None,
         },
         DaemonSchedulerPorts {
             generation_published,
@@ -1476,3 +1477,6 @@ fn semantic_projection_error_never_puts_core_refresh_into_backoff() {
     assert_eq!(recorded["semantic_projection"]["status"], "failed");
     assert_eq!(backoff.consecutive_failures, 0);
 }
+
+#[path = "daemon_scheduler_tests/semantic_fairness_tests.rs"]
+mod semantic_fairness_tests;
