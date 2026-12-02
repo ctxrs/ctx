@@ -15,7 +15,7 @@ pub(super) fn install_daemon_shutdown_handlers(
     args: &DaemonRunArgs,
     wakeup: &Arc<DaemonWakeup>,
     lifecycle_state: &Arc<DaemonLifecycleState>,
-) -> Result<()> {
+) -> Result<crate::daemon_process_signal::DaemonShutdownSignalGuard> {
     crate::daemon_process_signal::install_daemon_shutdown_handlers(
         args.handle_process_signals,
         args.profile == DaemonRunProfile::FiniteCoreWorker,

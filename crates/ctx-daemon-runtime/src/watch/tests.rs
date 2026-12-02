@@ -204,37 +204,75 @@ fn full_and_disconnected_callback_channels_fence_synchronously() {
     assert_eq!(ingress.disconnects.load(Ordering::Acquire), 1);
 }
 
+enum DebounceStep {
+    Deliver { advance: Duration },
+    Timeout,
+}
+
 #[test]
 fn worker_observes_payloads_before_debounce_and_empty_events_extend_activity() {
+    let (sender, receiver) = mpsc::sync_channel(WATCH_EVENT_QUEUE_CAPACITY);
+    let ingress = Arc::new(RawWatchIngress::default());
+    let counters = Arc::new(Mutex::new(NativeWatcherCounters::default()));
+    let accepting_events = AtomicBool::new(true);
+    let callback_sequence = AtomicU64::new(0);
+    let ignore_event: IgnoreEvent = Arc::new(|_| false);
+    let overflow_fence: OverflowFence = Arc::new(|_| {});
+    let watcher_epoch = 29;
+    let base = Instant::now();
+    let clock = Arc::new(Mutex::new(Duration::ZERO));
+    let worker_clock = Arc::clone(&clock);
+    let wait_clock = Arc::clone(&clock);
+    let (wait_tx, wait_rx) = mpsc::channel();
+    let (step_tx, step_rx) = mpsc::channel();
     let (classified_tx, classified_rx) = mpsc::channel();
     let (observed_tx, observed_rx) = mpsc::channel();
     let (signal_tx, signal_rx) = mpsc::channel();
-    let watcher = NativeFileWatcher::start(
-        "ctx-watch-activity-test",
-        Arc::new(|_| false),
-        Arc::new(move |event, watermark| {
-            classified_tx.send(watermark).unwrap();
-            TestPayload(
-                event
-                    .is_ok_and(|event| event.paths != [PathBuf::from("/tmp/empty")])
-                    .then_some(watermark),
-            )
-        }),
-        Arc::new(|_| {}),
-        Arc::new(|watermark| TestPayload(Some(watermark))),
-        Arc::new(move |payload| observed_tx.send(payload.clone()).unwrap()),
-        Arc::new(move |payload| signal_tx.send(payload).unwrap()),
-    )
-    .unwrap();
+
+    let worker = thread::spawn(move || {
+        watch_event_loop_with(
+            receiver,
+            ingress,
+            counters,
+            watcher_epoch,
+            Arc::new(move |event, watermark| {
+                classified_tx.send(watermark).unwrap();
+                TestPayload(
+                    event
+                        .is_ok_and(|event| event.paths != [PathBuf::from("/tmp/empty")])
+                        .then_some(watermark),
+                )
+            }),
+            Arc::new(|watermark| TestPayload(Some(watermark))),
+            Arc::new(move |payload| observed_tx.send(payload.clone()).unwrap()),
+            Arc::new(move |payload| signal_tx.send(payload).unwrap()),
+            move || base + *worker_clock.lock().unwrap(),
+            move |rx, timeout| {
+                wait_tx.send(timeout).unwrap();
+                match step_rx.recv().unwrap() {
+                    DebounceStep::Deliver { advance } => {
+                        assert!(advance < timeout, "event must arrive before quiet timeout");
+                        *wait_clock.lock().unwrap() += advance;
+                        rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                    }
+                    DebounceStep::Timeout => {
+                        *wait_clock.lock().unwrap() += timeout;
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    }
+                }
+            },
+        );
+    });
+
     let send = |path| {
         forward_native_watch_event(
-            &watcher.sender,
-            &watcher.ingress,
-            &watcher.accepting_events,
-            watcher.watcher_epoch,
-            &watcher.callback_sequence,
-            &watcher.ignore_event,
-            &watcher.overflow_fence,
+            &sender,
+            &RawWatchIngress::default(),
+            &accepting_events,
+            watcher_epoch,
+            &callback_sequence,
+            &ignore_event,
+            &overflow_fence,
             Ok(NativeWatchEvent::ordinary(vec![PathBuf::from(path)])),
         )
     };
@@ -242,21 +280,39 @@ fn worker_observes_payloads_before_debounce_and_empty_events_extend_activity() {
     send("/tmp/first");
     assert_eq!(
         classified_rx.recv().unwrap(),
-        WatchWatermark::new(watcher.watcher_epoch, 1)
+        WatchWatermark::new(watcher_epoch, 1)
     );
     assert_eq!(observed_rx.recv().unwrap().0.unwrap().sequence, 1);
-    thread::sleep(Duration::from_millis(100));
+    assert_eq!(wait_rx.recv().unwrap(), WATCH_DEBOUNCE_QUIET);
+    assert!(signal_rx.try_recv().is_err());
+
     send("/tmp/empty");
+    step_tx
+        .send(DebounceStep::Deliver {
+            advance: Duration::from_millis(100),
+        })
+        .unwrap();
     assert_eq!(classified_rx.recv().unwrap().sequence, 2);
     assert!(observed_rx.try_recv().is_err());
-    thread::sleep(Duration::from_millis(175));
+    // Empty activity must reset the quiet window to a full WATCH_DEBOUNCE_QUIET.
+    assert_eq!(wait_rx.recv().unwrap(), WATCH_DEBOUNCE_QUIET);
     assert!(
         signal_rx.try_recv().is_err(),
         "empty activity did not extend debounce"
     );
+
     send("/tmp/later");
+    step_tx
+        .send(DebounceStep::Deliver {
+            advance: Duration::from_millis(175),
+        })
+        .unwrap();
     assert_eq!(classified_rx.recv().unwrap().sequence, 3);
     assert_eq!(observed_rx.recv().unwrap().0.unwrap().sequence, 3);
+    assert_eq!(wait_rx.recv().unwrap(), WATCH_DEBOUNCE_QUIET);
+    assert!(signal_rx.try_recv().is_err());
+
+    step_tx.send(DebounceStep::Timeout).unwrap();
     assert_eq!(
         signal_rx
             .recv_timeout(Duration::from_secs(1))
@@ -266,6 +322,87 @@ fn worker_observes_payloads_before_debounce_and_empty_events_extend_activity() {
             .sequence,
         3
     );
+
+    sender.send(WatchMessage::Stop).unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn worker_flushes_at_debounce_max_despite_continuous_activity() {
+    let (sender, receiver) = mpsc::sync_channel(WATCH_EVENT_QUEUE_CAPACITY);
+    let ingress = Arc::new(RawWatchIngress::default());
+    let counters = Arc::new(Mutex::new(NativeWatcherCounters::default()));
+    let watcher_epoch = 31;
+    let base = Instant::now();
+    let clock = Arc::new(Mutex::new(Duration::ZERO));
+    let worker_clock = Arc::clone(&clock);
+    let wait_clock = Arc::clone(&clock);
+    let (wait_tx, wait_rx) = mpsc::channel();
+    let (step_tx, step_rx) = mpsc::channel();
+    let (signal_tx, signal_rx) = mpsc::channel();
+
+    let worker = thread::spawn(move || {
+        watch_event_loop_with(
+            receiver,
+            ingress,
+            counters,
+            watcher_epoch,
+            Arc::new(|_, watermark| TestPayload(Some(watermark))),
+            Arc::new(|watermark| TestPayload(Some(watermark))),
+            Arc::new(|_| {}),
+            Arc::new(move |payload| signal_tx.send(payload).unwrap()),
+            move || base + *worker_clock.lock().unwrap(),
+            move |rx, timeout| {
+                wait_tx.send(timeout).unwrap();
+                match step_rx.recv().unwrap() {
+                    DebounceStep::Deliver { advance } => {
+                        *wait_clock.lock().unwrap() += advance;
+                        rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                    }
+                    DebounceStep::Timeout => {
+                        *wait_clock.lock().unwrap() += timeout;
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    }
+                }
+            },
+        );
+    });
+
+    let push = |sequence| {
+        sender
+            .send(WatchMessage::Event {
+                event: Ok(NativeWatchEvent::ordinary(vec![PathBuf::from(format!(
+                    "/tmp/continuous-{sequence}"
+                ))])),
+                watermark: WatchWatermark::new(watcher_epoch, sequence),
+            })
+            .unwrap();
+    };
+
+    push(1);
+    let step = Duration::from_millis(200);
+    let steps = usize::try_from(WATCH_DEBOUNCE_MAX.as_millis() / step.as_millis()).unwrap();
+    for index in 0..steps {
+        let remaining = WATCH_DEBOUNCE_MAX - step * u32::try_from(index).unwrap();
+        assert_eq!(wait_rx.recv().unwrap(), WATCH_DEBOUNCE_QUIET.min(remaining));
+        assert!(signal_rx.try_recv().is_err());
+        push(u64::try_from(index + 2).unwrap());
+        step_tx
+            .send(DebounceStep::Deliver { advance: step })
+            .unwrap();
+    }
+    assert_eq!(
+        signal_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .0
+            .unwrap()
+            .sequence,
+        u64::try_from(steps + 1).unwrap()
+    );
+
+    sender.send(WatchMessage::Stop).unwrap();
+    worker.join().unwrap();
 }
 
 #[test]

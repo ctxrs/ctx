@@ -622,13 +622,47 @@ fn watch_event_loop<P: CoalescingWakePayload>(
     observe_payload: ObservePayload<P>,
     signal_payload: SignalPayload<P>,
 ) {
+    watch_event_loop_with(
+        receiver,
+        ingress,
+        counters,
+        watcher_epoch,
+        classify_event,
+        reconciliation,
+        observe_payload,
+        signal_payload,
+        Instant::now,
+        |receiver, timeout| receiver.recv_timeout(timeout),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn watch_event_loop_with<P, N, W>(
+    receiver: mpsc::Receiver<WatchMessage>,
+    ingress: Arc<RawWatchIngress>,
+    counters: Arc<Mutex<NativeWatcherCounters>>,
+    watcher_epoch: u64,
+    classify_event: EventClassifier<P>,
+    reconciliation: ReconciliationFactory<P>,
+    observe_payload: ObservePayload<P>,
+    signal_payload: SignalPayload<P>,
+    mut now: N,
+    mut recv_timeout: W,
+) where
+    P: CoalescingWakePayload,
+    N: FnMut() -> Instant,
+    W: FnMut(
+        &mpsc::Receiver<WatchMessage>,
+        Duration,
+    ) -> std::result::Result<WatchMessage, mpsc::RecvTimeoutError>,
+{
     loop {
         let first = match receiver.recv() {
             Ok(WatchMessage::Event { event, watermark }) => Some((event, watermark)),
             Ok(WatchMessage::DrainIngress) => None,
             Ok(WatchMessage::Stop) | Err(_) => return,
         };
-        let started = Instant::now();
+        let started = now();
         let mut relevant = P::default();
         if observe_pending_raw_events(
             first,
@@ -643,12 +677,12 @@ fn watch_event_loop<P: CoalescingWakePayload>(
             return;
         }
         loop {
-            let elapsed = started.elapsed();
+            let elapsed = now().saturating_duration_since(started);
             if elapsed >= WATCH_DEBOUNCE_MAX {
                 break;
             }
             let timeout = WATCH_DEBOUNCE_QUIET.min(WATCH_DEBOUNCE_MAX - elapsed);
-            match receiver.recv_timeout(timeout) {
+            match recv_timeout(&receiver, timeout) {
                 Ok(WatchMessage::Event { event, watermark }) => {
                     if observe_pending_raw_events(
                         Some((event, watermark)),

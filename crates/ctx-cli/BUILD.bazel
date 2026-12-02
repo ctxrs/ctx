@@ -226,7 +226,7 @@ ctx_optimized_test_binary(
 # Keep that authority in a test-only executable rather than enabling test hooks
 # in the published release binary.
 ctx_rust_binary(
-    name = "ctx_auto_upgrade_acceptance_fixture",
+    name = "ctx_auto_upgrade_acceptance_fixture_bin",
     testonly = True,
     srcs = PROD_SRCS,
     crate_name = "ctx_auto_upgrade_acceptance_fixture",
@@ -246,6 +246,15 @@ ctx_rust_binary(
         "-Cdebug-assertions=yes",
     ],
     stamp = -1,
+)
+
+# The fixture carries test-only synchronization seams, but it is still copied
+# into a managed installation candidate and must obey the production size
+# bound. Build the complete executable closure with the same optimized
+# transition used by the other managed test binaries.
+ctx_optimized_test_binary(
+    name = "ctx_auto_upgrade_acceptance_fixture",
+    binary = ":ctx_auto_upgrade_acceptance_fixture_bin",
 )
 
 # Hosted-uninstall release tests need a synchronization marker that remains

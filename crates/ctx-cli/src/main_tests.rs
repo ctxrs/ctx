@@ -163,11 +163,11 @@ fn complete_cli_grammar_renders_and_parses_help_recursively() {
     // Integrations exposes install, status, and remove for five canonical
     // targets; hidden compatibility aliases do not add grammar nodes.
     // The original 63 nodes remain; graph contributes its nested command tree
-    // and Sift owns its subcommands. Archive/server/remote add 30 explicit
+    // and Sift owns its subcommands. Archive/server/remote add 31 explicit
     // command nodes and `sessions` adds 1 top-level session listing command.
     assert_eq!(
         paths.len(),
-        162,
+        163,
         "unexpected public CLI grammar depth: {paths:?}"
     );
 
