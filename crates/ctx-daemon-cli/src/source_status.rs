@@ -6,7 +6,7 @@ use ctx_history_index::{
 };
 use ctx_history_read_application::{history_health_report, HistoryHealthReport};
 use ctx_semantic_index::{
-    source_backed_semantic_vector_path, SemanticVectorStore, SourceBackedGenerationPin,
+    source_backed_semantic_vector_path, SemanticVectorStore, SourceBackedGenerationReadiness,
 };
 use serde_json::{json, Value};
 
@@ -823,12 +823,18 @@ fn semantic_report(
         Ok(Some(store)) => match index.semantic_eligible_event_count() {
             Ok(semantic_documents) => {
                 match validate_public_semantic_counter("semantic_documents", semantic_documents) {
-                    Ok(semantic_documents) => match store.source_backed_generation_pin_exact(
+                    Ok(semantic_documents) => match store.source_backed_generation_readiness_exact(
                         index.generation_id(),
                         semantic_documents,
                     ) {
-                        Ok(SourceBackedGenerationPin::Ready(pin)) => {
-                            let counts = u64::try_from(pin.active_event_count())
+                        Ok(SourceBackedGenerationReadiness::Ready {
+                            flat_generation,
+                            flat_generation_hash,
+                            active_events,
+                            active_chunks,
+                            active_vector_bytes,
+                        }) => {
+                            let counts = u64::try_from(active_events)
                                 .map_err(anyhow::Error::from)
                                 .and_then(|projected_documents| {
                                     PublicSemanticDocumentCounts::new(
@@ -845,11 +851,11 @@ fn semantic_report(
                                     "semantic_documents": counts.semantic_documents,
                                     "projected_documents": counts.projected_documents,
                                     "filtered_documents": counts.filtered_documents,
-                                    "flat_generation": pin.generation(),
-                                    "flat_generation_hash": pin.generation_hash(),
+                                    "flat_generation": flat_generation,
+                                    "flat_generation_hash": flat_generation_hash,
                                     "active_events": counts.projected_documents,
-                                    "active_chunks": pin.active_chunk_count(),
-                                    "active_vector_bytes": pin.active_vector_bytes(),
+                                    "active_chunks": active_chunks,
+                                    "active_vector_bytes": active_vector_bytes,
                                 })),
                                 Err(error) => typed_unavailable_with_error(
                                     "semantic_count_out_of_range",
@@ -858,7 +864,7 @@ fn semantic_report(
                                 ),
                             }
                         }
-                        Ok(SourceBackedGenerationPin::ReadyEmpty) => {
+                        Ok(SourceBackedGenerationReadiness::ReadyEmpty) => {
                             match PublicSemanticDocumentCounts::new(semantic_documents, 0) {
                                 Ok(counts) => compact_json(json!({
                                     "status": "ready",
@@ -881,7 +887,7 @@ fn semantic_report(
                                 ),
                             }
                         }
-                        Ok(SourceBackedGenerationPin::NotReady) => compact_json(json!({
+                        Ok(SourceBackedGenerationReadiness::NotReady) => compact_json(json!({
                             "status": "pending",
                             "reason": "generation_not_acknowledged",
                             "path": path,

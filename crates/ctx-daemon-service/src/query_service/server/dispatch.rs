@@ -29,6 +29,7 @@ use super::super::{
     transport::{daemon_service_endpoint_path, DaemonIpcService, DaemonQueryEndpoint},
     DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION,
 };
+use super::semantic_scan::{self, DaemonSemanticScanCache};
 use super::{
     start_ipc_service_with_request_timeout, AuthenticatedRequest, AuthenticatedRequestHandler,
     DaemonQueryService, DaemonWakePort, HandlerOutcome, IpcEndpointPublication, IpcEndpointStore,
@@ -216,6 +217,7 @@ pub(crate) struct CtxAuthenticatedRequestHandler {
     wakeup: Arc<DaemonWakeup>,
     config: &'static dyn DaemonConfigPort,
     lifecycle: Arc<DaemonLifecycleState>,
+    scan_cache: DaemonSemanticScanCache,
 }
 
 #[cfg(test)]
@@ -260,6 +262,7 @@ pub(crate) fn ctx_authenticated_request_handler_with_lifecycle(
         wakeup,
         config,
         lifecycle,
+        scan_cache: DaemonSemanticScanCache::default(),
     })
 }
 
@@ -360,7 +363,7 @@ enum SourceRefreshResponse {
 }
 
 impl CtxAuthenticatedRequestHandler {
-    fn semantic_query_response(&self, request: &Value) -> Value {
+    pub(super) fn semantic_query_response(&self, request: &Value) -> Value {
         self.handle_semantic_query(request).unwrap_or_else(|error| {
             let schema_version = request
                 .get("schema_version")
@@ -456,7 +459,7 @@ impl CtxAuthenticatedRequestHandler {
 
     fn handle_semantic_query(&self, request: &Value) -> Result<Value> {
         let op = request.get("op").and_then(Value::as_str).unwrap_or("");
-        if !matches!(op, "ping" | "embed_query") {
+        if !matches!(op, "ping" | "embed_query" | "scan_generation") {
             return Err(anyhow!("unknown daemon query operation `{op}`"));
         }
         let executor = self
@@ -511,6 +514,15 @@ impl CtxAuthenticatedRequestHandler {
             None => contract.supports_frozen_legacy_v1(),
         } {
             return Err(anyhow!("daemon query model contract fingerprint mismatch"));
+        }
+        if op == "scan_generation" {
+            return semantic_scan::handle_scan_generation(
+                &self.data_root,
+                &self.scan_cache,
+                contract,
+                schema_version.unwrap_or(DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION),
+                request,
+            );
         }
         let text = request
             .get("text")
