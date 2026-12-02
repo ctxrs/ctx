@@ -288,7 +288,11 @@ where
     let mut auto_upgrade_handoff = None;
     let wakeup = Arc::new(DaemonWakeup::default());
     let lifecycle_state = Arc::new(DaemonLifecycleState::starting());
-    let shutdown_signal_guard = install_daemon_shutdown_handlers(&args, &wakeup, &lifecycle_state)?;
+    let mut shutdown_signal_guard = Some(install_daemon_shutdown_handlers(
+        &args,
+        &wakeup,
+        &lifecycle_state,
+    )?);
     let active_result = (|| -> Result<bool> {
         let mut failed = false;
         let mut runtime = DaemonRuntime {
@@ -847,10 +851,22 @@ where
 
         lifecycle_state.mark_stopping();
         drop(sharing_workers);
-        if let Some(attempt_id) = prepared_auto_upgrade
+        if prepared_auto_upgrade.is_some() && wakeup.shutdown_requested() {
+            if let Some(prepared) = prepared_auto_upgrade.take() {
+                let canceled =
+                    anyhow!("automatic upgrade canceled after daemon shutdown signal was received");
+                prepared
+                    .abort(&canceled)
+                    .context("terminalize automatic upgrade after daemon shutdown signal")?;
+            }
+        } else if let Some(attempt_id) = prepared_auto_upgrade
             .as_ref()
             .and_then(PreparedAutomaticUpgrade::attempt_id)
         {
+            // Disarm process-signal forced exit before publishing the upgrade
+            // handoff fence so a SIGTERM during handoff cannot kill the process
+            // mid-upgrade or leave upgrade state inconsistent.
+            shutdown_signal_guard.take();
             auto_upgrade_handoff = Some(upgrade.daemon.begin_current(
                 data_root,
                 attempt_id,
@@ -895,6 +911,7 @@ where
             publish_daemon_fatal_status_while_owned(&lock, data_root, &args, started_at_ms, &error);
             drop(installation_daemon_lease);
             drop(lock);
+            shutdown_signal_guard.take();
             let error = abort_prepared_automatic_upgrade(
                 prepared_auto_upgrade.take(),
                 auto_upgrade_handoff.take(),
@@ -929,6 +946,7 @@ where
     if let Err(error) = owned_shutdown_result {
         publish_daemon_fatal_status_while_owned(&lock, data_root, &args, started_at_ms, &error);
         drop(lock);
+        shutdown_signal_guard.take();
         return Err(abort_prepared_automatic_upgrade(
             prepared_auto_upgrade.take(),
             auto_upgrade_handoff.take(),
@@ -936,7 +954,7 @@ where
         ));
     }
     drop(lock);
-    drop(shutdown_signal_guard);
+    shutdown_signal_guard.take();
     if let Some(handoff) = auto_upgrade_handoff.as_ref() {
         if let Err(error) = handoff.wait_for_installation_quiescence() {
             return Err(abort_prepared_automatic_upgrade(
