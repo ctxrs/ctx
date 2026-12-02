@@ -162,7 +162,10 @@ path_mode() {
   if [[ "${host_system}" == "Darwin" ]]; then
     stat -f '%Lp' "$1"
   else
-    stat -c '%a' "$1"
+    # Match Darwin's %Lp: compare permission bits only. A setgid parent
+    # directory makes new directories inherit the S_ISGID bit, which grants no
+    # access and must not fail the owner-only check.
+    printf '%o\n' "$((8#$(stat -c '%a' "$1") & 8#777))"
   fi
 }
 

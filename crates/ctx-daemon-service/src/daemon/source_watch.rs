@@ -481,17 +481,17 @@ mod tests {
         let idle = super::super::DaemonIteration::new(
             false,
             false,
-            crate::analytics::DaemonCycleStateV1::unknown(),
+            super::super::DaemonCycleStateV1::unknown(),
         );
         let failed = super::super::DaemonIteration::new(
             false,
             true,
-            crate::analytics::DaemonCycleStateV1::unknown(),
+            super::super::DaemonCycleStateV1::unknown(),
         );
         let mut recovered = super::super::DaemonIteration::new(
             false,
             false,
-            crate::analytics::DaemonCycleStateV1::unknown(),
+            super::super::DaemonCycleStateV1::unknown(),
         );
         recovered.core_refresh_succeeded = true;
 

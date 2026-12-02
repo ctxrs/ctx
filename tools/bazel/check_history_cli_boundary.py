@@ -54,7 +54,7 @@ EVALUATED_REVERSE_BAZEL_CONSUMERS = {
         "//crates/ctx-cli-presentation:lib",
         "//crates/ctx-cli-presentation:qualification_lib",
         "//crates/ctx-cli:ctx",
-        "//crates/ctx-cli:ctx_auto_upgrade_acceptance_fixture",
+        "//crates/ctx-cli:ctx_auto_upgrade_acceptance_fixture_bin",
         "//crates/ctx-cli:ctx_hosted_uninstall_test_host",
         "//crates/ctx-cli:ctx_upgrade_test_harness",
         "//crates/ctx-history-cli:lib",
@@ -542,6 +542,7 @@ def _validate_final_build(path: Path) -> None:
     wrappers = {
         "ctx_managed_test_binary": ":ctx",
         "ctx_managed_upgrade_test_binary": ":ctx_upgrade_test_harness",
+        "ctx_auto_upgrade_acceptance_fixture": ":ctx_auto_upgrade_acceptance_fixture_bin",
     }
     for call in _calls(tokens, "ctx_optimized_test_binary", package):
         name = _rule_name(call, package, "ctx_optimized_test_binary")
@@ -579,7 +580,7 @@ def _validate_final_build(path: Path) -> None:
         raise BoundaryError(f"{package} Bazel reverse history-cli labels drifted")
     binary_expected = {
         "ctx": ("CTX_CLI_DEPS",),
-        "ctx_auto_upgrade_acceptance_fixture": ("CTX_CLI_QUALIFICATION_DEPS",),
+        "ctx_auto_upgrade_acceptance_fixture_bin": ("CTX_CLI_QUALIFICATION_DEPS",),
         "ctx_hosted_uninstall_test_host": ("CTX_CLI_QUALIFICATION_DEPS",),
         "ctx_upgrade_test_harness": ("CTX_CLI_QUALIFICATION_DEPS",),
     }

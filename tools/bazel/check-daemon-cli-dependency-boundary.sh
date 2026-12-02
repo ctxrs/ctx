@@ -88,7 +88,7 @@ assert_labels 'test-support reverse dependency set' \
 
 assert_labels 'qualification reverse dependency set' \
   'kind("rust_binary rule", rdeps(//crates/..., //crates/ctx-daemon-cli:qualification_lib)) union kind("rust_library rule", rdeps(//crates/..., //crates/ctx-daemon-cli:qualification_lib))' \
-  '//crates/ctx-cli:ctx_auto_upgrade_acceptance_fixture' \
+  '//crates/ctx-cli:ctx_auto_upgrade_acceptance_fixture_bin' \
   '//crates/ctx-cli:ctx_hosted_uninstall_test_host' \
   '//crates/ctx-cli:ctx_upgrade_test_harness' \
   '//crates/ctx-daemon-cli:qualification_lib'
