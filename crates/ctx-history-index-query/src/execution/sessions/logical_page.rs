@@ -15,6 +15,16 @@ impl VerifiedIndex {
         let Some(members) = logical.stable_members(canonical) else {
             return self.core_session_event_page_with_budget(id, cursor, limit, budget);
         };
+        // A cursor issued before logical sessions names one authenticated
+        // physical stream. Keep that ordering for the life of the cursor.
+        if let Some(cursor) = cursor.filter(|cursor| cursor.member_positions.is_empty()) {
+            let physical = cursor.session_id.as_uuid();
+            self.validate_session_event_cursor_request(physical, cursor)?;
+            if !members.contains(&cursor.session_id) {
+                return Err(IndexError::SessionEventCursorSessionMismatch);
+            }
+            return self.core_session_event_page_with_budget(physical, Some(cursor), limit, budget);
+        }
         if members.len() == 1 && members[0].as_uuid() == canonical {
             return self.core_session_event_page_with_budget(canonical, cursor, limit, budget);
         }

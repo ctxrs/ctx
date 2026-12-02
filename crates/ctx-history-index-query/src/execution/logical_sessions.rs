@@ -107,7 +107,8 @@ impl VerifiedIndex {
     fn read_logical_sessions(&self) -> Result<LogicalSessions> {
         let mut logical = LogicalSessions::default();
         let has_prompts = self.has_source_format(CODEX_PROMPT_HISTORY_FORMAT)?;
-        if !has_prompts && self.archive_logical_sessions.is_empty() {
+        let has_rollouts = self.has_source_format(CODEX_ROLLOUT_FORMAT)?;
+        if !has_prompts && !has_rollouts && self.archive_logical_sessions.is_empty() {
             return Ok(logical);
         }
 
@@ -118,8 +119,10 @@ impl VerifiedIndex {
                 fields.source_format,
                 CODEX_PROMPT_HISTORY_FORMAT,
             ));
-            // Reverted rollouts have a distinct physical ID. Ordinary
-            // rollouts are selected by their canonical session ID below.
+        }
+        // Reverted rollouts have distinct physical IDs even in a root with
+        // no prompt history. Ordinary rollouts already carry the canonical ID.
+        if has_rollouts {
             for certificate in &self.try_manifest()?.sources {
                 let source = certificate.observation().source();
                 if source.provider() == "codex"
@@ -138,6 +141,9 @@ impl VerifiedIndex {
                 .keys()
                 .map(|source| Term::from_field_text(fields.source_key, &hex(source))),
         );
+        if terms.is_empty() {
+            return Ok(logical);
+        }
         let query = TermSetQuery::new(terms);
         let mut aliases = HashMap::new();
         for event in self.session_anchors(&query, fields)? {
@@ -167,8 +173,9 @@ impl VerifiedIndex {
                 });
         }
         // A regular rollout already has the canonical ID. Probe just the
-        // sessions referenced by prompts, without decoding unrelated rollouts.
-        if has_prompts {
+        // sessions referenced by prompts or revisions without decoding
+        // unrelated rollouts.
+        if has_rollouts && !logical.groups.is_empty() {
             let query = TermSetQuery::new(
                 logical
                     .groups

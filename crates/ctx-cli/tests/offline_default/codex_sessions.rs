@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 
 const SESSION: &str = "019fb600-0000-7000-8000-000000000001";
@@ -415,4 +417,276 @@ fn codex_dual_source_sessions_preserve_the_event_union_in_both_arrival_orders() 
             .collect::<Vec<_>>();
         assert_eq!(tail, ["late rollout", "backdated prompt", "late prompt"]);
     }
+}
+
+fn import_incremental(temp: &TempDir, root: &Path) {
+    ctx(temp)
+        .env("CTX_DATA_ROOT", root)
+        .args([
+            "import",
+            "--all",
+            "--incremental",
+            "--no-blame",
+            "--no-daemon",
+            "--progress=none",
+        ])
+        .assert()
+        .success();
+}
+
+fn transcript_ids(transcript: &Value) -> Vec<String> {
+    transcript["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["ctx_event_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn codex_rollout_revision_identity_is_root_local_without_prompt_history() {
+    let temp = tempdir();
+    let data = temp.path().join("data");
+    let primary = temp.path().join(".codex");
+    let separate = temp.path().join("other-codex");
+    for root in [&primary, &separate] {
+        fs::create_dir_all(root.join("sessions")).unwrap();
+        fs::create_dir_all(root.join("archived_sessions")).unwrap();
+    }
+    fs::write(separate.join("history.jsonl"), "").unwrap();
+    let revision = "019fb600-0000-7000-8000-000000000010";
+    let regular_path = format!("rollout-2026-07-30T12-00-00-{SESSION}.jsonl");
+    let revised_path = format!("rollout-2026-07-30T12-00-00-{SESSION}_{revision}.jsonl");
+    rollout(
+        &primary.join("sessions").join(&regular_path),
+        SESSION,
+        "ordinary message",
+    );
+    rollout(
+        &primary.join("sessions").join(revised_path),
+        SESSION,
+        "revised message",
+    );
+    rollout(
+        &separate.join("sessions").join(regular_path),
+        SESSION,
+        "separate root message",
+    );
+    let _daemon = start_offline_source_refresh_daemon(&temp, &data);
+    json_command(
+        &temp,
+        &data,
+        &[
+            "sources",
+            "add",
+            "separate",
+            "--provider=codex",
+            "--root",
+            separate.to_str().unwrap(),
+            "--format=json",
+        ],
+    );
+    import_incremental(&temp, &data);
+    let native_index =
+        ctx_history_index::VerifiedIndex::open_pinned(data.join("search/lexical")).unwrap();
+    let manifest = native_index.try_manifest().unwrap();
+    let native_aliases: Vec<_> = manifest
+        .sources
+        .iter()
+        .filter_map(|cert| {
+            let source = cert.observation().source();
+            let event = native_index
+                .core_source_event_page(source, None, 1)
+                .unwrap()
+                .items
+                .pop()?;
+            Some(event.core_record.session_id.to_string())
+        })
+        .collect();
+    drop(native_index);
+
+    let check = |root: &Path, aliases: &[String]| {
+        let rows = sessions(&temp, root);
+        let same_thread: Vec<_> = rows
+            .iter()
+            .filter(|row| row["provider_session_id"] == SESSION)
+            .collect();
+        let mut counts: Vec<_> = same_thread
+            .iter()
+            .map(|row| row["events"].as_u64().unwrap())
+            .collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [2, 4], "{rows:?}");
+        let mut groups = BTreeMap::<String, Vec<String>>::new();
+        for alias in aliases {
+            let transcript = show(&temp, root, alias, &[]);
+            let id = transcript["ctx_session_id"].as_str().unwrap().to_owned();
+            let ids = transcript_ids(&transcript);
+            if let Some(previous) = groups.insert(id, ids.clone()) {
+                assert_eq!(ids, previous);
+            }
+        }
+        let mut sizes: Vec<_> = groups.values().map(Vec::len).collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [2, 4]);
+        groups
+    };
+    let initial = check(&data, &native_aliases);
+    let snapshot = |label: &str| temp.path().join(label);
+    let capture = |archive: &Path, restored: &Path| {
+        json_command(
+            &temp,
+            &data,
+            &[
+                "archive",
+                "export",
+                "--origin=example-origin",
+                "--view=native",
+                "--output",
+                archive.to_str().unwrap(),
+                "--format=json",
+            ],
+        );
+        json_command(
+            &temp,
+            restored,
+            &[
+                "archive",
+                "restore",
+                archive.to_str().unwrap(),
+                "--format=json",
+            ],
+        );
+        let manifest = ctx_history_archive::verify(archive).unwrap();
+        let binding = ctx_history_archive::ImportBinding {
+            namespace: "personal".to_owned(),
+            identity: manifest.identity,
+        };
+        let mut aliases = Vec::new();
+        ctx_history_archive::visit_members(archive, |member| {
+            if member.source.source_format() == "codex_session_jsonl" {
+                aliases.push(
+                    ctx_history_archive::mapped_session(&binding, member.session_id)?.to_string(),
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+        check(restored, &aliases)
+    };
+    let restored_initial = capture(&snapshot("first"), &snapshot("first-restore"));
+
+    append(
+        &separate.join("history.jsonl"),
+        &[prompt(PROMPT_ONLY, 1, "unrelated prompt")],
+    );
+    import_incremental(&temp, &data);
+    assert_eq!(check(&data, &native_aliases), initial);
+    assert_eq!(
+        capture(&snapshot("second"), &snapshot("second-restore")),
+        restored_initial
+    );
+}
+
+fn mcp_transcript_page(temp: &TempDir, data: &Path, id: &str, cursor: &str) -> Value {
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ctx-test","version":"1"}
+        }}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            "name":"show_session","arguments":{"ctx_session_id":id,"mode":"log","limit":1,"cursor":cursor}
+        }}),
+    ].iter().map(|message| format!("{message}\n")).collect::<String>();
+    let output = ctx(temp)
+        .env("CTX_DATA_ROOT", data)
+        .args(["mcp", "serve", "--graph-db", "absent.db"])
+        .write_stdin(input)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|response| response["id"] == 2)
+        .unwrap()
+}
+
+#[test]
+fn codex_legacy_transcript_cursor_continues_its_original_physical_stream() {
+    let temp = tempdir();
+    let data = temp.path().join("data");
+    let codex = temp.path().join(".codex");
+    fs::create_dir_all(codex.join("sessions")).unwrap();
+    fs::create_dir_all(codex.join("archived_sessions")).unwrap();
+    let rollout_path = codex
+        .join("sessions")
+        .join(format!("rollout-2026-07-30T12-00-00-{SESSION}.jsonl"));
+    rollout(&rollout_path, SESSION, "first rollout event");
+    append(
+        &rollout_path,
+        &[
+            message(6, "user", "third rollout event"),
+            message(8, "assistant", "fourth rollout event"),
+        ],
+    );
+    append(
+        &codex.join("history.jsonl"),
+        &[prompt(SESSION, 5, "prompt between rollout events")],
+    );
+    let _daemon = start_offline_source_refresh_daemon(&temp, &data);
+    import_incremental(&temp, &data);
+
+    let id = sessions(&temp, &data)[0]["ctx_session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let index = ctx_history_index::VerifiedIndex::open_pinned(data.join("search/lexical")).unwrap();
+    let uuid = uuid::Uuid::parse_str(&id).unwrap();
+    let budget = ctx_history_index::DEFAULT_CORE_EVENT_PAGE_BUDGET;
+    let physical = index
+        .core_session_event_page_with_budget(uuid, None, 2, budget)
+        .unwrap();
+    let legacy = physical.next_cursor.unwrap();
+    let expected = index
+        .core_session_event_page_with_budget(uuid, Some(&legacy), 2, budget)
+        .unwrap()
+        .items
+        .iter()
+        .map(|event| event.event_id.to_string())
+        .collect::<Vec<_>>();
+    let token = ctx_history_read_application::encode_session_event_cursor(&legacy).unwrap();
+    let first = mcp_transcript_page(&temp, &data, &id, &token);
+    assert_ne!(first["result"]["isError"], true, "{first}");
+    let page = &first["result"]["structuredContent"];
+    assert_eq!(transcript_ids(page), expected[..1], "{first}");
+    let next = page["pagination"]["next_cursor"].as_str().unwrap();
+    let last = mcp_transcript_page(&temp, &data, &id, next);
+    let page = &last["result"]["structuredContent"];
+    assert_eq!(transcript_ids(page), expected[1..], "{last}");
+    assert_eq!(page["pagination"]["has_more"], false);
+
+    let mut invalid_coordinate = legacy.after();
+    invalid_coordinate.event_sequence += 1;
+    let invalid_cursor = ctx_history_index::SessionEventCursor::new(
+        index.generation_id(),
+        legacy.session_id(),
+        invalid_coordinate,
+    );
+    assert!(index
+        .logical_session_event_page(uuid, Some(&invalid_cursor), 2, budget)
+        .is_err());
+    append(&rollout_path, &[message(9, "user", "next generation")]);
+    import_incremental(&temp, &data);
+    let newer = ctx_history_index::VerifiedIndex::open_pinned(data.join("search/lexical")).unwrap();
+    assert_ne!(newer.generation_id(), index.generation_id());
+    assert!(matches!(
+        newer.logical_session_event_page(uuid, Some(&legacy), 2, budget),
+        Err(ctx_history_index::IndexError::SessionEventCursorGenerationMismatch { .. })
+    ));
 }

@@ -566,7 +566,7 @@ impl PinnedHistoryQuery<'_> {
             for mut event in page.items {
                 let cursor_after = item_cursors
                     .next()
-                    .unwrap_or_else(|| cursor_after_event(self.index, &session, &event));
+                    .unwrap_or_else(|| cursor_after_event(self.index, &event));
                 self.index.project_logical_event_session(&mut event.event)?;
                 for event in selector.push(ShowSessionEvent {
                     event,
@@ -626,12 +626,11 @@ impl PinnedHistoryQuery<'_> {
 
 fn cursor_after_event(
     query: &ctx_history_index_query::VerifiedIndex,
-    session: &SessionRecord,
     event: &CoreEventRecord,
 ) -> SessionEventCursor {
     SessionEventCursor::new(
         query.generation_id(),
-        session.session_id,
+        event.core_record.session_id,
         SessionEventCoordinate {
             event_id: event.event_id.as_uuid(),
             event_sequence: event.event_sequence,
