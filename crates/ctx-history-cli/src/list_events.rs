@@ -221,7 +221,7 @@ fn open_event_range_generation(
     request: &ctx_history_read_application::GenerationReadRequest,
 ) -> std::result::Result<ctx_history_read_application::GenerationRead, EventQueryError> {
     let root = data_root.join("search/lexical");
-    let index = match &request.target {
+    let mut index = match &request.target {
         ctx_history_read_application::GenerationReadTarget::Active => {
             VerifiedIndex::open_pinned(&root)
         }
@@ -231,7 +231,7 @@ fn open_event_range_generation(
     }
     .map_err(CoreEventRangeError::from)
     .map_err(EventQueryError::from)?;
-    let provenance = crate::archive_provenance::load(&index)?;
+    let provenance = crate::archive_provenance::load_generation(&mut index, Some(data_root))?;
     Ok(
         ctx_history_read_application::GenerationRead::new(index, None)
             .with_archive_provenance(provenance),

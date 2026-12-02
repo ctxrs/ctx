@@ -104,6 +104,44 @@ fn assert_union(temp: &TempDir, root: &Path) -> (String, Value) {
     let id = joined["ctx_session_id"].as_str().unwrap();
     let transcript = show(temp, root, id, &[]);
     let events = transcript["events"].as_array().unwrap();
+    let prompt_only = find(PROMPT_ONLY)["ctx_session_id"].as_str().unwrap();
+    let located = json_command(
+        temp,
+        root,
+        &["locate", "session", prompt_only, "--format=json"],
+    );
+    assert_eq!(located["ctx_session_id"], prompt_only);
+    let atif = json_command(temp, root, &["show", "session", id, "--format=atif"]);
+    assert_eq!(
+        atif["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| { step["message"].as_str().unwrap() })
+            .collect::<Vec<_>>(),
+        EXPECTED.iter().map(|(_, text)| *text).collect::<Vec<_>>()
+    );
+    let listed = json_command(
+        temp,
+        root,
+        &["list", "events", "--session", id, "--format=json"],
+    );
+    assert_eq!(
+        listed["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| {
+                assert_eq!(event["ctx_session_id"], id);
+                event["ctx_event_id"].as_str().unwrap()
+            })
+            .collect::<BTreeSet<_>>(),
+        events
+            .iter()
+            .map(|event| event["ctx_event_id"].as_str().unwrap())
+            .collect::<BTreeSet<_>>()
+    );
+
     assert_eq!(
         events
             .iter()

@@ -74,8 +74,31 @@ impl CoreEventRangeSelection {
             domain,
             filters,
             history_source_parts,
+            physical_session_ids: Vec::new(),
             digest,
         })
+    }
+
+    /// Bind a session selector to the physical members of this logical
+    /// session. Continuations remain bound to the original selector and pin.
+    pub fn bind_logical_session(&mut self, index: &VerifiedIndex) -> Result<()> {
+        if let Some(id) = self.filters.session_id {
+            let members = index.logical_session_members(id)?;
+            if members.as_slice() != [id] {
+                self.physical_session_ids = members;
+            }
+        }
+        Ok(())
+    }
+
+    fn excludes_session(&self, id: Uuid) -> bool {
+        if self.physical_session_ids.is_empty() {
+            self.filters
+                .session_id
+                .is_some_and(|expected| id != expected)
+        } else {
+            !self.physical_session_ids.contains(&id)
+        }
     }
 
     pub fn domain(&self) -> CoreEventRangeDomain {
@@ -193,9 +216,7 @@ impl CoreEventRangeSelection {
                 .provider_session_id
                 .as_deref()
                 .is_some_and(|expected| event.provider_session_id.as_deref() != Some(expected))
-            || filters
-                .session_id
-                .is_some_and(|expected| event.session_id.as_uuid() != expected)
+            || self.excludes_session(event.session_id.as_uuid())
             || filters.parent_session_id.is_some_and(|expected| {
                 event.parent_session_id.map(|id| id.as_uuid()) != Some(expected)
             })

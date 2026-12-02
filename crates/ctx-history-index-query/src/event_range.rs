@@ -133,6 +133,7 @@ pub struct CoreEventRangeSelection {
     domain: CoreEventRangeDomain,
     filters: CoreEventRangeFilters,
     history_source_parts: Option<(String, String)>,
+    physical_session_ids: Vec<Uuid>,
     digest: [u8; 32],
 }
 
@@ -862,11 +863,23 @@ fn event_range_filter_query(
     ] {
         add_optional_text_filter(&mut clauses, field, field_name, value)?;
     }
-    add_optional_uuid_filter(
-        &mut clauses,
-        fields.session_id,
-        selection.filters.session_id,
-    );
+    if selection.physical_session_ids.is_empty() {
+        add_optional_uuid_filter(
+            &mut clauses,
+            fields.session_id,
+            selection.filters.session_id,
+        );
+    } else {
+        add_filter_clause(
+            &mut clauses,
+            Box::new(TermSetQuery::new(
+                selection
+                    .physical_session_ids
+                    .iter()
+                    .map(|id| Term::from_field_text(fields.session_id, &id.to_string())),
+            )),
+        );
+    }
     add_optional_uuid_filter(
         &mut clauses,
         fields.parent_session_id,

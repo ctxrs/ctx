@@ -5,6 +5,7 @@ use ctx_history_read_application::{
     ArchiveLabelAuthority, ArchiveProvenance, ArchiveProvenanceMap,
 };
 
+#[cfg(test)]
 pub(crate) fn load(
     index: &VerifiedIndex,
 ) -> Result<ArchiveProvenanceMap, ctx_history_archive::ArchiveError> {
