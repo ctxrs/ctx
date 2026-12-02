@@ -69,6 +69,9 @@ fn run_daemon(
         ui.write_stdout(&document)?;
     }
     if let Some(message) = failure {
+        if !args.format.is_json() {
+            return Err(crate::RenderedCliError.into());
+        }
         return Err(anyhow!(message));
     }
     Ok(())
