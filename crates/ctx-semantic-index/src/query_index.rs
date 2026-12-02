@@ -1,12 +1,17 @@
-use std::{path::Path, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use anyhow::{anyhow, Result};
 use ctx_history_index::{
     CompiledSearchFilter, EventSearchCandidate, SemanticFilterProjection, VerifiedIndex,
 };
 use ctx_semantic_model::SemanticModelContract;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::json::compact_json;
 
@@ -14,8 +19,9 @@ use super::{
     vector_store::{
         flat_segments::PinnedFlatGeneration, source_backed_semantic_vector_path,
         SemanticVectorSearchStats, SemanticVectorStore, SourceBackedGenerationPin,
+        SourceBackedGenerationReadiness,
     },
-    vector_store_search::{scan_exact_generation, SEMANTIC_EXACT_TOP_K_MAX},
+    vector_store_search::{scan_exact_generation_projected, SEMANTIC_EXACT_TOP_K_MAX},
 };
 
 const MAX_SEMANTIC_QUERY_VECTORS: usize = 32;
@@ -81,13 +87,96 @@ fn default_semantic_retryable(code: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticScanHit {
+    pub event_id: Uuid,
+    pub event_identity_digest: [u8; 32],
+    pub similarity_bits: u32,
+    pub query_ordinal: usize,
+    pub source_text_hash: String,
+    pub start_char: usize,
+    pub end_char: usize,
+}
+
+struct LazyPinTarget {
+    data_root: PathBuf,
+    contract: SemanticModelContract,
+}
+
 pub struct SemanticQueryPin {
     core_generation_id: String,
     pinned: Option<PinnedFlatGeneration>,
+    lazy_target: Option<LazyPinTarget>,
     filter_projection: Option<(CompiledSearchFilter, SemanticFilterProjection)>,
 }
 
 impl SemanticQueryPin {
+    /// Checks exact generation readiness without mapping or validating flat
+    /// vector segments. Returns `Ok(true)` when nonempty semantic retrieval is
+    /// ready and `Ok(false)` when the acknowledged generation is empty.
+    pub fn preflight_readiness(
+        index: &VerifiedIndex,
+        data_root: &Path,
+        contract: &SemanticModelContract,
+    ) -> Result<bool> {
+        let vector_root = source_backed_semantic_vector_path(data_root);
+        let vector_store = SemanticVectorStore::open_read_only(&vector_root, contract)
+            .map_err(|error| {
+                semantic_not_ready("semantic_store_unavailable", format!("{error:#}"))
+            })?
+            .ok_or_else(|| {
+                semantic_not_ready(
+                    "semantic_store_missing",
+                    "the fresh flat-F32 semantic projection does not exist",
+                )
+            })?;
+        let semantic_documents = index.semantic_eligible_event_count().map_err(|error| {
+            semantic_not_ready(
+                "semantic_generation_unreadable",
+                format!("semantic-eligible event count failed: {error}"),
+            )
+        })?;
+        let readiness = vector_store
+            .source_backed_generation_readiness_exact(index.generation_id(), semantic_documents)
+            .map_err(|error| {
+                semantic_not_ready(
+                    "semantic_generation_unreadable",
+                    format!("semantic source acknowledgement could not be verified: {error:#}"),
+                )
+            })?;
+        match readiness {
+            SourceBackedGenerationReadiness::NotReady => Err(semantic_not_ready(
+                "semantic_generation_not_acknowledged",
+                format!(
+                    "flat-F32 projection is missing, stale, partial, or not pinned to Core generation {}",
+                    index.generation_id()
+                ),
+            )),
+            SourceBackedGenerationReadiness::ReadyEmpty => Ok(false),
+            SourceBackedGenerationReadiness::Ready { .. } => Ok(true),
+        }
+    }
+
+    /// Verifies exact generation readiness without immediately pinning flat
+    /// vector segments in the caller's process. Daemon-backed queries can scan
+    /// remotely via the daemon cache, while local fallback pins on demand.
+    pub fn preflight_lazy(
+        index: &VerifiedIndex,
+        data_root: &Path,
+        contract: &SemanticModelContract,
+    ) -> Result<Self> {
+        let nonempty = Self::preflight_readiness(index, data_root, contract)?;
+        Ok(Self {
+            core_generation_id: index.generation_id().to_owned(),
+            pinned: None,
+            lazy_target: nonempty.then(|| LazyPinTarget {
+                data_root: data_root.to_path_buf(),
+                contract: contract.clone(),
+            }),
+            filter_projection: None,
+        })
+    }
+
     pub fn preflight(
         index: &VerifiedIndex,
         data_root: &Path,
@@ -157,7 +246,62 @@ impl SemanticQueryPin {
 
     pub fn requires_embedding(&self, index: &VerifiedIndex) -> Result<bool> {
         validate_semantic_query_generation(index.generation_id(), self)?;
-        Ok(self.pinned.is_some())
+        Ok(self.pinned.is_some() || self.lazy_target.is_some())
+    }
+
+    pub fn ensure_pinned(&mut self, index: &VerifiedIndex) -> Result<()> {
+        validate_semantic_query_generation(index.generation_id(), self)?;
+        if self.pinned.is_some() {
+            return Ok(());
+        }
+        let Some(target) = self.lazy_target.as_ref() else {
+            return Ok(());
+        };
+        let loaded = Self::preflight(index, &target.data_root, &target.contract)?;
+        self.pinned = loaded.pinned;
+        self.lazy_target = None;
+        Ok(())
+    }
+
+    pub fn scan_hits_with_projection(
+        &self,
+        index: &VerifiedIndex,
+        projection: &SemanticFilterProjection,
+        embeddings: &[Vec<f32>],
+        candidate_limit: usize,
+    ) -> Result<(Vec<SemanticScanHit>, Value)> {
+        validate_semantic_query_vector_count(embeddings.len())?;
+        validate_semantic_query_generation(index.generation_id(), self)?;
+        let Some(pinned) = self.pinned.as_ref() else {
+            return Ok((
+                Vec::new(),
+                semantic_diagnostics(
+                    index,
+                    None,
+                    None,
+                    candidate_limit,
+                    candidate_limit,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ),
+            ));
+        };
+        scan_positive_hits_with_embedding(index, pinned, projection, candidate_limit, embeddings)
+    }
+
+    pub fn hydrate_scan_hits(
+        &self,
+        index: &VerifiedIndex,
+        positive_hits: Vec<SemanticScanHit>,
+        query_count: usize,
+        candidate_limit: usize,
+    ) -> Result<Vec<EventSearchCandidate>> {
+        validate_semantic_query_generation(index.generation_id(), self)?;
+        hydrate_positive_hits(index, None, positive_hits, query_count, candidate_limit)
     }
 
     pub fn search(
@@ -169,6 +313,7 @@ impl SemanticQueryPin {
     ) -> Result<(Vec<EventSearchCandidate>, Value)> {
         validate_semantic_query_vector_count(embeddings.len())?;
         validate_semantic_query_generation(index.generation_id(), self)?;
+        self.ensure_pinned(index)?;
         let Some(pinned) = self.pinned.as_ref() else {
             return Ok((
                 Vec::new(),
@@ -228,13 +373,13 @@ fn validate_semantic_query_vector_count(count: usize) -> Result<()> {
     Ok(())
 }
 
-fn semantic_candidates_with_embedding(
+fn scan_positive_hits_with_embedding(
     index: &VerifiedIndex,
     pinned: &PinnedFlatGeneration,
     projection: &SemanticFilterProjection,
     candidate_limit: usize,
     embeddings: &[Vec<f32>],
-) -> Result<(Vec<EventSearchCandidate>, Value)> {
+) -> Result<(Vec<SemanticScanHit>, Value)> {
     if candidate_limit == 0 || candidate_limit > SEMANTIC_EXACT_TOP_K_MAX {
         return Err(anyhow!(
             "source-backed semantic candidate limit must be between 1 and {SEMANTIC_EXACT_TOP_K_MAX}"
@@ -253,12 +398,11 @@ fn semantic_candidates_with_embedding(
     let active_events = pinned.stats().active_events;
     let metadata_matches = projection.len();
     let requested_k = candidate_limit.min(metadata_matches.max(1));
-    let event_identity_digest = |event_id| projection.event_identity_digest(event_id);
-    let search = scan_exact_generation(
+    let search = scan_exact_generation_projected(
         pinned,
         embeddings,
         requested_k,
-        &event_identity_digest,
+        projection,
         Instant::now(),
     )?;
     let stats = search.stats.clone();
@@ -270,7 +414,78 @@ fn semantic_candidates_with_embedding(
             non_positive = non_positive.saturating_add(1);
             continue;
         }
-        positive_hits.push(hit);
+        positive_hits.push(SemanticScanHit {
+            event_id: hit.event_id,
+            event_identity_digest: hit.event_identity_digest,
+            similarity_bits: hit.similarity.to_bits(),
+            query_ordinal: hit.query_ordinal,
+            source_text_hash: hit.source_text_hash,
+            start_char: hit.start_char,
+            end_char: hit.end_char,
+        });
+    }
+    positive_hits.truncate(candidate_limit);
+    let diagnostics = semantic_diagnostics(
+        index,
+        Some(pinned),
+        Some(&stats),
+        requested_k,
+        requested_k,
+        1,
+        raw_candidates,
+        positive_hits.len(),
+        active_events.saturating_sub(stats.events_scored),
+        non_positive,
+        stats.events_scored,
+    );
+    Ok((positive_hits, diagnostics))
+}
+
+fn hydrate_positive_hits(
+    index: &VerifiedIndex,
+    projection: Option<&SemanticFilterProjection>,
+    positive_hits: Vec<SemanticScanHit>,
+    query_count: usize,
+    candidate_limit: usize,
+) -> Result<Vec<EventSearchCandidate>> {
+    let mut seen_event_ids = std::collections::HashSet::with_capacity(positive_hits.len());
+    let mut previous_score: Option<f32> = None;
+    for hit in &positive_hits {
+        let score = f32::from_bits(hit.similarity_bits);
+        if !score.is_finite() || score <= 0.0 {
+            return Err(anyhow!(
+                "semantic scan hit for event {} has invalid score {score}",
+                hit.event_id
+            ));
+        }
+        if previous_score.is_some_and(|previous| score > previous) {
+            return Err(anyhow!(
+                "semantic scan hit for event {} is not ordered by descending similarity",
+                hit.event_id
+            ));
+        }
+        previous_score = Some(score);
+        if hit.start_char > hit.end_char {
+            return Err(anyhow!(
+                "semantic scan hit for event {} has inverted span {}..{}",
+                hit.event_id,
+                hit.start_char,
+                hit.end_char
+            ));
+        }
+        if hit.query_ordinal >= query_count {
+            return Err(anyhow!(
+                "semantic scan hit for event {} has query_ordinal {} out of bounds for {query_count} queries",
+                hit.event_id,
+                hit.query_ordinal
+            ));
+        }
+        if !seen_event_ids.insert(hit.event_id) {
+            return Err(anyhow!(
+                "semantic scan hits contain duplicate event {}",
+                hit.event_id
+            ));
+        }
     }
     let event_ids = positive_hits
         .iter()
@@ -291,7 +506,7 @@ fn semantic_candidates_with_embedding(
     for (hit, record) in positive_hits.into_iter().zip(records) {
         if record.event_id != hit.event_id
             || record.event_identity_digest != hit.event_identity_digest
-            || !projection.contains(hit.event_id)
+            || projection.is_some_and(|projection| !projection.contains(hit.event_id))
         {
             return Err(semantic_not_ready(
                 "semantic_projection_event_mismatch",
@@ -304,7 +519,7 @@ fn semantic_candidates_with_embedding(
         }
         candidates.push(EventSearchCandidate {
             event: record,
-            score: hit.similarity,
+            score: f32::from_bits(hit.similarity_bits),
             semantic_evidence: Some(ctx_history_index::SemanticSearchEvidence {
                 core_generation_id: index.generation_id().to_owned(),
                 source_text_hash: hit.source_text_hash,
@@ -315,19 +530,25 @@ fn semantic_candidates_with_embedding(
         });
     }
     candidates.truncate(candidate_limit);
-    let diagnostics = semantic_diagnostics(
+    Ok(candidates)
+}
+
+fn semantic_candidates_with_embedding(
+    index: &VerifiedIndex,
+    pinned: &PinnedFlatGeneration,
+    projection: &SemanticFilterProjection,
+    candidate_limit: usize,
+    embeddings: &[Vec<f32>],
+) -> Result<(Vec<EventSearchCandidate>, Value)> {
+    let (positive_hits, diagnostics) =
+        scan_positive_hits_with_embedding(index, pinned, projection, candidate_limit, embeddings)?;
+    let candidates = hydrate_positive_hits(
         index,
-        Some(pinned),
-        Some(&stats),
-        requested_k,
-        requested_k,
-        1,
-        raw_candidates,
-        candidates.len(),
-        active_events.saturating_sub(stats.events_scored),
-        non_positive,
-        stats.events_scored,
-    );
+        Some(projection),
+        positive_hits,
+        embeddings.len(),
+        candidate_limit,
+    )?;
     Ok((candidates, diagnostics))
 }
 
@@ -395,6 +616,7 @@ fn semantic_query_pin_from_readiness(
     Ok(SemanticQueryPin {
         core_generation_id: core_generation_id.to_owned(),
         pinned,
+        lazy_target: None,
         filter_projection: None,
     })
 }

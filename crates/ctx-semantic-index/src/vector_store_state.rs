@@ -138,6 +138,7 @@ impl SemanticVectorStore {
         })())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn flat_pin_generation(&self) -> Result<Option<PinnedFlatGeneration>> {
         self.flat.pin_generation().map_err(anyhow::Error::new)
     }

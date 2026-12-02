@@ -509,7 +509,8 @@ pub fn complete_semantic_generation_foreground_with_checkpoint(
         executor,
         checkpoint,
         &mut |pin, data_root, contract| {
-            SemanticQueryPin::preflight(pin.verified_index(), data_root, contract).map(|_| ())
+            SemanticQueryPin::preflight_readiness(pin.verified_index(), data_root, contract)
+                .map(|_| ())
         },
     )
 }
@@ -609,7 +610,7 @@ fn semantic_preflight_ready(
     data_root: &Path,
     contract: &SemanticModelContract,
 ) -> Result<bool> {
-    match SemanticQueryPin::preflight(pin.verified_index(), data_root, contract) {
+    match SemanticQueryPin::preflight_readiness(pin.verified_index(), data_root, contract) {
         Ok(_) => Ok(true),
         Err(error)
             if error

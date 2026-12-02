@@ -8,11 +8,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::manifest::{
-    semantic_policy_fingerprint, source_consumer_build_id, source_contract_fingerprint,
-    trusted_legacy_source_contract_fingerprints, validate_generation_id,
-    AcknowledgedSourceProjection, SourceProjectionAcknowledgement, SourceProjectionFrontier,
-    SourceTraversalPhase, SOURCE_ACKNOWLEDGEMENT_STATE, SOURCE_CONTRACT_VERSION,
-    SOURCE_FRONTIER_STATE,
+    source_consumer_build_id, source_contract_fingerprint,
+    trusted_legacy_source_contract_fingerprints, SourceProjectionAcknowledgement,
+    SourceProjectionFrontier, SourceTraversalPhase, SOURCE_ACKNOWLEDGEMENT_STATE,
+    SOURCE_CONTRACT_VERSION, SOURCE_FRONTIER_STATE,
 };
 use super::{
     SemanticVectorStore, SourceBackedSemanticGeneration, SourceBackedSemanticOutcome,
@@ -22,19 +21,15 @@ use crate::{
     vector_store::control::FULL_REBUILD_STATE,
     vector_store::flat_segments::{
         FlatPublicationToken, FlatPublishOutcome, FlatSourceReceipt, FlatSourceState,
-        PinnedFlatGeneration,
     },
-    vector_store_schema::{semantic_owned_sidecar_result, SemanticVectorStoreError},
+    vector_store_schema::SemanticVectorStoreError,
 };
+
+mod readiness;
+pub use readiness::{SourceBackedGenerationPin, SourceBackedGenerationReadiness};
 
 const SOURCE_RECONCILIATION_DOMAIN: &[u8] = b"ctx-semantic-source-reconciliation-v1\0";
 const RECEIPT_SET_DOMAIN: &[u8] = b"ctx-semantic-source-receipt-set-v1\0";
-
-pub enum SourceBackedGenerationPin {
-    NotReady,
-    ReadyEmpty,
-    Ready(PinnedFlatGeneration),
-}
 
 pub(super) type SourceProjectionStates = BTreeMap<String, Option<FlatSourceReceipt>>;
 
@@ -508,150 +503,6 @@ impl SemanticVectorStore {
             semantic_progress_sequence: Some(acknowledgement.semantic_progress_sequence),
             ..SourceBackedSemanticOutcome::default()
         })
-    }
-
-    pub fn source_backed_generation_pin_exact(
-        &self,
-        core_generation_id: &str,
-        semantic_documents: u64,
-    ) -> Result<SourceBackedGenerationPin> {
-        self.validate_passive_snapshot_coordination()?;
-        let pin = semantic_owned_sidecar_result((|| {
-            let Some(projection) = self.acknowledged_source_projection(
-                core_generation_id,
-                Some(semantic_documents),
-                None,
-                None,
-                true,
-            )?
-            else {
-                return Ok(SourceBackedGenerationPin::NotReady);
-            };
-            if projection.projected_documents == 0 {
-                return Ok(SourceBackedGenerationPin::ReadyEmpty);
-            }
-            projection
-                .flat
-                .map(SourceBackedGenerationPin::Ready)
-                .ok_or_else(|| {
-                    SemanticVectorStoreError::reset_required(
-                        "nonempty acknowledged semantic generation has no flat pin",
-                    )
-                    .into()
-                })
-        })())?;
-        self.validate_passive_snapshot_coordination()?;
-        Ok(pin)
-    }
-
-    pub(super) fn acknowledged_source_projection(
-        &self,
-        core_generation_id: &str,
-        expected_semantic_documents: Option<u64>,
-        expected_contract_fingerprint: Option<&str>,
-        expected_semantic_policy_fingerprint: Option<&str>,
-        require_pin: bool,
-    ) -> Result<Option<AcknowledgedSourceProjection>> {
-        validate_generation_id(core_generation_id)?;
-        let full_rebuild_pending = self.conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM semantic_maintenance_state WHERE key = ?1
-             )",
-            [FULL_REBUILD_STATE],
-            |row| row.get::<_, bool>(0),
-        )?;
-        if full_rebuild_pending {
-            return Ok(None);
-        }
-        let Some(acknowledgement) = self.source_acknowledgement()? else {
-            return Ok(None);
-        };
-        if self.source_frontier()?.is_some() {
-            return Ok(None);
-        }
-        let fingerprint = match expected_contract_fingerprint {
-            Some(fingerprint) => fingerprint.to_owned(),
-            None => source_contract_fingerprint(self.contract())?,
-        };
-        if acknowledgement.contract_version != SOURCE_CONTRACT_VERSION
-            || acknowledgement.contract_fingerprint != fingerprint
-            || acknowledgement.core_generation_id != core_generation_id
-            || acknowledgement.semantic_policy_fingerprint
-                != expected_semantic_policy_fingerprint
-                    .map(str::to_owned)
-                    .unwrap_or(semantic_policy_fingerprint(self.contract())?)
-            || acknowledgement.consumer_build_id
-                != source_consumer_build_id(&fingerprint, core_generation_id)
-            || expected_semantic_documents
-                .is_some_and(|expected| acknowledgement.semantic_documents != expected)
-        {
-            return Ok(None);
-        }
-        let states =
-            source_projection_states(self.flat.source_states().map_err(anyhow::Error::new)?);
-        if states.values().any(Option::is_none) {
-            return Ok(None);
-        }
-        let (
-            receipt_count,
-            receipt_hash,
-            semantic_documents,
-            projected_documents,
-            filtered_documents,
-        ) = self.source_receipts_summary(&states)?;
-        if acknowledgement.source_receipt_count != receipt_count
-            || acknowledgement.source_receipts_hash != receipt_hash
-            || acknowledgement.semantic_documents != semantic_documents
-            || acknowledgement.projected_documents != projected_documents
-            || acknowledgement.filtered_documents != filtered_documents
-            || acknowledgement
-                .projected_documents
-                .checked_add(acknowledgement.filtered_documents)
-                != Some(acknowledgement.semantic_documents)
-        {
-            return Ok(None);
-        }
-        let manifest_stats = self.flat.active_stats().map_err(anyhow::Error::new)?;
-        let exact_publication = acknowledgement.flat_generation == manifest_stats.generation
-            && acknowledgement.flat_generation_hash
-                == manifest_stats
-                    .generation_hash
-                    .as_deref()
-                    .unwrap_or_default();
-        let lossless_compaction = manifest_stats.generation > acknowledgement.flat_generation
-            && self.flat_authority_matches_acknowledgement(&acknowledgement)?;
-        let manifest_matches = (exact_publication || lossless_compaction)
-            && acknowledgement.flat_active_events == manifest_stats.active_events as u64
-            && acknowledgement.flat_active_chunks == manifest_stats.active_chunks as u64
-            && acknowledgement.flat_active_events == acknowledgement.projected_documents
-            && (acknowledgement.projected_documents != 0
-                || acknowledgement.flat_active_chunks == 0);
-        if !manifest_matches {
-            return Ok(None);
-        }
-        let flat = if require_pin && acknowledgement.projected_documents != 0 {
-            let Some(pinned) = self.flat_pin_generation()? else {
-                return Ok(None);
-            };
-            if pinned.generation() != manifest_stats.generation
-                || pinned.generation_hash()
-                    != manifest_stats
-                        .generation_hash
-                        .as_deref()
-                        .unwrap_or_default()
-                || pinned.stats().active_events as u64 != acknowledgement.flat_active_events
-                || pinned.stats().active_chunks as u64 != acknowledgement.flat_active_chunks
-            {
-                return Ok(None);
-            }
-            Some(pinned)
-        } else {
-            None
-        };
-        Ok(Some(AcknowledgedSourceProjection {
-            flat,
-            projected_documents: acknowledgement.projected_documents,
-        }))
     }
 
     pub(super) fn begin_or_resume_source_generation(

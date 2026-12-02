@@ -296,7 +296,7 @@ fn run_daemon_semantic_job_with_budget(
     // preflight before constructing an executor or touching writable state.
     let index_contract = semantic_index_contract(runtime.config.semantic_executor.contract())?;
     let source_eligible_events = source_generation.semantic_eligible_event_count()?;
-    match SemanticQueryPin::preflight(
+    match SemanticQueryPin::preflight_readiness(
         source_generation.verified_index(),
         data_root,
         &index_contract,
@@ -523,7 +523,7 @@ fn open_selected_semantic_vector_store(
     SemanticVectorStore::open(vector_path, &contract)
 }
 
-pub(super) fn semantic_index_contract(
+pub(crate) fn semantic_index_contract(
     selected: &ctx_semantic_model::SemanticModelContract,
 ) -> Result<ctx_semantic_index::SemanticModelContract> {
     if let Some(space) = selected.external_space() {

@@ -65,8 +65,8 @@ pub use flat_segments::PinnedFlatGeneration;
 pub use source_projection::{
     semantic_core_content_is_control, source_backed_semantic_contract_fingerprint,
     source_backed_semantic_vector_path, SemanticBatchEmbedder, SemanticDocumentBuilder,
-    SourceBackedGenerationPin, SourceBackedReconciliationBudget, SourceBackedSemanticOutcome,
-    SourceBackedSemanticProgress,
+    SourceBackedGenerationPin, SourceBackedGenerationReadiness, SourceBackedReconciliationBudget,
+    SourceBackedSemanticOutcome, SourceBackedSemanticProgress,
 };
 pub(super) mod control;
 pub(super) mod flat_scan;
