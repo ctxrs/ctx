@@ -397,22 +397,24 @@ fn coordinate_source_backed_refresh_with_policy(
             crate::DaemonAvailability::Available => {}
             crate::DaemonAvailability::Scheduled => {
                 let pin = if retain_peer {
-                    pin_active_verified_generation_with_retained_peer(data_root)?
+                    pin_published_generation_with_retained_peer(data_root)?
                 } else {
-                    pin_active_verified_generation(data_root)?
+                    pin_published_generation(data_root)?
                 };
-                return Ok(SourceBackedRefreshObservation {
-                    mode,
-                    status: "scheduled".to_owned(),
-                    request_id: None,
-                    daemon_available: true,
-                    source_count: 0,
-                    request_previous_generation: None,
-                    request_generation_changed: false,
-                    scanned_routes: None,
-                    receipt: None,
-                    pin,
-                });
+                if let Some(pin) = pin {
+                    return Ok(SourceBackedRefreshObservation {
+                        mode,
+                        status: "scheduled".to_owned(),
+                        request_id: None,
+                        daemon_available: true,
+                        source_count: 0,
+                        request_previous_generation: None,
+                        request_generation_changed: false,
+                        scanned_routes: None,
+                        receipt: None,
+                        pin,
+                    });
+                }
             }
             crate::DaemonAvailability::Disabled => {
                 return daemon_unavailable_fallback(data_root, mode, retain_peer, None);
