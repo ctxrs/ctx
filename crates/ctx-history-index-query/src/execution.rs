@@ -2,7 +2,10 @@ use super::*;
 
 mod grouping;
 mod lineage;
+mod logical_sessions;
 mod lookup;
+pub use logical_sessions::ArchiveLogicalSessions;
+pub(crate) use logical_sessions::LogicalSessions;
 mod pages;
 mod search;
 mod session_list;
@@ -54,7 +57,9 @@ impl VerifiedIndex {
                 count = count.checked_add(1).ok_or(IndexError::CountOverflow)?;
             }
         }
-        Ok(count)
+        let aliases = u64::try_from(self.logical_sessions()?.removed_session_rows())
+            .map_err(|_| IndexError::CountOverflow)?;
+        count.checked_sub(aliases).ok_or(IndexError::CountOverflow)
     }
 
     /// Counts live records of one exact event type without reading stored
@@ -461,11 +466,22 @@ fn session_event_address_page(
 
 struct SessionIdCollector {
     limit: usize,
+    logical_aliases: Option<std::sync::Arc<HashMap<Uuid, StableEntityId>>>,
 }
 
 impl SessionIdCollector {
     fn new(limit: usize) -> Self {
-        Self { limit }
+        Self {
+            limit,
+            logical_aliases: None,
+        }
+    }
+
+    fn logical(limit: usize, sessions: &LogicalSessions) -> Self {
+        Self {
+            limit,
+            logical_aliases: Some(sessions.aliases.clone()),
+        }
     }
 }
 
@@ -473,6 +489,7 @@ struct SessionIdSegmentCollector {
     high: tantivy::columnar::Column<u64>,
     low: tantivy::columnar::Column<u64>,
     limit: usize,
+    logical_aliases: Option<std::sync::Arc<HashMap<Uuid, StableEntityId>>>,
     session_ids: BTreeSet<Uuid>,
     invalid: bool,
 }
@@ -495,6 +512,7 @@ impl Collector for SessionIdCollector {
             high: segment.fast_fields().u64(SESSION_ID_HIGH_FIELD)?,
             low: segment.fast_fields().u64(SESSION_ID_LOW_FIELD)?,
             limit: self.limit,
+            logical_aliases: self.logical_aliases.clone(),
             session_ids: BTreeSet::new(),
             invalid: false,
         })
@@ -534,8 +552,13 @@ impl SegmentCollector for SessionIdSegmentCollector {
             self.invalid = true;
             return;
         };
-        self.session_ids
-            .insert(Uuid::from_u128((u128::from(high) << 64) | u128::from(low)));
+        let id = Uuid::from_u128((u128::from(high) << 64) | u128::from(low));
+        let logical_id = self
+            .logical_aliases
+            .as_ref()
+            .and_then(|aliases| aliases.get(&id))
+            .map_or(id, |id| id.as_uuid());
+        self.session_ids.insert(logical_id);
         if self.session_ids.len() > self.limit {
             self.session_ids.pop_last();
         }

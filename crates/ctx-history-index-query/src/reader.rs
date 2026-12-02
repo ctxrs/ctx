@@ -49,6 +49,8 @@ pub struct VerifiedIndex {
     manifest: VerifiedManifestState,
     pub(crate) generation_id: String,
     pub(crate) semantic_eligibility_postings: OnceLock<crate::SemanticEligibilityPostings>,
+    pub(crate) logical_sessions: OnceLock<crate::execution::LogicalSessions>,
+    pub(crate) archive_logical_sessions: crate::ArchiveLogicalSessions,
     _reader_leases: Option<ReaderLeaseBundle>,
     lazy_manifest: bool,
 }
@@ -421,6 +423,8 @@ impl VerifiedIndex {
             manifest: VerifiedManifestState::Loaded(manifest),
             generation_id,
             semantic_eligibility_postings: OnceLock::new(),
+            logical_sessions: OnceLock::new(),
+            archive_logical_sessions: Default::default(),
             _reader_leases: None,
             lazy_manifest: false,
         })
@@ -583,6 +587,7 @@ impl VerifiedIndex {
             semantic_eligibility_postings,
             _reader_leases,
             lazy_manifest,
+            ..
         } = self;
         let (peer, target) = match _reader_leases {
             Some(ReaderLeaseBundle { target, peer }) => (peer, Some(target)),
@@ -777,6 +782,8 @@ impl VerifiedIndex {
                 manifest: loaded.state,
                 generation_id: loaded.generation_id,
                 semantic_eligibility_postings: OnceLock::new(),
+                logical_sessions: OnceLock::new(),
+                archive_logical_sessions: Default::default(),
                 _reader_leases: None,
                 lazy_manifest,
             },
@@ -795,6 +802,8 @@ impl VerifiedIndex {
             manifest: VerifiedManifestState::Loaded(manifest),
             generation_id,
             semantic_eligibility_postings: OnceLock::new(),
+            logical_sessions: OnceLock::new(),
+            archive_logical_sessions: Default::default(),
             _reader_leases: None,
             lazy_manifest: false,
         }
@@ -817,7 +826,7 @@ impl VerifiedIndex {
             generation_id,
             semantic_eligibility_postings,
             _reader_leases,
-            lazy_manifest: _,
+            ..
         } = self;
         let (peer_lease, target_lease) = match _reader_leases {
             Some(ReaderLeaseBundle { target, peer }) => (peer, Some(target)),

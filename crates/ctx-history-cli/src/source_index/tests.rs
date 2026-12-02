@@ -111,6 +111,7 @@ fn generation_with_retained_peer(
             target: ctx_history_read_application::GenerationReadTarget::Active,
             retained_peer: ctx_history_read_application::RetainedPeerRead::IfAvailable,
         },
+        None,
     )
 }
 

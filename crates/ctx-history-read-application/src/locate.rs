@@ -1,6 +1,8 @@
 use anyhow::{anyhow, Result};
 use ctx_history_core::{CaptureProvider, SourceKey};
-use ctx_history_index_query::{CoreEventRecord, EventRecord, SessionRecord};
+use ctx_history_index_query::{
+    CoreEventRecord, EventRecord, SessionRecord, DEFAULT_CORE_EVENT_PAGE_BUDGET,
+};
 use serde_json::{json, Value};
 
 use crate::event_read_model::EventReadView;
@@ -40,8 +42,9 @@ impl PinnedHistoryQuery<'_> {
     pub(crate) fn locate(&self, request: &LocateRequest) -> Result<LocateResult> {
         match request {
             LocateRequest::Event { selector } => {
-                resolve_core_event_with_refs(&self.references, selector)
-                    .map(|event| LocateResult::Event(Box::new(event)))
+                let mut event = resolve_core_event_with_refs(&self.references, selector)?;
+                self.index.project_logical_event_session(&mut event.event)?;
+                Ok(LocateResult::Event(Box::new(event)))
             }
             LocateRequest::Session {
                 selector,
@@ -60,7 +63,13 @@ impl PinnedHistoryQuery<'_> {
                 )?;
                 let first_event = self
                     .index
-                    .events_for_session(session.session_id.as_uuid())?
+                    .logical_session_event_page(
+                        session.session_id.as_uuid(),
+                        None,
+                        1,
+                        DEFAULT_CORE_EVENT_PAGE_BUDGET,
+                    )?
+                    .items
                     .into_iter()
                     .next()
                     .ok_or_else(|| {
@@ -71,7 +80,7 @@ impl PinnedHistoryQuery<'_> {
                     })?;
                 Ok(LocateResult::Session {
                     session: Box::new(session),
-                    first_event: Box::new(first_event),
+                    first_event: Box::new(first_event.event),
                 })
             }
         }

@@ -1,5 +1,7 @@
 use super::*;
 
+mod logical_page;
+
 impl VerifiedIndex {
     pub fn events_for_session(&self, session_id: Uuid) -> Result<Vec<EventRecord>> {
         let fields = fields_from_schema(self.searcher.schema())?;
@@ -218,6 +220,7 @@ impl VerifiedIndex {
             encoded_core_bytes,
             content_bytes,
             next_cursor,
+            item_cursors: Vec::new(),
             terminal,
         })
     }

@@ -75,11 +75,15 @@ pub(super) fn excluded_active_session_tree(
     let [active_session] = sessions.as_slice() else {
         return None;
     };
+    let members = index
+        .logical_session_members(active_session.session_id.as_uuid())
+        .ok()?;
+    let preferred = *members.first()?;
     let active_claims = index
-        .session_grouping_claims_by_id(active_session.session_id.as_uuid())
+        .session_grouping_claims_by_id(preferred)
         .ok()
         .flatten()?;
-    if active_claims.session_id != active_session.session_id {
+    if active_claims.session_id.as_uuid() != preferred {
         return None;
     }
     let ancestries = [SessionAncestry::from(&active_claims)];
@@ -102,7 +106,13 @@ pub(super) fn excluded_active_session_tree(
                 .collect())
         },
     )?;
-    Some(ExcludedSessionTree { session_ids })
+    let mut expanded = BTreeSet::new();
+    for id in session_ids {
+        expanded.extend(index.logical_session_members(id).ok()?);
+    }
+    Some(ExcludedSessionTree {
+        session_ids: expanded.into_iter().collect(),
+    })
 }
 
 pub(super) fn proven_active_session_tree_ids<F, G>(

@@ -146,7 +146,7 @@ fn named_v1_source_session_and_event_keep_released_identity_bytes() {
         CODEX_SESSION_SOURCE_FORMAT,
         CODEX_SOURCE_SCHEMA_VARIANT,
         1,
-        CODEX_SOURCE_ANCHOR_NAMESPACE,
+        ctx_history_core::codex_session::CODEX_ROLLOUT_ANCHOR,
         released_key,
     )
     .unwrap();

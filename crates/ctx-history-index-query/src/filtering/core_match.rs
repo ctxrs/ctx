@@ -18,9 +18,10 @@ impl CompiledSearchFilter {
                     .iter()
                     .any(|candidate| candidate == &source_token(&event.source))
             })
-            || filters
-                .session_id
-                .is_some_and(|expected| event.session_id.as_uuid() != expected)
+            || (filters.selected_session_ids().next().is_some()
+                && !filters
+                    .selected_session_ids()
+                    .any(|id| id == event.session_id.as_uuid()))
             || filters
                 .excluded_session_ids
                 .iter()

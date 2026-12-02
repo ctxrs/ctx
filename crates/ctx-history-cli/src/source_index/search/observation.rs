@@ -96,6 +96,7 @@ pub(super) fn search_existing_generation_with_port<P: HistorySemanticPort>(
         generation_read(
             index.take().expect("generation port is invoked once"),
             request,
+            Some(data_root),
         )
     };
     let result = ctx_history_read_application::execute_search_observed(

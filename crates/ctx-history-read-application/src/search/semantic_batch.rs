@@ -195,6 +195,7 @@ fn finish_prepared_semantic_search(
         dense_search(request),
         DiversificationCompleteness::BackendUnknown,
         |coordinates| index.session_grouping_claims_for_search(coordinates),
+        Some(index),
     )?;
     Ok(SearchCollection {
         semantic_presentations: Vec::new(),
