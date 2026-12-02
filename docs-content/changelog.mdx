@@ -10,7 +10,7 @@ See [Blame](/blame) and [Install](/getting-started/install) for current use.
 
 ## 2.6.0
 
-Released: 2026-12-01
+Released: 2026-12-02
 
 ### Added
 
@@ -20,18 +20,22 @@ Released: 2026-12-01
 
 ### Improved
 
+- Warm hybrid and semantic searches run substantially faster with lower memory usage and identical results by loading only active vector segments, caching pinned generations in memory, using candidate-proportional selective scanning for filtered queries, and routing warm CLI searches through the running daemon without changing the on-disk index format.
 - Live Claude JSONL transcripts resume incrementally from the certified appended-byte frontier instead of re-reading entire files, and Claude `projects` directories are accepted directly as configured roots with safe relocated symlink handling.
 - Search semantic projection opens fast-field columns once per segment, semantic manifest checks compare source snapshots against a base segment set, and compressed first-record history probes reuse exact admission state.
 - Scoped SDK package release gate inputs keep SDK verification bounded to relevant package changes.
 
 ### Fixed
 
-- Background daemon watcher recovery handles pathless watch overflow rescans, bounds watcher retry backoff across concurrent watch events, clears transient failure state after a subsequent refresh succeeds, disarms signal shutdown deadlines cleanly, rolls back failed mode switches, and restores persistent MCP daemon self-healing only for initialized history roots.
-- Live Hermes and OpenCode SQLite databases treat busy or locked states as retryable during capture and refresh, retain pinned snapshot locks across WAL checkpoints and 0-byte WAL header probes, and keep incremental demand on SQLite watch events.
-- Pi keeps session identities unique across duplicated session files, authenticates covered transcript copies, and classifies primary and subagent scopes.
+- Background semantic re-embedding now bounds work per turn and yields cleanly to Core refreshes so newly written history becomes searchable promptly during large backfills, while `ctx status` reports catch-up progress accurately.
+- Actively appended JSONL sessions and sibling sidecar or temporary file churn (such as Claude `sessions-index.json` updates) no longer abort provider imports across Claude, Pi/OMP, and Codex, while preserving strict prefix authentication, staged deletion fencing, and symlink safety.
+- OpenCode imports now follow the v1-to-v2 migration completion state cleanly (preventing deleted or reverted v2 sessions from resurrecting legacy v1 rows), preserve existing session and event identities across migration and v2.5.0 upgrades, and hydrate `session_part` rows with bounded memory and V2 `shell` and assistant prose indexing.
+- Background daemon watcher recovery handles pathless watch overflow rescans, preserves degraded watch receipts across wakes and live `auto`-to-`scheduled` mode switches, clears transient failure states without latching on paused routes, isolates shutdown cancellation from retry telemetry, handles Windows lock contention cleanly during daemon quiescence, rolls back failed mode switches, and restores persistent MCP daemon self-healing only for initialized history roots.
+- Live Hermes and OpenCode SQLite databases treat busy or locked states as retryable during capture and refresh, open 0-byte SQLite files through a read-only Unix VFS that never unlinks sibling WAL or SHM files, retain pinned snapshot locks across WAL checkpoints and absent WAL/SHM revalidation, handle clock rollbacks in route scheduling, and keep incremental demand on SQLite watch events.
+- Pi keeps session identities unique across duplicated session files, claims legacy unqualified v2.5.0 anchors on upgrade, authenticates covered transcript copies, and classifies primary and subagent scopes.
 - Windows background logon tasks no longer open a visible terminal window, using an embedded signed task launcher in the release binary.
-- Preserved Codex quarantine diagnostics during discovery and hardened cross-platform relocated path and symlink validation.
-- Updated `cookie`, `url`, and `form_urlencoded` dependencies to versions that address the release scan's security advisories.
+- Preserved Codex quarantine diagnostics during discovery and hardened cross-platform relocated path, symlink loop, and compressed `.jsonl.zst` probe validation.
+- Updated `cookie`, `url`, `form_urlencoded`, and `ws` dependencies to versions that address the release scan's security advisories.
 
 ## 2.5.0
 
