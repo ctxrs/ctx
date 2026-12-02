@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::analytics::{count_bucket, StatusTelemetry};
 use crate::local_usage;
-use crate::output::print_json;
+use crate::output::{compact_json, print_json};
 use crate::semantic::source_epoch_status_report;
 use crate::ui::Ui;
 use crate::unified_health::UnifiedHealth;
@@ -62,11 +62,11 @@ pub(crate) fn status_read_model_authorized_with_components(
         object.remove("catalog");
         object.insert(
             "indexing".to_owned(),
-            json!({
+            compact_json(json!({
                 "mode": config.indexing.mode.as_str(),
                 "interval_minutes": config.indexing.interval_minutes,
                 "effective_interval_minutes": config.indexing.scheduled_interval().map(|duration| duration.as_secs() / 60),
-            }),
+            })),
         );
         object.insert("upgrade".to_owned(), upgrade);
         object.insert(
@@ -207,6 +207,10 @@ mod tests {
         let status = status_read_model(&data_root, &config).unwrap();
         assert_eq!(status.report["lexical"]["status"], "ready");
         assert_eq!(status.report["indexing"]["mode"], "auto");
+        assert!(status.report["indexing"].get("interval_minutes").is_none());
+        assert!(status.report["indexing"]
+            .get("effective_interval_minutes")
+            .is_none());
         assert_eq!(status.report["lexical"]["generation_id"], generation_id);
         assert!(status.report.get("catalog").is_none());
         let size = &status.report["lexical"]["storage"];
