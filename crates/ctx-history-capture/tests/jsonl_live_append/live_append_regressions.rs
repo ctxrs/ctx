@@ -953,3 +953,264 @@ fn unobserved_quarantined_leaf_unlink_fails_closed_in_frozen_mode() {
         );
     }
 }
+
+/// Finding #1a (round 2): a `0`-byte non-canonical Codex rollout present at
+/// opening discovery has only a provisional filename-stem source key. It must
+/// still allow normal refreshes with no deletions, fail closed when deletions
+/// are staged (both when it remains `0` bytes and when it receives the deleted
+/// session's `session_meta` mid-capture), and fail closed when it receives an
+/// active peer's `session_meta` mid-capture.
+#[test]
+fn codex_zero_byte_opening_rollout_fences_staged_deletion_and_mid_capture_alias() {
+    // 1. Normal refresh without deletions succeeds when a 0-byte non-canonical
+    // rollout is present at opening and stays 0 bytes.
+    {
+        let temp = crate::test_support_paths::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let index = temp.path().join("index");
+        let peer_id = "019fa300-0000-7000-8000-000000000001";
+        let peer = root.join(format!(
+            "2026/08/18/rollout-2026-08-18T00-00-00-{peer_id}.jsonl"
+        ));
+        let zero = root.join("2026/08/18/provisional-empty.jsonl");
+        write_jsonl(
+            &peer,
+            &[codex_session_meta(peer_id), codex_message("peer 1")],
+        );
+        fs::write(&zero, b"").unwrap();
+        let registry = registry_for(CaptureProvider::Codex, CODEX_TREE_SOURCE_FORMAT, &root);
+        let receipt = refresh(&index, &registry, true).unwrap();
+        assert!(receipt.failed_routes.is_empty(), "{receipt:?}");
+        assert_eq!(
+            indexed_bodies(&index, CaptureProvider::Codex, peer_id),
+            vec!["peer 1"]
+        );
+    }
+
+    // 2. Staged deletion with a 0-byte opening non-canonical rollout must fail
+    // closed both if it stays 0 bytes and if it receives the deleted session's
+    // `session_meta` mid-capture.
+    for write_deleted_meta in [false, true] {
+        let temp = crate::test_support_paths::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let index = temp.path().join("index");
+        let missing_id = "019fa300-0000-7000-8000-000000000002";
+        let peer_id = "019fa300-0000-7000-8000-000000000003";
+        let missing = root.join(format!(
+            "2026/08/18/rollout-2026-08-18T00-00-00-{missing_id}.jsonl"
+        ));
+        let peer = root.join(format!(
+            "2026/08/18/rollout-2026-08-18T00-01-00-{peer_id}.jsonl"
+        ));
+        write_jsonl(
+            &missing,
+            &[codex_session_meta(missing_id), codex_message("missing old")],
+        );
+        write_jsonl(
+            &peer,
+            &[codex_session_meta(peer_id), codex_message("peer old")],
+        );
+        let registry = registry_for(CaptureProvider::Codex, CODEX_TREE_SOURCE_FORMAT, &root);
+        let base = refresh(&index, &registry, true)
+            .unwrap()
+            .commit
+            .generation_id;
+
+        fs::remove_file(&missing).unwrap();
+        append_jsonl(&peer, &codex_message("peer new"));
+        let zero = root.join("2026/08/18/provisional-empty.jsonl");
+        fs::write(&zero, b"").unwrap();
+
+        let zero_clone = zero.clone();
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_clone = Arc::clone(&fired);
+        set_before_jsonl_terminal_physical_revalidation_hook(root.clone(), move || {
+            fired_clone.store(true, Ordering::SeqCst);
+            if write_deleted_meta {
+                append_jsonl(&zero_clone, &codex_session_meta(missing_id));
+                append_jsonl(&zero_clone, &codex_message("resurrected body"));
+            }
+        });
+
+        let result = refresh(&index, &registry, true);
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "write_deleted_meta={write_deleted_meta}: hook did not fire"
+        );
+        assert_safe_source_changed_failure(
+            result,
+            &index,
+            Some(&base),
+            &format!("Codex 0-byte opening rollout staged deletion write_deleted_meta={write_deleted_meta}"),
+        );
+        assert_eq!(
+            indexed_bodies(&index, CaptureProvider::Codex, missing_id),
+            vec!["missing old"]
+        );
+    }
+
+    // 3. No deletions: a 0-byte opening non-canonical rollout receiving an
+    // active peer's `session_meta` mid-capture must fail closed as an alias.
+    {
+        let temp = crate::test_support_paths::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let index = temp.path().join("index");
+        let peer_id = "019fa300-0000-7000-8000-000000000004";
+        let peer = root.join(format!(
+            "2026/08/18/rollout-2026-08-18T00-00-00-{peer_id}.jsonl"
+        ));
+        let zero = root.join("2026/08/18/provisional-empty.jsonl");
+        write_jsonl(
+            &peer,
+            &[codex_session_meta(peer_id), codex_message("peer old")],
+        );
+        fs::write(&zero, b"").unwrap();
+        let registry = registry_for(CaptureProvider::Codex, CODEX_TREE_SOURCE_FORMAT, &root);
+        let base = refresh(&index, &registry, true)
+            .unwrap()
+            .commit
+            .generation_id;
+
+        append_jsonl(&peer, &codex_message("peer new"));
+        let zero_clone = zero.clone();
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_clone = Arc::clone(&fired);
+        set_before_jsonl_terminal_physical_revalidation_hook(root.clone(), move || {
+            fired_clone.store(true, Ordering::SeqCst);
+            append_jsonl(&zero_clone, &codex_session_meta(peer_id));
+            append_jsonl(&zero_clone, &codex_message("diverging alias body"));
+        });
+
+        let result = refresh(&index, &registry, true);
+        assert!(fired.load(Ordering::SeqCst), "hook did not fire");
+        assert_safe_source_changed_failure(
+            result,
+            &index,
+            Some(&base),
+            "Codex 0-byte opening rollout mid-capture alias",
+        );
+    }
+}
+
+/// Finding #1b (round 2): an opening `Pending` incomplete-header leaf in Codex
+/// that finishes writing its header mid-capture with an already-claimed session
+/// identity must fail closed in both cold and warm/partial publication.
+#[test]
+fn codex_opening_pending_leaf_completing_into_claimed_alias_fails_closed() {
+    for warm in [false, true] {
+        let temp = crate::test_support_paths::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let index = temp.path().join("index");
+        let peer_id = "019fa300-0000-7000-8000-000000000005";
+        let peer = root.join(format!(
+            "2026/08/18/rollout-2026-08-18T00-00-00-{peer_id}.jsonl"
+        ));
+        write_jsonl(
+            &peer,
+            &[codex_session_meta(peer_id), codex_message("peer 1")],
+        );
+        let registry = registry_for(CaptureProvider::Codex, CODEX_TREE_SOURCE_FORMAT, &root);
+        let base = if warm {
+            let cold = refresh(&index, &registry, true).unwrap();
+            assert!(cold.failed_routes.is_empty(), "{cold:?}");
+            Some(cold.commit.generation_id)
+        } else {
+            None
+        };
+
+        let pending = root.join("2026/08/18/provisional-pending.jsonl");
+        let full_header = serde_json::to_vec(&codex_session_meta(peer_id)).unwrap();
+        let split = full_header.len() / 2;
+        fs::write(&pending, &full_header[..split]).unwrap();
+        if warm {
+            append_jsonl(&peer, &codex_message("peer 2"));
+        }
+
+        let pending_clone = pending.clone();
+        let remainder = full_header[split..].to_vec();
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_clone = Arc::clone(&fired);
+        set_before_jsonl_terminal_physical_revalidation_hook(root.clone(), move || {
+            fired_clone.store(true, Ordering::SeqCst);
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(&pending_clone)
+                .unwrap();
+            file.write_all(&remainder).unwrap();
+            file.write_all(b"\n").unwrap();
+            file.flush().unwrap();
+            append_jsonl(&pending_clone, &codex_message("diverging pending alias"));
+        });
+
+        let result = refresh(&index, &registry, true);
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "warm={warm}: hook did not fire"
+        );
+        assert_safe_source_changed_failure(
+            result,
+            &index,
+            base.as_deref(),
+            &format!("Codex opening Pending leaf completing into alias warm={warm}"),
+        );
+    }
+}
+
+/// Finding #1b (round 2): an opening `Pending` incomplete-header leaf in Pi
+/// that finishes writing its header mid-capture with an already-claimed session
+/// identity must fail closed in both cold and warm/partial publication.
+#[test]
+fn pi_opening_pending_leaf_completing_into_claimed_alias_fails_closed() {
+    for warm in [false, true] {
+        let temp = crate::test_support_paths::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let index = temp.path().join("index");
+        let peer_id = "pi-claimed-peer";
+        let peer = root.join("proj-a/peer.jsonl");
+        write_jsonl(&peer, &[pi_header(peer_id), pi_message("p1", "peer 1")]);
+        let registry = registry_for(CaptureProvider::Pi, PI_SOURCE_FORMAT, &root);
+        let base = if warm {
+            let cold = refresh(&index, &registry, false).unwrap();
+            assert!(cold.failed_routes.is_empty(), "{cold:?}");
+            Some(cold.commit.generation_id)
+        } else {
+            None
+        };
+
+        let pending = root.join("proj-a/pending-alias.jsonl");
+        let full_header = serde_json::to_vec(&pi_header(peer_id)).unwrap();
+        let split = full_header.len() / 2;
+        fs::write(&pending, &full_header[..split]).unwrap();
+        if warm {
+            append_jsonl(&peer, &pi_message("p2", "peer 2"));
+        }
+
+        let pending_clone = pending.clone();
+        let remainder = full_header[split..].to_vec();
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_clone = Arc::clone(&fired);
+        set_before_jsonl_terminal_physical_revalidation_hook(root.clone(), move || {
+            fired_clone.store(true, Ordering::SeqCst);
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(&pending_clone)
+                .unwrap();
+            file.write_all(&remainder).unwrap();
+            file.write_all(b"\n").unwrap();
+            file.flush().unwrap();
+            append_jsonl(&pending_clone, &pi_message("a1", "diverging pending alias"));
+        });
+
+        let result = refresh(&index, &registry, false);
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "warm={warm}: hook did not fire"
+        );
+        assert_safe_source_changed_failure(
+            result,
+            &index,
+            base.as_deref(),
+            &format!("Pi opening Pending leaf completing into alias warm={warm}"),
+        );
+    }
+}

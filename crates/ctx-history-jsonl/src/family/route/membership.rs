@@ -18,6 +18,7 @@ pub struct JsonlFamilyMembershipObservation<E: JsonlFamilyError> {
     routes: BTreeMap<PathBuf, JsonlFamilyMembershipRoute<E>>,
     source_hints: HashMap<PathBuf, SourceKey>,
     ignored_non_candidate_routes: BTreeSet<PathBuf>,
+    unidentified_routes: BTreeSet<PathBuf>,
     unobserved_routes: BTreeSet<PathBuf>,
 }
 
@@ -38,6 +39,7 @@ impl<E: JsonlFamilyError> JsonlFamilyMembershipObservation<E> {
                     routes: BTreeMap::new(),
                     source_hints: HashMap::new(),
                     ignored_non_candidate_routes: BTreeSet::new(),
+                    unidentified_routes: BTreeSet::new(),
                     unobserved_routes: BTreeSet::new(),
                 }),
                 Ok(_) => Err(E::source_changed()),
@@ -254,6 +256,7 @@ impl<E: JsonlFamilyError> JsonlFamilyMembershipObservation<E> {
             routes,
             source_hints,
             ignored_non_candidate_routes: BTreeSet::new(),
+            unidentified_routes: BTreeSet::new(),
             unobserved_routes,
         })
     }
@@ -273,9 +276,26 @@ impl<E: JsonlFamilyError> JsonlFamilyMembershipObservation<E> {
             })
     }
 
+    /// Clears a provisional opening source hint (for example a filename-stem
+    /// fallback bound to a `0`-byte or incomplete-header rollout) so terminal
+    /// membership re-probes the route as unbound.
+    pub fn clear_provisional_source_hint(&mut self, path: &Path) {
+        self.source_hints.remove(path);
+    }
+
+    /// Records an observed opening route whose logical session identity is
+    /// still unknown at terminal fencing, so staged deletions fail closed while
+    /// normal refreshes without deletions still proceed.
+    pub fn mark_unidentified_route(&mut self, path: &Path) {
+        if self.routes.contains_key(path) && !self.source_hints.contains_key(path) {
+            self.unidentified_routes.insert(path.to_path_buf());
+        }
+    }
+
     pub fn bind_source_hint(&mut self, path: PathBuf, source: SourceKey) {
         if self.routes.contains_key(&path) {
             self.ignored_non_candidate_routes.remove(&path);
+            self.unidentified_routes.remove(&path);
             self.source_hints.insert(path, source);
         }
     }
@@ -285,6 +305,7 @@ impl<E: JsonlFamilyError> JsonlFamilyMembershipObservation<E> {
     /// session hierarchy), so it does not fail closed when deletions are staged.
     pub fn ignore_non_candidate_route(&mut self, path: &Path) {
         if self.routes.contains_key(path) && !self.source_hints.contains_key(path) {
+            self.unidentified_routes.remove(path);
             self.ignored_non_candidate_routes.insert(path.to_path_buf());
         }
     }
@@ -324,7 +345,11 @@ impl<E: JsonlFamilyError> JsonlFamilyMembershipObservation<E> {
                             && !current.source_hints.contains_key(path)
                             && !current.ignored_non_candidate_routes.contains(path)
                     });
-                    if has_unidentified_addition {
+                    let has_unidentified_route = current
+                        .unidentified_routes
+                        .iter()
+                        .any(|path| current.routes.contains_key(path));
+                    if has_unidentified_addition || has_unidentified_route {
                         return false;
                     }
                 }
@@ -356,6 +381,7 @@ impl<E: JsonlFamilyError> Clone for JsonlFamilyMembershipObservation<E> {
             routes: self.routes.clone(),
             source_hints: self.source_hints.clone(),
             ignored_non_candidate_routes: self.ignored_non_candidate_routes.clone(),
+            unidentified_routes: self.unidentified_routes.clone(),
             unobserved_routes: self.unobserved_routes.clone(),
         }
     }

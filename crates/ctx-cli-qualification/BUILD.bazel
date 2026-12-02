@@ -40,6 +40,8 @@ ctx_cli_contract_test(
 ctx_cli_contract_test(
     name = "live_append_tests",
     src = "tests/live_append.rs",
+    # Each case spawns a finite daemon worker; avoid concurrent daemon startup starvation.
+    extra_env = {"RUST_TEST_THREADS": "1"},
     test_support = [
         "base",
         "fixtures",

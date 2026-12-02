@@ -33,7 +33,8 @@ impl<E: JsonlFamilyError> JsonlReader<E> {
         let reopened = observe_metadata::<E>(identity.source_path(), &file, &file.metadata()?)?;
         if reopened != current_observation
             && !(((frozen_observation.is_some()
-                && reopened.length() > current_observation.length())
+                && (reopened.length() > current_observation.length()
+                    || (!direct_append && reopened.length() == current_observation.length())))
                 || (mutable_first_record.is_some()
                     && reopened.length() >= current_observation.length()))
                 && current_observation.admits_frozen_prefix_in(&reopened))

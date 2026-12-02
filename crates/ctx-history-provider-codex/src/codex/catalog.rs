@@ -214,8 +214,18 @@ fn read_codex_session_meta(
             ctx_history_jsonl::MAX_STANDARD_ZSTD_COMPRESSED_BYTES,
         )));
     }
+    if opened.file().metadata()?.len() < compressed_length {
+        return Err(CaptureError::SourceChangedDuringCapture);
+    }
     let mut decoder =
         zstd::stream::read::Decoder::new(file.take(compressed_length)).map_err(|error| {
+            if opened
+                .file()
+                .metadata()
+                .is_ok_and(|metadata| metadata.len() < compressed_length)
+            {
+                return CaptureError::SourceChangedDuringCapture;
+            }
             CaptureError::InvalidPayload(format!(
                 "invalid Codex compressed catalog source header: {error}"
             ))
@@ -228,7 +238,8 @@ fn read_codex_session_meta(
         .map_err(|error| match error {
             // Zstandard reports malformed/truncated frames through io::Error.
             // Preserve real filesystem errors instead of quarantining a
-            // resource failure as corrupt input.
+            // resource failure as corrupt input, and treat mid-probe
+            // truncation below `compressed_length` as retryable churn.
             CaptureError::Io(error)
                 if error.raw_os_error().is_none()
                     && matches!(
@@ -238,6 +249,13 @@ fn read_codex_session_meta(
                             | std::io::ErrorKind::UnexpectedEof
                     ) =>
             {
+                if opened
+                    .file()
+                    .metadata()
+                    .is_ok_and(|metadata| metadata.len() < compressed_length)
+                {
+                    return CaptureError::SourceChangedDuringCapture;
+                }
                 CaptureError::InvalidPayload(format!(
                     "corrupt or truncated Codex compressed catalog source: {error}"
                 ))
@@ -864,6 +882,53 @@ mod tests {
         assert_eq!(
             cataloged.external_session_id.as_deref(),
             Some("019fb000-0000-7000-8000-00000000009a")
+        );
+    }
+
+    #[test]
+    fn zstd_session_meta_probe_truncation_reports_source_changed() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rollout-truncated.jsonl.zst");
+        let payload = format!(
+            "{}\n",
+            json!({
+                "timestamp": "2026-08-18T01:00:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": "019fb000-0000-7000-8000-00000000009b",
+                    "timestamp": "2026-08-18T01:00:00Z"
+                }
+            })
+        );
+        let compressed = zstd::stream::encode_all(payload.as_bytes(), 1).unwrap();
+        let full_len = compressed.len() as u64;
+        std::fs::write(&path, &compressed).unwrap();
+        let opened = open_provider_source_file(&path).unwrap();
+
+        // Truncate the open `.jsonl.zst` below the previously observed length
+        // before probing: must surface as retryable `SourceChangedDuringCapture`,
+        // never `InvalidPayload`.
+        let truncated_len = (full_len / 2).max(1);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(truncated_len)
+            .unwrap();
+        let error = probe_codex_native_session_id(&path, &opened, full_len).unwrap_err();
+        assert!(
+            matches!(error, CaptureError::SourceChangedDuringCapture),
+            "expected SourceChangedDuringCapture on mid-probe zstd truncation, got: {error:?}"
+        );
+
+        // Truly corrupt bytes at the full observed length still fail InvalidPayload.
+        std::fs::write(&path, vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0xff, 0xff, 0xff]).unwrap();
+        let corrupt = open_provider_source_file(&path).unwrap();
+        let corrupt_len = corrupt.file().metadata().unwrap().len();
+        let error = probe_codex_native_session_id(&path, &corrupt, corrupt_len).unwrap_err();
+        assert!(
+            matches!(error, CaptureError::InvalidPayload(_)),
+            "expected InvalidPayload on corrupt zstd bytes, got: {error:?}"
         );
     }
 }

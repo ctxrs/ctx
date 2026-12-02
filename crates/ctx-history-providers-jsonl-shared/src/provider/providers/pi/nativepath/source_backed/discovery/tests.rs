@@ -164,7 +164,11 @@ fn terminal_membership_ignores_omp_changes_jsonl_churn_and_preserves_all_leaf_cl
         fs::canonicalize(&pending).unwrap(),
     ]);
     #[cfg(unix)]
-    expected_unbound.insert(std::path::absolute(&linked).unwrap());
+    expected_unbound.insert(
+        fs::canonicalize(linked.parent().unwrap())
+            .unwrap()
+            .join(linked.file_name().unwrap()),
+    );
 
     let initial_membership = observe_terminal_membership(&adapter, &sessions, &opening).unwrap();
     assert_eq!(unbound_paths(&initial_membership), expected_unbound);
@@ -406,5 +410,71 @@ fn divergent_repeated_identity_quarantines_its_members_and_keeps_peers() {
         assert!(leaf
             .source()
             .is_some_and(|source| source.exact_descriptor_eq(&repeated)));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_and_symlinked_leaves_under_symlinked_root_stay_within_authority() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let real_parent = temp.path().join("real-root");
+    let sessions = real_parent.join("sessions");
+    let project = sessions.join("-tmp-proj");
+    fs::create_dir_all(&project).unwrap();
+
+    let linked_parent = temp.path().join("linked-root");
+    std::os::unix::fs::symlink(&real_parent, &linked_parent).unwrap();
+    let aliased_sessions = linked_parent.join("sessions");
+
+    let peer = project.join("peer.jsonl");
+    fs::write(
+        &peer,
+        concat!(
+            r#"{"type":"session","version":3,"id":"01a01e7d-0000-7000-8000-0000000000a1","timestamp":"2026-11-16T00:00:00.000Z","cwd":"/tmp/proj"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let outside = temp.path().join("outside.jsonl");
+    fs::write(&outside, "{}\n").unwrap();
+    let symlink_leaf = project.join("symlink-leaf.jsonl");
+    std::os::unix::fs::symlink(&outside, &symlink_leaf).unwrap();
+
+    let unreadable = project.join("unreadable.jsonl");
+    fs::write(&unreadable, "{}\n").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    let can_read_chmod000 = fs::File::open(&unreadable).is_ok();
+    if can_read_chmod000 {
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_file(&unreadable);
+    }
+
+    let adapter = PiJsonlAdapter::<()>::default();
+    let opening = discover(&adapter, &aliased_sessions).unwrap();
+    assert_eq!(opening.accepted_len(), 1);
+    let expected_quarantined = if can_read_chmod000 { 1 } else { 2 };
+    assert_eq!(opening.quarantined_leaves().count(), expected_quarantined);
+
+    let canonical_project = fs::canonicalize(&project).unwrap();
+    let expected_symlink_path = canonical_project.join("symlink-leaf.jsonl");
+    assert!(
+        opening
+            .quarantined_leaves()
+            .any(|leaf| leaf.source_path() == expected_symlink_path),
+        "symlink leaf must stay under canonical authority without resolving its target"
+    );
+
+    let membership = observe_terminal_membership(&adapter, &aliased_sessions, &opening).unwrap();
+    let unbound: BTreeSet<PathBuf> = membership
+        .unbound_routes()
+        .map(|(path, _, _)| path.to_path_buf())
+        .collect();
+    assert!(unbound.contains(&expected_symlink_path));
+    if !can_read_chmod000 {
+        assert!(unbound.contains(&canonical_project.join("unreadable.jsonl")));
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
     }
 }

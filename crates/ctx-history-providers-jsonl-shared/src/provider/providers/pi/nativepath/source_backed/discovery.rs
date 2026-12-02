@@ -539,6 +539,17 @@ fn is_omp_title_slot_wire(bytes: &[u8; JsonlMutableFirstRecord::WIRE_BYTES]) -> 
         && JsonlMutableFirstRecord::OmpTitleSlotV1.validates_record(record)
 }
 
+/// Resolves directory symlinks above a refused or unreadable leaf without
+/// following the leaf entry itself, keeping paths aligned with
+/// `authority.named_path()` when `root` crosses a directory symlink.
+fn canonicalize_parent_preserving_leaf(path: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    match (absolute.parent(), absolute.file_name()) {
+        (Some(parent), Some(file_name)) => Ok(fs::canonicalize(parent)?.join(file_name)),
+        _ => Ok(absolute),
+    }
+}
+
 fn reject_unreadable_file(
     authority: &ProviderSourceRoot,
     path: &Path,
@@ -560,7 +571,7 @@ fn reject_unreadable_file(
         return Err(error);
     }
     // Do not canonicalize a refused symlink or traverse its target.
-    let path = std::path::absolute(path)?;
+    let path = canonicalize_parent_preserving_leaf(path)?;
     let relative_path = relative_to_authority(authority, &path)?;
     rejected_file(
         path,
@@ -631,27 +642,30 @@ pub(super) fn observe_terminal_membership<R>(
             if fs::symlink_metadata(path)?.is_dir() {
                 return Err(error);
             }
-            isolated.push(std::path::absolute(path)?);
+            isolated.push(canonicalize_parent_preserving_leaf(path)?);
             Ok(())
         },
     )?;
     selected.extend(isolated);
     let mut membership =
         JsonlFamilyMembershipObservation::observe_selected_paths(opening, selected)?;
-    let claimed = opening
+    let pending_paths = opening
+        .pending_leaves()
+        .map(|leaf| leaf.source_path().to_path_buf())
+        .collect::<BTreeSet<_>>();
+    for path in &pending_paths {
+        membership.clear_provisional_source_hint(path);
+    }
+    let mut claimed = opening
         .members()
         .iter()
+        .filter(|member| !pending_paths.contains(member.source_path()))
         .filter_map(|member| member.source())
         .map(SourceKey::exact_descriptor_digest)
         .collect::<HashSet<_>>();
     let skip_paths = opening
         .quarantined_leaves()
         .map(|leaf| leaf.source_path().to_path_buf())
-        .chain(
-            opening
-                .pending_leaves()
-                .map(|leaf| leaf.source_path().to_path_buf()),
-        )
         .chain(
             opening
                 .exact_dependencies()
@@ -662,7 +676,8 @@ pub(super) fn observe_terminal_membership<R>(
                     | JsonlFamilyTerminalProof::ExactFile { source_path, .. } => {
                         source_path.clone()
                     }
-                }),
+                })
+                .filter(|path| !pending_paths.contains(path)),
         )
         .collect::<BTreeSet<_>>();
     let candidates = membership
@@ -683,6 +698,9 @@ pub(super) fn observe_terminal_membership<R>(
                     || error.is_source_unavailable()
                     || matches!(&error, CaptureError::Io(source) if source.kind() == io::ErrorKind::PermissionDenied) =>
             {
+                if pending_paths.contains(&path) {
+                    membership.mark_unidentified_route(&path);
+                }
                 continue;
             }
             Err(error) => return Err(error),
@@ -705,10 +723,15 @@ pub(super) fn observe_terminal_membership<R>(
                 if claimed.contains(&source.exact_descriptor_digest()) {
                     return Err(CaptureError::SourceChangedDuringCapture);
                 }
+                claimed.insert(source.exact_descriptor_digest());
                 membership.bind_source_hint(path, source);
             }
             Ok(JsonlProbeOutcome::Incomplete | JsonlProbeOutcome::Missing)
-            | Err(CaptureError::InvalidPayload(_)) => {}
+            | Err(CaptureError::InvalidPayload(_)) => {
+                if pending_paths.contains(&path) {
+                    membership.mark_unidentified_route(&path);
+                }
+            }
             Err(error) => return Err(error),
         }
     }

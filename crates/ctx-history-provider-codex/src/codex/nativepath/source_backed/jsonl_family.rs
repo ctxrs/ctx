@@ -745,9 +745,24 @@ impl<B: ProviderRuntimeBinding> JsonlFamilyAdapter for CodexSessionJsonlFamilyAd
         if self.generation.is_session_tree() {
             let mut observation =
                 JsonlFamilyMembershipObservation::observe_frozen_authorities(opening)?;
-            let claimed = opening
+            let mut provisional_zero_byte_accepted =
+                std::collections::HashMap::<PathBuf, SourceKey>::new();
+            let mut provisional_pending_paths = BTreeSet::<PathBuf>::new();
+            for leaf in opening.accepted_leaves() {
+                if leaf.observation().length() == 0 {
+                    observation.clear_provisional_source_hint(leaf.source_path());
+                    provisional_zero_byte_accepted
+                        .insert(leaf.source_path().to_path_buf(), leaf.source().clone());
+                }
+            }
+            for leaf in opening.pending_leaves() {
+                observation.clear_provisional_source_hint(leaf.source_path());
+                provisional_pending_paths.insert(leaf.source_path().to_path_buf());
+            }
+            let mut claimed = opening
                 .members()
                 .iter()
+                .filter(|member| !provisional_pending_paths.contains(member.source_path()))
                 .filter_map(|member| member.source())
                 .map(SourceKey::exact_descriptor_digest)
                 .collect::<std::collections::HashSet<_>>();
@@ -791,10 +806,19 @@ impl<B: ProviderRuntimeBinding> JsonlFamilyAdapter for CodexSessionJsonlFamilyAd
                     let source_root_lineage = self.generation.source_root_lineage();
                     let source_key =
                         codex_source_key_for_path(source_root_lineage, &native_session_id, &path)?;
-                    if claimed.contains(&source_key.exact_descriptor_digest()) {
+                    if let Some(opening_source) = provisional_zero_byte_accepted.get(&path) {
+                        if !source_key.exact_descriptor_eq(opening_source) {
+                            return Err(CaptureError::SourceChangedDuringCapture);
+                        }
+                    } else if claimed.contains(&source_key.exact_descriptor_digest()) {
                         return Err(CaptureError::SourceChangedDuringCapture);
                     }
+                    claimed.insert(source_key.exact_descriptor_digest());
                     observation.bind_source_hint(path, source_key);
+                } else if provisional_zero_byte_accepted.contains_key(&path)
+                    || provisional_pending_paths.contains(&path)
+                {
+                    observation.mark_unidentified_route(&path);
                 }
             }
             Ok(observation)
