@@ -359,11 +359,15 @@ fn shape_same_source_with_roots(
     SearchResultWindow<RankedEventRef>,
     SearchDiversificationDecision,
 ) {
-    let (window, decision) =
-        shape_search_candidates_using(candidates, limit, false, completeness, |coordinates| {
-            same_source_grouping_claims(coordinates, roots)
-        })
-        .unwrap();
+    let (window, decision) = shape_search_candidates_using(
+        candidates,
+        limit,
+        false,
+        completeness,
+        |coordinates| same_source_grouping_claims(coordinates, roots),
+        None,
+    )
+    .unwrap();
     (window, decision)
 }
 
@@ -568,6 +572,7 @@ fn dense_event_results_remain_ungrouped_and_score_ordered() {
         true,
         DiversificationCompleteness::BackendUnknown,
         |_| unreachable!("dense search must not read grouping claims"),
+        None,
     )
     .unwrap();
 

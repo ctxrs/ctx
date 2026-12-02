@@ -502,7 +502,7 @@ where
 
 impl PinnedHistoryQuery<'_> {
     pub fn show_event(&self, request: &ShowEventRequest) -> Result<ShowEventResult> {
-        let selected = resolve_core_event_with_refs(&self.references, &request.selector)?;
+        let mut selected = resolve_core_event_with_refs(&self.references, &request.selector)?;
         let (before, after) = request
             .window
             .map(|window| (window, window))
@@ -520,11 +520,16 @@ impl PinnedHistoryQuery<'_> {
             .iter()
             .map(|coordinate| coordinate.event_id)
             .collect::<Vec<_>>();
-        let events = core_events_by_ids_with_budget(self.index, &event_ids, request.budget)?;
+        let mut events = core_events_by_ids_with_budget(self.index, &event_ids, request.budget)?;
         let copied_lineage = self.index.copied_event_lineage(
             selected.event_id.as_uuid(),
             SHOW_COPIED_EVENT_LINEAGE_POLICY,
         )?;
+        self.index
+            .project_logical_event_session(&mut selected.event)?;
+        for event in &mut events {
+            self.index.project_logical_event_session(&mut event.event)?;
+        }
         Ok(ShowEventResult {
             selected,
             events,
@@ -549,7 +554,7 @@ impl PinnedHistoryQuery<'_> {
         let mut has_more = false;
 
         'pages: loop {
-            let page = self.index.core_session_event_page_with_budget(
+            let page = self.index.logical_session_event_page(
                 session.session_id.as_uuid(),
                 cursor.as_ref(),
                 request.page_items,
@@ -557,17 +562,21 @@ impl PinnedHistoryQuery<'_> {
             )?;
             let terminal = page.terminal;
             let next_page_cursor = page.next_cursor;
-            for event in page.items {
-                for event in selector.push(event) {
+            let mut item_cursors = page.item_cursors.into_iter();
+            for mut event in page.items {
+                let cursor_after = item_cursors
+                    .next()
+                    .unwrap_or_else(|| cursor_after_event(self.index, &session, &event));
+                self.index.project_logical_event_session(&mut event.event)?;
+                for event in selector.push(ShowSessionEvent {
+                    event,
+                    cursor_after,
+                }) {
                     if selected.len() == request.limit {
                         has_more = true;
                         break 'pages;
                     }
-                    let cursor_after = cursor_after_event(self.index, &session, &event);
-                    selected.push(ShowSessionEvent {
-                        event,
-                        cursor_after,
-                    });
+                    selected.push(event);
                 }
             }
             if terminal {
@@ -575,11 +584,7 @@ impl PinnedHistoryQuery<'_> {
                     if selected.len() == request.limit {
                         has_more = true;
                     } else {
-                        let cursor_after = cursor_after_event(self.index, &session, &event);
-                        selected.push(ShowSessionEvent {
-                            event,
-                            cursor_after,
-                        });
+                        selected.push(event);
                     }
                 }
                 break;
@@ -637,7 +642,7 @@ fn cursor_after_event(
 
 struct SessionEventSelector {
     mode: SessionEventMode,
-    pending_assistant: Option<CoreEventRecord>,
+    pending_assistant: Option<ShowSessionEvent>,
 }
 
 impl SessionEventSelector {
@@ -648,12 +653,15 @@ impl SessionEventSelector {
         }
     }
 
-    fn push(&mut self, event: CoreEventRecord) -> Vec<CoreEventRecord> {
+    fn push(&mut self, event: ShowSessionEvent) -> Vec<ShowSessionEvent> {
         match self.mode {
             SessionEventMode::Log => vec![event],
             SessionEventMode::Full => {
-                if event.event_type == EventType::Message.as_str()
-                    && matches!(event.role.as_deref(), Some("user" | "assistant" | "system"))
+                if event.event.event_type == EventType::Message.as_str()
+                    && matches!(
+                        event.event.role.as_deref(),
+                        Some("user" | "assistant" | "system")
+                    )
                 {
                     vec![event]
                 } else {
@@ -661,10 +669,10 @@ impl SessionEventSelector {
                 }
             }
             SessionEventMode::Lite => {
-                if event.event_type != EventType::Message.as_str() {
+                if event.event.event_type != EventType::Message.as_str() {
                     return Vec::new();
                 }
-                match event.role.as_deref() {
+                match event.event.role.as_deref() {
                     Some("user") => {
                         let mut selected = Vec::with_capacity(2);
                         if let Some(assistant) = self.pending_assistant.take() {
@@ -683,7 +691,7 @@ impl SessionEventSelector {
         }
     }
 
-    fn finish(&mut self) -> Option<CoreEventRecord> {
+    fn finish(&mut self) -> Option<ShowSessionEvent> {
         self.pending_assistant.take()
     }
 }

@@ -30,7 +30,7 @@ pub use plan::{
     plan_export, plan_export_with_control, plan_export_with_pagination, ExportPlan,
     DEFAULT_PREVIEW_LIMIT, MAX_PREVIEW_LIMIT,
 };
-pub use provenance::source_identities;
+pub use provenance::{bind_local_source_identities, source_identities};
 pub use prune::{prune, PruneReceipt};
 #[cfg(test)]
 pub(crate) use prune::{PruneStage, PruneTestHookGuard};

@@ -9,13 +9,14 @@ use ctx_history_read_application::{
 pub(super) fn generation_read(
     mut index: VerifiedIndex,
     request: &GenerationReadRequest,
+    data_root: Option<&Path>,
 ) -> Result<GenerationRead> {
     let retained_peer = match request.retained_peer {
         RetainedPeerRead::Omit => None,
         RetainedPeerRead::IfAvailable => open_retained_peer(&mut index)?,
         RetainedPeerRead::Deferred => None,
     };
-    let provenance = crate::archive_provenance::load(&index)?;
+    let provenance = crate::archive_provenance::load_generation(&mut index, data_root)?;
     Ok(GenerationRead::new(index, retained_peer).with_archive_provenance(provenance))
 }
 
@@ -43,7 +44,7 @@ pub(crate) fn open_generation_read(
             }
         },
     };
-    generation_read(index, request)
+    generation_read(index, request, Some(data_root))
 }
 
 fn open_retained_peer(current: &mut VerifiedIndex) -> Result<Option<VerifiedIndex>> {

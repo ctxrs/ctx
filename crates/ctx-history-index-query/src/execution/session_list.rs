@@ -19,6 +19,30 @@ const MISSING_PROJECT: u8 = 0b010;
 const MISSING_BRANCH: u8 = 0b100;
 
 impl VerifiedIndex {
+    pub(super) fn physical_session_ids(&self, query: &dyn Query) -> Result<HashSet<Uuid>> {
+        Ok(self.searcher.search(query, &SessionIdSetCollector)?)
+    }
+
+    pub(super) fn session_anchors(
+        &self,
+        query: &dyn Query,
+        fields: Fields,
+    ) -> Result<Vec<EventRecord>> {
+        self.searcher
+            .search(
+                query,
+                &SessionActivityCollector {
+                    allowed_sessions: None,
+                    excluded_sessions: None,
+                },
+            )?
+            .into_values()
+            .map(|aggregate| {
+                stored_event_record(&self.searcher, aggregate.first_event.address, fields)
+            })
+            .collect()
+    }
+
     /// Lists indexed sessions from this pinned verified generation, ordered
     /// newest activity first.
     ///
@@ -49,10 +73,14 @@ impl VerifiedIndex {
 
         let fields = fields_from_schema(self.searcher.schema())?;
         validate_session_list_fast_fields(&self.searcher)?;
+        let logical = self.logical_sessions()?;
 
         let excluded_subagents = if filters.no_subagents {
             Some(Arc::new(
-                self.collect_subagent_session_ids(fields, provider)?,
+                self.collect_subagent_session_ids(fields, provider)?
+                    .into_iter()
+                    .flat_map(|id| logical.members(id))
+                    .collect(),
             ))
         } else {
             None
@@ -72,7 +100,12 @@ impl VerifiedIndex {
                     sessions: Vec::new(),
                 });
             }
-            Some(Arc::new(matches))
+            Some(Arc::new(
+                matches
+                    .into_iter()
+                    .flat_map(|id| logical.members(id))
+                    .collect(),
+            ))
         } else {
             None
         };
@@ -102,8 +135,23 @@ impl VerifiedIndex {
             });
         }
 
-        let truncated = aggregates.len() > limit;
-        let mut ranked = aggregates.into_iter().collect::<Vec<_>>();
+        let mut logical_aggregates: HashMap<Uuid, SessionFastAggregate> = HashMap::new();
+        for (&id, &aggregate) in &aggregates {
+            let id = logical.canonical(id);
+            match logical_aggregates.entry(id) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(aggregate);
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry
+                        .get_mut()
+                        .merge(aggregate)
+                        .map_err(|_| IndexError::CountOverflow)?;
+                }
+            }
+        }
+        let truncated = logical_aggregates.len() > limit;
+        let mut ranked = logical_aggregates.into_iter().collect::<Vec<_>>();
         if ranked.len() > limit {
             ranked.select_nth_unstable_by(limit, compare_ranked_sessions);
             ranked.truncate(limit);
@@ -116,7 +164,7 @@ impl VerifiedIndex {
         let whole_session_aggregates = if filters.since_unix_ms.is_some() {
             let winning_ids = ranked
                 .iter()
-                .map(|(session_id, _)| *session_id)
+                .flat_map(|(id, _)| logical.members(*id))
                 .collect::<Vec<_>>();
             Some(self.collect_whole_session_aggregates(fields, &winning_ids)?)
         } else {
@@ -125,16 +173,26 @@ impl VerifiedIndex {
 
         let mut hydrated = Vec::with_capacity(ranked.len());
         let mut coordinates = Vec::with_capacity(ranked.len());
-        for (session_id, filtered_aggregate) in ranked {
-            let aggregate = match whole_session_aggregates.as_ref() {
-                Some(map) => map
-                    .get(&session_id)
-                    .copied()
-                    .ok_or(IndexError::InvalidStoredDocumentField("session_id"))?,
-                None => filtered_aggregate,
-            };
-            let partial = self.hydrate_winning_session(session_id, aggregate, fields)?;
+        for (session_id, _) in ranked {
+            let aggregates = whole_session_aggregates.as_ref().unwrap_or(&aggregates);
+            let mut members = logical
+                .members(session_id)
+                .into_iter()
+                .filter_map(|id| aggregates.get(&id).map(|row| (id, *row)));
+            let (preferred, anchor) = members
+                .next()
+                .ok_or(IndexError::InvalidStoredDocumentField("session_id"))?;
+            let mut aggregate = anchor;
+            for (_, row) in members {
+                aggregate
+                    .merge(row)
+                    .map_err(|_| IndexError::CountOverflow)?;
+            }
+            let mut partial = self.hydrate_winning_session(preferred, anchor, fields)?;
             coordinates.push((partial.session_id, partial.source_owner));
+            partial.events = aggregate.events;
+            partial.started_at_unix_ms = aggregate.started_at_unix_ms;
+            partial.last_activity_at_unix_ms = aggregate.last_activity_at_unix_ms;
             hydrated.push(partial);
         }
 
@@ -166,13 +224,19 @@ impl VerifiedIndex {
             .into_iter()
             .zip(grouping_claims)
             .map(|(partial, claims)| SessionSummaryRecord {
-                session_id: partial.session_id,
+                session_id: logical.full_id(partial.session_id),
                 provider: partial.provider,
                 provider_key: partial.provider_key,
                 source_id: partial.source_id,
                 provider_session_id: partial.provider_session_id,
-                parent_session_id: claims.parent_session_id.or(partial.parent_session_id),
-                root_session_id: claims.root_session_id.or(partial.root_session_id),
+                parent_session_id: claims
+                    .parent_session_id
+                    .or(partial.parent_session_id)
+                    .map(|id| logical.full_id(id)),
+                root_session_id: claims
+                    .root_session_id
+                    .or(partial.root_session_id)
+                    .map(|id| logical.full_id(id)),
                 cwd: partial.facts.resolved_cwd(),
                 project: partial.facts.project,
                 branch: partial.facts.branch,

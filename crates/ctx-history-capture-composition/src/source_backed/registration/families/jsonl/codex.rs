@@ -167,13 +167,6 @@ pub(super) fn register_codex_explicit_session_route(
     registry.register(route);
     Ok(())
 }
-// SHA-256("ctx.codex.prompt-history.default-catalog-lineage.v0"). This is
-// catalog-route identity, not a digest of the user-specific source path.
-pub(in crate::source_backed) const CODEX_PROMPT_HISTORY_DEFAULT_CATALOG_LINEAGE_V0: [u8; 32] = [
-    0x2d, 0x2e, 0xb3, 0x41, 0xde, 0xe9, 0x7a, 0xd3, 0x15, 0xec, 0xfa, 0xb3, 0x33, 0x20, 0x7c, 0x44,
-    0x53, 0x18, 0xb9, 0x32, 0x1c, 0xc1, 0x6b, 0xf2, 0x2c, 0xdb, 0x09, 0x68, 0xe0, 0xf1, 0xf5, 0x0a,
-];
-
 /// Registers Codex's one default prompt-history catalog route while retaining
 /// the opened ordinary-file authority for scanning and revalidation. The
 /// selected path never participates in public source identity.
@@ -183,7 +176,9 @@ pub fn register_codex_prompt_history_source_backed_route(
     selection: SourceBackedRouteSelection,
 ) -> SourceBackedCoordinatorResult<()> {
     let catalog_lineage = match selection {
-        SourceBackedRouteSelection::Automatic => CODEX_PROMPT_HISTORY_DEFAULT_CATALOG_LINEAGE_V0,
+        SourceBackedRouteSelection::Automatic => {
+            ctx_history_core::codex_session::CODEX_DEFAULT_PROMPT_LINEAGE
+        }
         SourceBackedRouteSelection::ExplicitManual => {
             explicit_source_catalog_lineage(source.provider, "codex_history_jsonl", &source.path)
         }
@@ -213,8 +208,8 @@ pub(in crate::source_backed) fn register_configured_codex_prompt_history_source_
     source_root_lineage: Option<[u8; 32]>,
     route_role: &ProviderRouteRole,
 ) -> SourceBackedCoordinatorResult<()> {
-    let catalog_lineage =
-        source_root_lineage.unwrap_or(CODEX_PROMPT_HISTORY_DEFAULT_CATALOG_LINEAGE_V0);
+    let catalog_lineage = source_root_lineage
+        .unwrap_or(ctx_history_core::codex_session::CODEX_DEFAULT_PROMPT_LINEAGE);
     let input =
         CodexPromptHistorySourceBackedInputV0::explicit(source.path.clone(), catalog_lineage);
     let adapter = CodexPromptHistoryJsonlFamilyAdapterV0::<CaptureProviderRuntime>::new(input)

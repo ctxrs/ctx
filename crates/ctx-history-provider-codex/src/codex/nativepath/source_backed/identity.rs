@@ -2,6 +2,9 @@ use super::*;
 use crate::provider::source_backed::{
     family::jsonl::JsonlAppendOccurrenceState, BaseEventLookup as _,
 };
+use ctx_history_core::codex_session::{
+    codex_rollout_session_id, codex_rollout_source, CODEX_REVERT_ROLLOUT_ANCHOR,
+};
 use ctx_history_core::{EventRole, EventType};
 use std::sync::Arc;
 
@@ -226,15 +229,7 @@ pub(in crate::codex::nativepath) fn codex_source_key_in_root(
 ) -> CodexSourceBackedResultV0<SourceKey> {
     let scope =
         source_root_lineage.map_or(SourceAnchorScope::Unqualified, SourceAnchorScope::Lineage);
-    Ok(SourceKey::derive_provider_native_scoped(
-        CaptureProvider::Codex.as_str(),
-        CODEX_SESSION_SOURCE_FORMAT,
-        CODEX_SOURCE_SCHEMA_VARIANT,
-        1,
-        CODEX_SOURCE_ANCHOR_NAMESPACE,
-        TypedKey::utf8(native_session_id)?,
-        scope,
-    )?)
+    Ok(codex_rollout_source(scope, native_session_id)?)
 }
 
 pub(in crate::codex::nativepath) fn codex_source_key_for_path(
@@ -253,7 +248,7 @@ pub(in crate::codex::nativepath) fn codex_source_key_for_path(
         CODEX_SESSION_SOURCE_FORMAT,
         CODEX_SOURCE_SCHEMA_VARIANT,
         1,
-        "codex.rollout",
+        CODEX_REVERT_ROLLOUT_ANCHOR,
         TypedKey::composite(vec![
             TypedKey::utf8(native_session_id)?,
             TypedKey::utf8(rollout_id)?,
@@ -266,12 +261,7 @@ pub(in crate::codex::nativepath) fn codex_session_identity(
     source: &SourceKey,
     native_session_id: &str,
 ) -> CodexSourceBackedResultV0<StableEntityId> {
-    Ok(derive_native_session_id(
-        source,
-        CODEX_LOGICAL_SESSION_KIND,
-        CODEX_NATIVE_SESSION_NAMESPACE,
-        TypedKey::utf8(native_session_id)?,
-    )?)
+    Ok(codex_rollout_session_id(source, native_session_id)?)
 }
 
 pub(super) fn codex_event_identity(

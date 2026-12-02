@@ -68,7 +68,7 @@ impl SessionFastAggregate {
         Ok(())
     }
 
-    fn merge(&mut self, other: Self) -> std::result::Result<(), ()> {
+    pub(super) fn merge(&mut self, other: Self) -> std::result::Result<(), ()> {
         self.events = self.events.checked_add(other.events).ok_or(())?;
         self.started_at_unix_ms = min_timestamp(self.started_at_unix_ms, other.started_at_unix_ms);
         self.last_activity_at_unix_ms = max_timestamp(

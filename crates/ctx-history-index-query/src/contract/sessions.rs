@@ -49,3 +49,54 @@ pub struct SessionListPage {
     pub truncated: bool,
     pub sessions: Vec<SessionSummaryRecord>,
 }
+
+/// Exclusive deterministic position for one exact session in one generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEventCursor {
+    pub(crate) generation_id: String,
+    pub(crate) session_id: StableEntityId,
+    pub(crate) after: SessionEventCoordinate,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) member_positions: BTreeMap<Uuid, SessionEventCoordinate>,
+}
+
+impl SessionEventCursor {
+    pub fn new(
+        generation_id: impl Into<String>,
+        session_id: StableEntityId,
+        after: SessionEventCoordinate,
+    ) -> Self {
+        Self {
+            generation_id: generation_id.into(),
+            session_id,
+            after,
+            member_positions: BTreeMap::new(),
+        }
+    }
+
+    pub fn generation_id(&self) -> &str {
+        &self.generation_id
+    }
+
+    pub fn session_id(&self) -> StableEntityId {
+        self.session_id
+    }
+
+    pub fn after(&self) -> SessionEventCoordinate {
+        self.after
+    }
+}
+
+/// One deterministic bounded page of complete Core records for one session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreSessionEventPage {
+    pub generation_id: String,
+    pub session_id: StableEntityId,
+    pub items: Vec<CoreEventRecord>,
+    pub encoded_core_bytes: usize,
+    pub content_bytes: usize,
+    pub next_cursor: Option<SessionEventCursor>,
+    /// Per-event continuation for merged sessions. Exact physical pages omit it.
+    pub item_cursors: Vec<SessionEventCursor>,
+    pub terminal: bool,
+}

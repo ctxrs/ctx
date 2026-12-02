@@ -107,6 +107,7 @@ macro_rules! text_enum {
     };
 }
 
+pub mod codex_session;
 mod core_record;
 pub mod dtos;
 pub mod history_jsonl;
