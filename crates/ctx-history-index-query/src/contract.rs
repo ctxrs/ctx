@@ -479,11 +479,13 @@ impl SearchContentScope {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExcludedSessionTree {
     pub session_ids: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EventSearchFilters {
     /// Exact source-key terms resolved from the pinned generation. `None`
     /// means unrestricted; `Some([])` deliberately matches no events.

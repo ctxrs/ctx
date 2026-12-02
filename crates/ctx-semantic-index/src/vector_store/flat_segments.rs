@@ -858,7 +858,7 @@ impl FlatSegmentStore {
         manifest.segments.push(staged.descriptor.clone());
         let selected = publish_manifest(&self.root, manifest)?;
         self.record_reconciliation_publication(&staged)?;
-        self.clear_pinned()?;
+        self.clear_pinned_for_manifest(Some(&selected.envelope.manifest))?;
         self.touch_vectors(replacements)?;
         self.touch_metadata(
             u64::try_from(replacements.len() + tombstones.len()).unwrap_or(u64::MAX),

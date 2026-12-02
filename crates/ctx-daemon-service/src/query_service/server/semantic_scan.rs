@@ -15,6 +15,8 @@ use serde_json::{json, Value};
 use crate::{compact_json, daemon_worker::semantic_index_contract};
 
 const MAX_CACHED_PROJECTIONS: usize = 8;
+const MAX_SCAN_EMBEDDINGS: usize = 32;
+const MAX_SCAN_CANDIDATE_LIMIT: usize = 4_096;
 
 #[derive(Default)]
 pub(super) struct DaemonSemanticScanCache {
@@ -28,6 +30,15 @@ struct CachedGenerationState {
 }
 
 impl DaemonSemanticScanCache {
+    #[cfg(test)]
+    fn cached_generation_id(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|state| state.core_generation_id.clone())
+    }
+
     fn index_for_generation(
         &self,
         data_root: &Path,
@@ -46,10 +57,20 @@ impl DaemonSemanticScanCache {
             }
         }
         let index_root = source_backed_index_root(data_root);
-        let Ok(opened) = VerifiedIndex::open_pinned(&index_root) else {
+        let Ok(opened) = VerifiedIndex::open_pinned_for_query(&index_root) else {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = None;
             return Ok(None);
         };
         if opened.generation_id() != core_generation_id {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = None;
             return Ok(None);
         }
         let index = Arc::new(opened);
@@ -141,13 +162,18 @@ pub(super) fn handle_scan_generation(
         .and_then(Value::as_u64)
         .and_then(|value| usize::try_from(value).ok())
         .ok_or_else(|| anyhow!("daemon scan_generation request missing candidate_limit"))?;
+    if candidate_limit == 0 || candidate_limit > MAX_SCAN_CANDIDATE_LIMIT {
+        return Err(anyhow!(
+            "daemon scan_generation candidate_limit must be between 1 and {MAX_SCAN_CANDIDATE_LIMIT}"
+        ));
+    }
+    let embeddings = decode_embeddings_hex(request, contract.dimensions())?;
     let filters_value = request
         .get("filter")
         .ok_or_else(|| anyhow!("daemon scan_generation request missing filter"))?;
     let filters: EventSearchFilters = serde_json::from_value(filters_value.clone())
         .map_err(|error| anyhow!("invalid daemon scan_generation filter: {error}"))?;
     let compiled_filter = CompiledSearchFilter::compile(filters)?;
-    let embeddings = decode_embeddings_hex(request, contract.dimensions())?;
 
     let Some(index) = cache.index_for_generation(data_root, core_generation_id)? else {
         return Ok(compact_json(json!({
@@ -215,6 +241,11 @@ fn decode_embeddings_hex(request: &Value, expected_dimensions: usize) -> Result<
         .get("embeddings_hex")
         .and_then(Value::as_array)
         .ok_or_else(|| anyhow!("daemon scan_generation request missing embeddings_hex"))?;
+    if encoded.is_empty() || encoded.len() > MAX_SCAN_EMBEDDINGS {
+        return Err(anyhow!(
+            "daemon scan_generation embeddings_hex count must be between 1 and {MAX_SCAN_EMBEDDINGS}"
+        ));
+    }
     let expected_hex_len = expected_dimensions
         .checked_mul(8)
         .ok_or_else(|| anyhow!("embedding dimension length overflow"))?;
@@ -462,7 +493,7 @@ mod tests {
             let response = handler.semantic_query_response(&request);
             assert_eq!(response["ok"], true, "response: {response}");
             let hits: Vec<SemanticScanHit> = serde_json::from_value(response["hits"].clone())?;
-            let hydrated = local_pin.hydrate_scan_hits(&index_v1, hits, 10)?;
+            let hydrated = local_pin.hydrate_scan_hits(&index_v1, hits, 1, 10)?;
             assert_eq!(hydrated.len(), local_candidates.len());
             assert_eq!(
                 hydrated[0].event.event_id,
@@ -522,6 +553,173 @@ mod tests {
         let v2_response = handler.semantic_query_response(&v2_request);
         assert_eq!(v2_response["ok"], true, "response: {v2_response}");
         assert_eq!(v2_response["diagnostics"]["events_scored"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_scan_generation_rejects_v1_unknown_filters_and_out_of_bounds_requests() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let index = publish_generation(temp.path(), &[("/ws/alpha", "alpha document")])?;
+        let contract = semantic_model_contract();
+        let mut query = vec![0.0_f32; contract.dimensions()];
+        query[0] = 1.0;
+
+        let wakeup = Arc::new(crate::daemon_wakeup::DaemonWakeup::default());
+        let source_refresh = Arc::new(crate::source_backed_refresh_adapter::refresh_engine(
+            &crate::test_support::CONFIG,
+        ));
+        let handler = ctx_authenticated_request_handler(
+            temp.path(),
+            SharedSemanticRuntime::default(),
+            source_refresh,
+            wakeup,
+            &crate::test_support::CONFIG,
+        );
+
+        // V1 schema_version must be rejected for scan_generation even on builtin contract.
+        let v1_request = compact_json(json!({
+            "schema_version": 1,
+            "op": "scan_generation",
+            "model_key": contract.model_key(),
+            "core_generation_id": index.generation_id(),
+            "candidate_limit": 10,
+            "filter": serde_json::to_value(EventSearchFilters::default())?,
+            "embeddings_hex": [encode_f32_le_hex(&query)],
+        }));
+        let v1_response = handler.semantic_query_response(&v1_request);
+        assert_eq!(v1_response["ok"], false);
+        assert!(v1_response["error"]
+            .as_str()
+            .is_some_and(|err| err.contains("schema_version must be 2")));
+
+        // Missing model_contract_fingerprint on scan_generation must be rejected.
+        let missing_fp_request = compact_json(json!({
+            "schema_version": DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION,
+            "op": "scan_generation",
+            "model_key": contract.model_key(),
+            "executor_route_identity": contract.executor_route_identity(),
+            "core_generation_id": index.generation_id(),
+            "candidate_limit": 10,
+            "filter": serde_json::to_value(EventSearchFilters::default())?,
+            "embeddings_hex": [encode_f32_le_hex(&query)],
+        }));
+        let missing_fp_response = handler.semantic_query_response(&missing_fp_request);
+        assert_eq!(missing_fp_response["ok"], false);
+        assert!(missing_fp_response["error"]
+            .as_str()
+            .is_some_and(|err| err.contains("model contract fingerprint mismatch")));
+
+        // Unknown top-level filter field must fail deserialization (deny_unknown_fields).
+        let mut unknown_filter = serde_json::to_value(EventSearchFilters::default())?;
+        unknown_filter
+            .as_object_mut()
+            .expect("filter object")
+            .insert("future_filter_flag".to_owned(), json!(true));
+        let unknown_filter_request = compact_json(json!({
+            "schema_version": DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION,
+            "op": "scan_generation",
+            "model_key": contract.model_key(),
+            "model_contract_fingerprint": contract.fingerprint(),
+            "executor_route_identity": contract.executor_route_identity(),
+            "core_generation_id": index.generation_id(),
+            "candidate_limit": 10,
+            "filter": unknown_filter,
+            "embeddings_hex": [encode_f32_le_hex(&query)],
+        }));
+        let unknown_filter_response = handler.semantic_query_response(&unknown_filter_request);
+        assert_eq!(unknown_filter_response["ok"], false);
+        assert!(unknown_filter_response["error"]
+            .as_str()
+            .is_some_and(|err| err.contains("unknown field")));
+
+        // Unknown field inside exclude_session_tree must also fail deserialization.
+        let mut unknown_tree_filter = serde_json::to_value(EventSearchFilters::default())?;
+        unknown_tree_filter["exclude_session_tree"] = json!({
+            "session_ids": [],
+            "extra_tree_field": 1,
+        });
+        let unknown_tree_request = compact_json(json!({
+            "schema_version": DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION,
+            "op": "scan_generation",
+            "model_key": contract.model_key(),
+            "model_contract_fingerprint": contract.fingerprint(),
+            "executor_route_identity": contract.executor_route_identity(),
+            "core_generation_id": index.generation_id(),
+            "candidate_limit": 10,
+            "filter": unknown_tree_filter,
+            "embeddings_hex": [encode_f32_le_hex(&query)],
+        }));
+        let unknown_tree_response = handler.semantic_query_response(&unknown_tree_request);
+        assert_eq!(unknown_tree_response["ok"], false);
+        assert!(unknown_tree_response["error"]
+            .as_str()
+            .is_some_and(|err| err.contains("unknown field")));
+
+        // Out-of-bounds candidate_limit (0 and 4097) rejected before decoding hex or opening index.
+        for bad_limit in [0_usize, MAX_SCAN_CANDIDATE_LIMIT + 1] {
+            let bad_limit_request = compact_json(json!({
+                "schema_version": DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION,
+                "op": "scan_generation",
+                "model_key": contract.model_key(),
+                "model_contract_fingerprint": contract.fingerprint(),
+                "executor_route_identity": contract.executor_route_identity(),
+                "core_generation_id": index.generation_id(),
+                "candidate_limit": bad_limit,
+                "filter": serde_json::to_value(EventSearchFilters::default())?,
+                "embeddings_hex": ["not-valid-hex"],
+            }));
+            let response = handler.semantic_query_response(&bad_limit_request);
+            assert_eq!(response["ok"], false);
+            assert!(response["error"]
+                .as_str()
+                .is_some_and(|err| err.contains("candidate_limit must be between 1 and 4096")));
+        }
+
+        // Out-of-bounds embeddings_hex count (0 and 33) rejected before decoding hex entries.
+        for bad_embeddings in [vec![], vec!["not-valid-hex"; MAX_SCAN_EMBEDDINGS + 1]] {
+            let bad_emb_request = compact_json(json!({
+                "schema_version": DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION,
+                "op": "scan_generation",
+                "model_key": contract.model_key(),
+                "model_contract_fingerprint": contract.fingerprint(),
+                "executor_route_identity": contract.executor_route_identity(),
+                "core_generation_id": index.generation_id(),
+                "candidate_limit": 10,
+                "filter": serde_json::to_value(EventSearchFilters::default())?,
+                "embeddings_hex": bad_embeddings,
+            }));
+            let response = handler.semantic_query_response(&bad_emb_request);
+            assert_eq!(response["ok"], false);
+            assert!(response["error"]
+                .as_str()
+                .is_some_and(|err| err.contains("embeddings_hex count must be between 1 and 32")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_scan_cache_clears_stale_index_when_generation_mismatches() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let index_v1 = publish_generation(temp.path(), &[("/ws/alpha", "first doc")])?;
+        let cache = DaemonSemanticScanCache::default();
+
+        let opened = cache.index_for_generation(temp.path(), index_v1.generation_id())?;
+        assert!(opened.is_some());
+        assert_eq!(
+            cache.cached_generation_id().as_deref(),
+            Some(index_v1.generation_id())
+        );
+
+        // Publish generation v2; requesting a mismatched generation must clear the stale v1 pin.
+        let index_v2 = publish_generation(
+            temp.path(),
+            &[("/ws/alpha", "first doc"), ("/ws/beta", "second doc")],
+        )?;
+        assert_ne!(index_v1.generation_id(), index_v2.generation_id());
+        let mismatched = cache.index_for_generation(temp.path(), &"0".repeat(64))?;
+        assert!(mismatched.is_none());
+        assert_eq!(cache.cached_generation_id(), None);
         Ok(())
     }
 }

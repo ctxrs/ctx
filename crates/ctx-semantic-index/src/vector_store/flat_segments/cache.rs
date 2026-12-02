@@ -47,9 +47,83 @@ pub(super) fn evict_store_cache(root: &Path) {
     cache.retain(|entry| !entry_matches_root(entry, root, &canonical));
 }
 
-pub(super) fn invalidate_pinned_for_write(root: &Path) {
+fn retain_manifest_segments(
+    active_segments: &mut HashMap<CachedSegmentKey, PinnedScanSegment>,
+    manifest: &Manifest,
+) {
+    if manifest.active_events == 0 || manifest.segments.is_empty() {
+        active_segments.clear();
+        return;
+    }
+    let referenced = manifest
+        .segments
+        .iter()
+        .map(|descriptor| {
+            (
+                descriptor.generation,
+                descriptor.vectors.payload_sha256.as_str(),
+                descriptor.metadata.payload_sha256.as_str(),
+            )
+        })
+        .collect::<HashSet<_>>();
+    active_segments.retain(|(generation, vectors_sha, metadata_sha, _), _| {
+        referenced.contains(&(*generation, vectors_sha.as_str(), metadata_sha.as_str()))
+    });
+}
+
+fn verify_catalog_pages_metadata(root: &Path, manifest: &Manifest) -> FlatResult<()> {
+    let segments_dir = segments_directory(root);
+    for page in &manifest.catalog_pages {
+        let path = segments_dir.join(page.file_name());
+        let metadata = symlink_metadata_file(&path)?;
+        if metadata.len() != page.file_bytes() {
+            return Err(FlatStoreError::Corrupt(format!(
+                "catalog page {} has {} bytes, manifest requires {}",
+                page.file_name(),
+                metadata.len(),
+                page.file_bytes()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_segment_artifacts_metadata(root: &Path, manifest: &Manifest) -> FlatResult<()> {
+    let segments_dir = segments_directory(root);
+    for segment in &manifest.segments {
+        for artifact in [&segment.vectors, &segment.metadata, &segment.mutations] {
+            let path = segments_dir.join(&artifact.file);
+            let metadata = symlink_metadata_file(&path)?;
+            if metadata.len() != artifact.file_bytes {
+                return Err(FlatStoreError::Corrupt(format!(
+                    "{} has {} bytes, manifest requires {}",
+                    artifact.file,
+                    metadata.len(),
+                    artifact.file_bytes
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn cached_active_segment_count(root: &Path) -> usize {
+    let canonical = cache_root_key(root);
+    let cache = FLAT_STORE_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache
+        .iter()
+        .filter(|entry| entry_matches_root(entry, root, &canonical))
+        .map(|entry| entry.active_segments.len())
+        .sum()
+}
+
+pub(super) fn invalidate_pinned_for_write(root: &Path, retained_manifest: Option<&Manifest>) {
     #[cfg(windows)]
     {
+        let _ = retained_manifest;
         evict_store_cache(root);
     }
     #[cfg(not(windows))]
@@ -61,6 +135,12 @@ pub(super) fn invalidate_pinned_for_write(root: &Path) {
         for entry in cache.iter_mut() {
             if entry_matches_root(entry, root, &canonical) {
                 entry.pinned = None;
+                match retained_manifest {
+                    Some(manifest) => {
+                        retain_manifest_segments(&mut entry.active_segments, manifest)
+                    }
+                    None => entry.active_segments.clear(),
+                }
             }
         }
     }
@@ -78,7 +158,7 @@ pub(super) fn select_manifest_cached(
     let root_bytes = read_bounded_metadata(&path, MAX_MANIFEST_BYTES)?;
     let canonical = cache_root_key(root);
 
-    let prior_pages = {
+    let (cache_hit, prior_pages) = {
         let mut cache = FLAT_STORE_CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -94,13 +174,21 @@ pub(super) fn select_manifest_cached(
                 let selected = Arc::clone(&entry.selected);
                 let item = cache.remove(pos);
                 cache.push(item);
-                return Ok(Some(selected));
+                (Some(selected), None)
+            } else {
+                (None, Some(entry.catalog_pages.clone()))
             }
-            Some(entry.catalog_pages.clone())
         } else {
-            None
+            (None, None)
         }
     };
+    if let Some(selected) = cache_hit {
+        if let Err(error) = verify_catalog_pages_metadata(root, &selected.envelope.manifest) {
+            evict_store_cache(root);
+            return Err(error);
+        }
+        return Ok(Some(selected));
+    }
 
     let mut envelope: ManifestEnvelope = serde_json::from_slice(&root_bytes)
         .map_err(|error| FlatStoreError::Corrupt(format!("invalid manifest JSON: {error}")))?;
@@ -128,13 +216,14 @@ pub(super) fn select_manifest_cached(
     let mut cache = FLAT_STORE_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let prior_segments = if let Some(pos) = cache.iter().position(|entry| {
+    let mut prior_segments = if let Some(pos) = cache.iter().position(|entry| {
         entry_matches_root(entry, root, &canonical) && entry.contract == *expected_contract
     }) {
         cache.remove(pos).active_segments
     } else {
         HashMap::new()
     };
+    retain_manifest_segments(&mut prior_segments, &selected.envelope.manifest);
     if cache.len() >= MAX_CACHED_STORES {
         cache.remove(0);
     }
@@ -300,6 +389,8 @@ impl FlatSegmentStore {
                 .selected
                 .as_ref()
                 .map(|selected| {
+                    verify_catalog_pages_metadata(&self.root, &selected.envelope.manifest)?;
+                    verify_segment_artifacts_metadata(&self.root, &selected.envelope.manifest)?;
                     let selected = Arc::new(selected.clone());
                     let receipts_summary =
                         summarize_manifest_receipts(&selected.envelope.manifest)?;
@@ -317,6 +408,12 @@ impl FlatSegmentStore {
             self.clear_pinned()?;
             return Ok(None);
         };
+        if let Err(error) =
+            verify_segment_artifacts_metadata(&self.root, &selected.envelope.manifest)
+        {
+            evict_store_cache(&self.root);
+            return Err(error);
+        }
         let receipts_summary = cached_receipts_summary(&self.root, &selected)?;
         Ok(Some(FlatSourceProjectionSnapshot {
             receipts_summary,
@@ -370,7 +467,14 @@ impl FlatSegmentStore {
     }
 
     pub(super) fn clear_pinned(&self) -> FlatResult<()> {
-        invalidate_pinned_for_write(&self.root);
+        self.clear_pinned_for_manifest(None)
+    }
+
+    pub(super) fn clear_pinned_for_manifest(
+        &self,
+        retained_manifest: Option<&Manifest>,
+    ) -> FlatResult<()> {
+        invalidate_pinned_for_write(&self.root, retained_manifest);
         let mut guard = self.pinned.lock().map_err(|_| {
             FlatStoreError::Corrupt("flat pinned generation cache lock is poisoned".to_owned())
         })?;

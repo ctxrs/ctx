@@ -17,6 +17,10 @@ impl CatalogPageDescriptor {
     pub(super) fn file_name(&self) -> String {
         format!("{CATALOG_PAGE_PREFIX}{}.json", self.sha256)
     }
+
+    pub(super) fn file_bytes(&self) -> u64 {
+        self.file_bytes
+    }
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]

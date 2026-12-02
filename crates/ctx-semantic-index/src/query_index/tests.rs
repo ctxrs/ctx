@@ -522,3 +522,403 @@ fn candidate_proportional_selective_scan_matches_full_scan_bit_for_bit() -> Resu
     assert_eq!(fast.stats.vector_bytes_read, full.stats.vector_bytes_read);
     Ok(())
 }
+
+#[test]
+fn empty_projection_skips_scan_even_when_active_event_count_is_below_four() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let contract = semantic_model_contract();
+    let dimensions = contract.dimensions();
+    let source = SourceKey::derive(
+        "codex",
+        "codex_session_jsonl",
+        "session",
+        1,
+        SourceAnchor::provider_native("session-file", TypedKey::utf8("small-empty.jsonl")?)?,
+    )?;
+    let session_id = derive_session_id(SessionIdentityInput {
+        source: &source,
+        logical_session_kind: "thread",
+        native_session_key: &NativeSessionKey::native_id(
+            "session",
+            TypedKey::utf8("small-empty-session")?,
+        )?,
+    })?;
+    let index_root = temp.path().join("index");
+    let mut writer = GenerationWriter::open(&index_root, WriterOptions::default())?
+        .into_writer()
+        .map_err(crate::committed_generation_recovery_error)?;
+    writer.begin_source(source.clone())?;
+    let mut vector_items = Vec::new();
+    for sequence in 1..=2_u64 {
+        let event_id = derive_event_id(EventIdentityInput {
+            source: &source,
+            session_id,
+            logical_item_kind: "message",
+            native_item_key: &NativeItemKey::native_id("message", TypedKey::U64(sequence))?,
+            subrecord_selector: None,
+        })?;
+        let mut record = CoreRecord::new_selected(
+            event_id,
+            session_id,
+            source.clone(),
+            sequence,
+            "message",
+            "test-v1",
+            format!("small event {sequence}"),
+        )?;
+        record.role = Some("user".to_owned());
+        record.content.activity = Some(CoreActivity {
+            revision: CORE_ACTIVITY_REVISION,
+            provider_call_id: None,
+            invocation: None,
+            result: None,
+            facts: vec![ProviderDeclaredFact {
+                kind: LiteralFactKind::Workspace,
+                value: "present".to_owned(),
+            }],
+        });
+        writer.add_core_record(record)?;
+        vector_items.push((
+            crate::SemanticChunkDocument {
+                event_id: event_id.as_uuid(),
+                seq: sequence,
+                chunk_index: 0,
+                source_text_hash: format!("{sequence:064x}"),
+                text: String::new(),
+                start_char: 0,
+                end_char: 5,
+            },
+            normalized_test_embedding(dimensions, 1.0, 0.0),
+        ));
+    }
+    let observation = SourceObservation::new(source, "small-empty".to_owned(), vec![1])?;
+    writer.certify_source(CertifiedSource::certify(
+        observation.clone(),
+        observation,
+        "test-parser-v1",
+        [3; 32],
+        ScannedSourceCounts {
+            complete_records: 2,
+            retained_records: 2,
+            indexed_documents: 2,
+            certified_bytes: 32,
+            ..ScannedSourceCounts::default()
+        },
+    )?)?;
+    writer.commit(|_| true)?;
+    let index = VerifiedIndex::open_pinned(&index_root)?;
+    let mut store = SemanticVectorStore::open(&temp.path().join("vectors"), contract)?;
+    store.publish_chunk_replacements(&vector_items, &[])?;
+    let pinned = store
+        .flat_pin_generation()?
+        .expect("fixture must publish flat generation");
+    assert_eq!(pinned.active_event_count(), 2);
+
+    let missing_filter = CompiledSearchFilter::compile(EventSearchFilters {
+        workspace: Some("absent".to_owned()),
+        ..EventSearchFilters::default()
+    })?;
+    let projection = index.semantic_filter_projection(&missing_filter)?;
+    assert!(projection.is_empty());
+
+    let query = normalized_test_embedding(dimensions, 1.0, 0.0);
+    let search = scan_exact_generation_projected(
+        &pinned,
+        std::slice::from_ref(&query),
+        10,
+        &projection,
+        Instant::now(),
+    )?;
+    assert!(search.hits.is_empty());
+    assert_eq!(search.stats.events_scored, 0);
+    assert_eq!(search.stats.chunks_scanned, 0);
+    assert_eq!(search.stats.dot_products, 0);
+    Ok(())
+}
+
+#[test]
+fn hydrate_scan_hits_rejects_malformed_nan_duplicate_and_out_of_bounds_hits() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let source = SourceKey::derive(
+        "codex",
+        "codex_session_jsonl",
+        "session",
+        1,
+        SourceAnchor::provider_native("session-file", TypedKey::utf8("hydrate-check.jsonl")?)?,
+    )?;
+    let session_id = derive_session_id(SessionIdentityInput {
+        source: &source,
+        logical_session_kind: "thread",
+        native_session_key: &NativeSessionKey::native_id(
+            "session",
+            TypedKey::utf8("hydrate-check-session")?,
+        )?,
+    })?;
+    let event_id = derive_event_id(EventIdentityInput {
+        source: &source,
+        session_id,
+        logical_item_kind: "message",
+        native_item_key: &NativeItemKey::native_id("message", TypedKey::U64(1))?,
+        subrecord_selector: None,
+    })?;
+    let index_root = temp.path().join("index");
+    let mut writer = GenerationWriter::open(&index_root, WriterOptions::default())?
+        .into_writer()
+        .map_err(crate::committed_generation_recovery_error)?;
+    writer.begin_source(source.clone())?;
+    let mut record = CoreRecord::new_selected(
+        event_id,
+        session_id,
+        source.clone(),
+        1,
+        "message",
+        "test-v1",
+        "hydrate validation body",
+    )?;
+    record.role = Some("user".to_owned());
+    writer.add_core_record(record)?;
+    let observation = SourceObservation::new(source, "hydrate-check".to_owned(), vec![1])?;
+    writer.certify_source(CertifiedSource::certify(
+        observation.clone(),
+        observation,
+        "test-parser-v1",
+        [4; 32],
+        ScannedSourceCounts {
+            complete_records: 1,
+            retained_records: 1,
+            indexed_documents: 1,
+            certified_bytes: 23,
+            ..ScannedSourceCounts::default()
+        },
+    )?)?;
+    writer.commit(|_| true)?;
+    let index = VerifiedIndex::open_pinned(&index_root)?;
+    let filter = CompiledSearchFilter::compile(EventSearchFilters::default())?;
+    let projection = index.semantic_filter_projection(&filter)?;
+    let digest = projection
+        .event_identity_digest(event_id.as_uuid())
+        .expect("event identity digest");
+    let pin = SemanticQueryPin {
+        core_generation_id: index.generation_id().to_owned(),
+        pinned: None,
+        lazy_target: None,
+        filter_projection: None,
+    };
+    let valid_hit = SemanticScanHit {
+        event_id: event_id.as_uuid(),
+        event_identity_digest: digest,
+        similarity_bits: 0.75_f32.to_bits(),
+        query_ordinal: 0,
+        source_text_hash: "a".repeat(64),
+        start_char: 0,
+        end_char: 7,
+    };
+
+    let hydrated = pin.hydrate_scan_hits(&index, vec![valid_hit.clone()], 1, 10)?;
+    assert_eq!(hydrated.len(), 1);
+    assert_eq!(hydrated[0].event.event_id, event_id.as_uuid());
+
+    for bad_score in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.25] {
+        let mut hit = valid_hit.clone();
+        hit.similarity_bits = bad_score.to_bits();
+        let err = pin
+            .hydrate_scan_hits(&index, vec![hit], 1, 10)
+            .expect_err("invalid score must be rejected");
+        assert!(err.to_string().contains("invalid score"), "got: {err}");
+    }
+
+    let mut inverted = valid_hit.clone();
+    inverted.start_char = 10;
+    inverted.end_char = 5;
+    let err = pin
+        .hydrate_scan_hits(&index, vec![inverted], 1, 10)
+        .expect_err("inverted span must be rejected");
+    assert!(err.to_string().contains("inverted span"), "got: {err}");
+
+    let mut bad_ordinal = valid_hit.clone();
+    bad_ordinal.query_ordinal = 1;
+    let err = pin
+        .hydrate_scan_hits(&index, vec![bad_ordinal], 1, 10)
+        .expect_err("out-of-bounds query_ordinal must be rejected");
+    assert!(err.to_string().contains("query_ordinal"), "got: {err}");
+
+    let err = pin
+        .hydrate_scan_hits(&index, vec![valid_hit.clone(), valid_hit], 1, 10)
+        .expect_err("duplicate event_id must be rejected");
+    assert!(err.to_string().contains("duplicate event"), "got: {err}");
+    Ok(())
+}
+
+struct ReconcileFixedEmbedder(usize);
+
+impl crate::SemanticBatchEmbedder for ReconcileFixedEmbedder {
+    fn document_fits(&mut self, _text: &str) -> Result<bool> {
+        Ok(true)
+    }
+
+    fn embed_chunks(&mut self, chunks: &[crate::SemanticChunkDocument]) -> Result<Vec<Vec<f32>>> {
+        Ok(chunks
+            .iter()
+            .map(|_| normalized_test_embedding(self.0, 1.0, 0.0))
+            .collect())
+    }
+}
+
+fn build_ready_source_backed_store(data_root: &Path) -> Result<VerifiedIndex> {
+    let source = SourceKey::derive(
+        "codex",
+        "codex_session_jsonl",
+        "session",
+        1,
+        SourceAnchor::provider_native(
+            "session-file",
+            TypedKey::utf8("preflight-integrity.jsonl")?,
+        )?,
+    )?;
+    let session_id = derive_session_id(SessionIdentityInput {
+        source: &source,
+        logical_session_kind: "thread",
+        native_session_key: &NativeSessionKey::native_id(
+            "session",
+            TypedKey::utf8("preflight-integrity-session")?,
+        )?,
+    })?;
+    let event_id = derive_event_id(EventIdentityInput {
+        source: &source,
+        session_id,
+        logical_item_kind: "message",
+        native_item_key: &NativeItemKey::native_id("message", TypedKey::U64(1))?,
+        subrecord_selector: None,
+    })?;
+    let index_root = data_root.join("index");
+    let mut writer = GenerationWriter::open(&index_root, WriterOptions::default())?
+        .into_writer()
+        .map_err(crate::committed_generation_recovery_error)?;
+    writer.begin_source(source.clone())?;
+    let mut record = CoreRecord::new_selected(
+        event_id,
+        session_id,
+        source.clone(),
+        1,
+        "message",
+        "test-v1",
+        "preflight integrity check document",
+    )?;
+    record.role = Some("user".to_owned());
+    writer.add_core_record(record)?;
+    let observation = SourceObservation::new(source, "preflight-integrity".to_owned(), vec![1])?;
+    writer.certify_source(CertifiedSource::certify(
+        observation.clone(),
+        observation,
+        "test-parser-v1",
+        [5; 32],
+        ScannedSourceCounts {
+            complete_records: 1,
+            retained_records: 1,
+            indexed_documents: 1,
+            certified_bytes: 34,
+            ..ScannedSourceCounts::default()
+        },
+    )?)?;
+    writer.commit(|_| true)?;
+    let index = VerifiedIndex::open_pinned(&index_root)?;
+    let contract = semantic_model_contract();
+    let mut store =
+        SemanticVectorStore::open(&source_backed_semantic_vector_path(data_root), contract)?;
+    let mut builder = crate::SourceBackedSemanticDocumentBuilder::new(&index);
+    let mut embedder = ReconcileFixedEmbedder(contract.dimensions());
+    let outcome = store.reconcile_source_backed_index_with_checkpoint(
+        &index,
+        &mut builder,
+        &mut embedder,
+        &mut || Ok(()),
+    )?;
+    assert!(outcome.ready());
+    Ok(index)
+}
+
+fn find_flat_segment_file(data_root: &Path, needle: &str) -> Result<PathBuf> {
+    let dir = source_backed_semantic_vector_path(data_root).join("flat_segments");
+    for entry in std::fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.contains(needle))
+        {
+            return Ok(path);
+        }
+    }
+    Err(anyhow!("missing flat artifact matching {needle}"))
+}
+
+#[test]
+fn preflight_readiness_fails_closed_on_missing_truncated_or_symlinked_flat_artifacts() -> Result<()>
+{
+    let contract = semantic_model_contract();
+
+    // Missing active vectors, metadata, mutations, and catalog page after manifest cache hit
+    for needle in ["-vectors-", "-metadata-", "-mutations-", "flat-catalog-"] {
+        let temp = tempfile::tempdir()?;
+        let index = build_ready_source_backed_store(temp.path())?;
+        assert!(SemanticQueryPin::preflight_readiness(
+            &index,
+            temp.path(),
+            contract
+        )?);
+        let artifact = find_flat_segment_file(temp.path(), needle)?;
+        std::fs::remove_file(&artifact)?;
+        let err = SemanticQueryPin::preflight_readiness(&index, temp.path(), contract)
+            .expect_err("missing active flat artifact must fail preflight_readiness");
+        let not_ready = err
+            .downcast_ref::<SemanticNotReady>()
+            .expect("must return typed SemanticNotReady");
+        assert_eq!(not_ready.code(), "semantic_generation_unreadable");
+    }
+
+    // Truncated active vectors, metadata, mutations, and catalog page after manifest cache hit
+    for needle in ["-vectors-", "-metadata-", "-mutations-", "flat-catalog-"] {
+        let temp = tempfile::tempdir()?;
+        let index = build_ready_source_backed_store(temp.path())?;
+        assert!(SemanticQueryPin::preflight_readiness(
+            &index,
+            temp.path(),
+            contract
+        )?);
+        let artifact = find_flat_segment_file(temp.path(), needle)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&artifact)?
+            .set_len(1)?;
+        let err = SemanticQueryPin::preflight_readiness(&index, temp.path(), contract)
+            .expect_err("truncated artifact must fail preflight_readiness");
+        let not_ready = err
+            .downcast_ref::<SemanticNotReady>()
+            .expect("must return typed SemanticNotReady");
+        assert_eq!(not_ready.code(), "semantic_generation_unreadable");
+    }
+
+    // Symlinked active vectors, metadata, mutations, and catalog page after manifest cache hit
+    #[cfg(unix)]
+    for needle in ["-vectors-", "-metadata-", "-mutations-", "flat-catalog-"] {
+        let temp = tempfile::tempdir()?;
+        let index = build_ready_source_backed_store(temp.path())?;
+        assert!(SemanticQueryPin::preflight_readiness(
+            &index,
+            temp.path(),
+            contract
+        )?);
+        let artifact = find_flat_segment_file(temp.path(), needle)?;
+        let target = temp.path().join(format!("decoy{needle}.tmp"));
+        std::fs::rename(&artifact, &target)?;
+        std::os::unix::fs::symlink(&target, &artifact)?;
+        let err = SemanticQueryPin::preflight_readiness(&index, temp.path(), contract)
+            .expect_err("symlinked artifact must fail preflight_readiness");
+        let not_ready = err
+            .downcast_ref::<SemanticNotReady>()
+            .expect("must return typed SemanticNotReady");
+        assert_eq!(not_ready.code(), "semantic_generation_unreadable");
+    }
+
+    Ok(())
+}

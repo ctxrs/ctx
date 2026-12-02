@@ -167,7 +167,7 @@ impl FlatSegmentStore {
             set_source_snapshot(&mut manifest, &source, generation);
         }
         let selected = publish_manifest(&self.root, manifest)?;
-        self.clear_pinned()?;
+        self.clear_pinned_for_manifest(Some(&selected.envelope.manifest))?;
         self.record_compaction_work(active_chunks, events.len())?;
         let _ = cleanup_obsolete_locked(&self.root, &selected);
         Ok(FlatPublishOutcome {
@@ -213,6 +213,7 @@ impl FlatSegmentStore {
         };
         if let Some(selected) = selected {
             if selected.envelope.manifest.model == self.contract {
+                invalidate_pinned_for_write(&self.root, Some(&selected.envelope.manifest));
                 merge_recovery_reports(
                     &mut report,
                     cleanup_obsolete_locked(&self.root, &selected)?,
@@ -692,6 +693,19 @@ pub(super) fn cleanup_without_manifest(root: &Path) -> FlatResult<FlatRecoveryRe
     Ok(report)
 }
 
+const WINDOWS_ERROR_SHARING_VIOLATION: i32 = 32;
+
+pub(super) fn is_busy_remove_error_for_platform(source: &std::io::Error, is_windows: bool) -> bool {
+    matches!(
+        source.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+    ) || (is_windows && source.raw_os_error() == Some(WINDOWS_ERROR_SHARING_VIOLATION))
+}
+
+fn is_busy_remove_error(source: &std::io::Error) -> bool {
+    is_busy_remove_error_for_platform(source, cfg!(windows))
+}
+
 pub(super) fn remove_recoverable_file(
     path: &Path,
     removed: &mut usize,
@@ -710,12 +724,7 @@ pub(super) fn remove_recoverable_file(
             *removed = removed.saturating_add(1);
             Ok(())
         }
-        Err(source)
-            if matches!(
-                source.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
-            ) =>
-        {
+        Err(source) if is_busy_remove_error(&source) => {
             *retained_busy = retained_busy.saturating_add(1);
             Ok(())
         }

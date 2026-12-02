@@ -297,10 +297,11 @@ impl SemanticQueryPin {
         &self,
         index: &VerifiedIndex,
         positive_hits: Vec<SemanticScanHit>,
+        query_count: usize,
         candidate_limit: usize,
     ) -> Result<Vec<EventSearchCandidate>> {
         validate_semantic_query_generation(index.generation_id(), self)?;
-        hydrate_positive_hits(index, None, positive_hits, candidate_limit)
+        hydrate_positive_hits(index, None, positive_hits, query_count, candidate_limit)
     }
 
     pub fn search(
@@ -444,8 +445,40 @@ fn hydrate_positive_hits(
     index: &VerifiedIndex,
     projection: Option<&SemanticFilterProjection>,
     positive_hits: Vec<SemanticScanHit>,
+    query_count: usize,
     candidate_limit: usize,
 ) -> Result<Vec<EventSearchCandidate>> {
+    let mut seen_event_ids = std::collections::HashSet::with_capacity(positive_hits.len());
+    for hit in &positive_hits {
+        let score = f32::from_bits(hit.similarity_bits);
+        if !score.is_finite() || score <= 0.0 {
+            return Err(anyhow!(
+                "semantic scan hit for event {} has invalid score {score}",
+                hit.event_id
+            ));
+        }
+        if hit.start_char > hit.end_char {
+            return Err(anyhow!(
+                "semantic scan hit for event {} has inverted span {}..{}",
+                hit.event_id,
+                hit.start_char,
+                hit.end_char
+            ));
+        }
+        if hit.query_ordinal >= query_count {
+            return Err(anyhow!(
+                "semantic scan hit for event {} has query_ordinal {} out of bounds for {query_count} queries",
+                hit.event_id,
+                hit.query_ordinal
+            ));
+        }
+        if !seen_event_ids.insert(hit.event_id) {
+            return Err(anyhow!(
+                "semantic scan hits contain duplicate event {}",
+                hit.event_id
+            ));
+        }
+    }
     let event_ids = positive_hits
         .iter()
         .map(|hit| hit.event_id)
@@ -501,8 +534,13 @@ fn semantic_candidates_with_embedding(
 ) -> Result<(Vec<EventSearchCandidate>, Value)> {
     let (positive_hits, diagnostics) =
         scan_positive_hits_with_embedding(index, pinned, projection, candidate_limit, embeddings)?;
-    let candidates =
-        hydrate_positive_hits(index, Some(projection), positive_hits, candidate_limit)?;
+    let candidates = hydrate_positive_hits(
+        index,
+        Some(projection),
+        positive_hits,
+        embeddings.len(),
+        candidate_limit,
+    )?;
     Ok((candidates, diagnostics))
 }
 

@@ -503,7 +503,7 @@ impl FlatSegmentStore {
             })?;
             generation.selected = Some(selected.clone());
         }
-        self.clear_pinned()?;
+        self.clear_pinned_for_manifest(Some(&selected.envelope.manifest))?;
         if compacted {
             self.record_compaction_work(
                 new_chunks,

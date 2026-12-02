@@ -669,6 +669,41 @@ impl SemanticQuerySession<'_> {
     }
 
     #[cfg(test)]
+    fn search_with_daemon_request<SendRequest>(
+        &mut self,
+        filter: &CompiledSearchFilter,
+        candidate_limit: usize,
+        send_request: SendRequest,
+    ) -> std::result::Result<(Vec<EventSearchCandidate>, Value), SemanticQueryError>
+    where
+        SendRequest: FnMut(Value) -> Result<Option<Value>>,
+    {
+        if matches!(self.embedding_source, SemanticQueryEmbeddingSource::Daemon)
+            && self
+                .pin
+                .requires_embedding(self.index)
+                .map_err(SemanticQueryError::from)?
+        {
+            if let Some(result) = daemon_scan::try_daemon_scan_generation_with(
+                self.index,
+                &self.contract,
+                &self.pin,
+                filter,
+                &self.embeddings,
+                candidate_limit,
+                send_request,
+            )
+            .map_err(SemanticQueryError::from)?
+            {
+                return Ok(result);
+            }
+        }
+        self.pin
+            .search(self.index, filter, &self.embeddings, candidate_limit)
+            .map_err(SemanticQueryError::from)
+    }
+
+    #[cfg(test)]
     fn from_pin<'a>(
         index: &'a VerifiedIndex,
         data_root: &'a Path,

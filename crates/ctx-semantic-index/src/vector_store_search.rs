@@ -30,7 +30,7 @@ pub(super) fn scan_exact_generation_projected(
     projection: &SemanticFilterProjection,
     started: Instant,
 ) -> Result<SemanticVectorSearch> {
-    if projection.len() < reader.active_event_count() / 4 {
+    if projection.is_empty() || projection.len() < reader.active_event_count() / 4 {
         return scan_exact_generation_by_candidates(
             reader,
             query_embeddings,

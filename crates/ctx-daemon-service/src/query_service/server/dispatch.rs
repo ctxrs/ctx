@@ -468,7 +468,9 @@ impl CtxAuthenticatedRequestHandler {
             .ok_or_else(|| anyhow!("semantic embedding executor is not active"))?;
         let contract = executor.executor().contract();
         let schema_version = request.get("schema_version").and_then(Value::as_u64);
-        let legacy_builtin_v1 = schema_version == Some(1) && contract.supports_frozen_legacy_v1();
+        let legacy_builtin_v1 = schema_version == Some(1)
+            && op != "scan_generation"
+            && contract.supports_frozen_legacy_v1();
         if schema_version != Some(DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION) && !legacy_builtin_v1 {
             return Err(anyhow!(
                 "daemon query request schema_version must be {DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION}"
@@ -511,7 +513,7 @@ impl CtxAuthenticatedRequestHandler {
             .and_then(Value::as_str);
         if !match request_contract_fingerprint {
             Some(fingerprint) => fingerprint == contract.fingerprint(),
-            None => contract.supports_frozen_legacy_v1(),
+            None => op != "scan_generation" && contract.supports_frozen_legacy_v1(),
         } {
             return Err(anyhow!("daemon query model contract fingerprint mismatch"));
         }
@@ -520,7 +522,7 @@ impl CtxAuthenticatedRequestHandler {
                 &self.data_root,
                 &self.scan_cache,
                 contract,
-                schema_version.unwrap_or(DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION),
+                DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION,
                 request,
             );
         }
