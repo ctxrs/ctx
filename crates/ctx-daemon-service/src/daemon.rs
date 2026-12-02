@@ -376,7 +376,7 @@ where
     let mut auto_upgrade_handoff = None;
     let wakeup = Arc::new(DaemonWakeup::default());
     let lifecycle_state = Arc::new(DaemonLifecycleState::starting());
-    install_daemon_shutdown_handlers(&args, &wakeup, &lifecycle_state)?;
+    let shutdown_signal_guard = install_daemon_shutdown_handlers(&args, &wakeup, &lifecycle_state)?;
     let active_result = (|| -> Result<bool> {
         let mut failed = false;
         let mut runtime = DaemonRuntime {
@@ -968,6 +968,7 @@ where
         ));
     }
     drop(lock);
+    drop(shutdown_signal_guard);
     if let Some(handoff) = auto_upgrade_handoff.as_ref() {
         if let Err(error) = handoff.wait_for_installation_quiescence() {
             return Err(abort_prepared_automatic_upgrade(

@@ -3,7 +3,7 @@ use std::{
     io::Read,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Condvar, Mutex,
     },
     time::Duration,
 };
@@ -15,24 +15,62 @@ use crate::{daemon_wakeup::DaemonWakeup, query_service::DaemonLifecycleState};
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(1);
 const FORCED_EXIT_CODE: i32 = 1;
 
+pub(crate) struct DaemonShutdownSignalGuard {
+    disarmed: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for DaemonShutdownSignalGuard {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*self.disarmed;
+        let mut disarmed = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *disarmed = true;
+        condvar.notify_all();
+    }
+}
+
+fn wait_for_shutdown_deadline(
+    deadline_receiver: mpsc::Receiver<()>,
+    disarmed: &Arc<(Mutex<bool>, Condvar)>,
+    timeout: Duration,
+) -> bool {
+    if deadline_receiver.recv().is_err() {
+        return false;
+    }
+    let (lock, condvar) = &**disarmed;
+    let guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (guard, _) = condvar
+        .wait_timeout_while(guard, timeout, |disarmed| !*disarmed)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    !*guard
+}
+
 pub(super) fn install_daemon_shutdown_handlers(
     handle_process_signals: bool,
     finite_worker: bool,
     wakeup: Arc<DaemonWakeup>,
     lifecycle_state: Arc<DaemonLifecycleState>,
-) -> Result<()> {
+) -> Result<DaemonShutdownSignalGuard> {
+    let disarmed = Arc::new((Mutex::new(false), Condvar::new()));
+    let guard = DaemonShutdownSignalGuard {
+        disarmed: Arc::clone(&disarmed),
+    };
     let lifeline_enabled = finite_worker
         && std::env::var_os(ctx_daemon_runtime::FINITE_WORKER_LIFELINE_ENV).as_deref()
             == Some(OsStr::new("1"));
     if !handle_process_signals && !lifeline_enabled {
-        return Ok(());
+        return Ok(guard);
     }
     let (deadline_sender, deadline_receiver) = mpsc::sync_channel(1);
+    let deadline_disarmed = Arc::clone(&disarmed);
     std::thread::Builder::new()
         .name("ctx-daemon-signal-deadline".to_owned())
         .spawn(move || {
-            if deadline_receiver.recv().is_ok() {
-                std::thread::sleep(SHUTDOWN_DEADLINE);
+            if wait_for_shutdown_deadline(deadline_receiver, &deadline_disarmed, SHUTDOWN_DEADLINE)
+            {
                 std::process::exit(FORCED_EXIT_CODE);
             }
         })
@@ -66,7 +104,7 @@ pub(super) fn install_daemon_shutdown_handlers(
             })
             .context("start ctx finite worker parent-lifeline monitor")?;
     }
-    Ok(())
+    Ok(guard)
 }
 
 fn monitor_parent_lifeline(mut reader: impl Read, on_parent_lost: impl FnOnce()) {
@@ -120,9 +158,44 @@ mod tests {
     fn parent_lifeline_unexpected_byte_triggers_shutdown() {
         let triggered = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&triggered);
+        let data = [ctx_daemon_runtime::FINITE_WORKER_LIFELINE_DETACH_BYTE];
+        assert_ne!(data[0], b'X');
         monitor_parent_lifeline(std::io::Cursor::new(*b"X"), move || {
             flag.store(true, Ordering::SeqCst);
         });
         assert!(triggered.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn shutdown_deadline_disarms_cleanly_before_timeout() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let disarmed = Arc::new((Mutex::new(false), Condvar::new()));
+        let guard = DaemonShutdownSignalGuard {
+            disarmed: Arc::clone(&disarmed),
+        };
+        let worker_disarmed = Arc::clone(&disarmed);
+        let worker = std::thread::spawn(move || {
+            wait_for_shutdown_deadline(receiver, &worker_disarmed, Duration::from_secs(10))
+        });
+        sender.send(()).unwrap();
+        drop(guard);
+        assert!(
+            !worker.join().unwrap(),
+            "disarming the guard must cancel the forced-exit deadline"
+        );
+    }
+
+    #[test]
+    fn shutdown_deadline_fires_when_not_disarmed() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let disarmed = Arc::new((Mutex::new(false), Condvar::new()));
+        let _guard = DaemonShutdownSignalGuard {
+            disarmed: Arc::clone(&disarmed),
+        };
+        sender.send(()).unwrap();
+        assert!(
+            wait_for_shutdown_deadline(receiver, &disarmed, Duration::from_millis(20)),
+            "unarmed guard must trigger forced exit after deadline"
+        );
     }
 }
