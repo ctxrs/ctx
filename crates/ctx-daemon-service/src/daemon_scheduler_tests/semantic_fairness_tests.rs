@@ -4,6 +4,7 @@ use super::*;
 use crate::daemon_scheduler::semantic_fairness::{
     SEMANTIC_FAIR_TURN_MAX_BOUNDARIES, SEMANTIC_FAIR_TURN_MAX_DURATION,
 };
+use crate::daemon_scheduler::source_route_ledger_now_ms;
 
 #[test]
 fn long_semantic_reembed_yields_to_queued_core_after_fair_turn_and_resumes() {
@@ -416,4 +417,152 @@ fn semantic_drain_clears_fair_turn_so_waiting_core_runs_next_without_extra_delay
     assert!(!core.failed);
     assert!(!coordinator.has_pending_request());
     assert_eq!(calls.borrow().len(), 1);
+}
+
+#[test]
+fn dirty_route_admission_failure_does_not_hot_spin_and_lets_semantic_advance() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_root = temp.path().join("data");
+    ctx_history_platform::platform_security::establish_private_data_root(&data_root).unwrap();
+    let inside_root = data_root.join("inside-data-root.jsonl");
+    std::fs::write(&inside_root, b"retained record\n").unwrap();
+    let mut registry = ctx_history_capture::SourceBackedProviderRegistry::new();
+    let route = ctx_history_capture::SourceBackedRoute::automatic(
+        ctx_history_capture::ProviderSource {
+            provider: ctx_history_core::CaptureProvider::Codex,
+            path: inside_root,
+            exists: true,
+            source_format: "codex_history_jsonl",
+            source_kind: ctx_history_capture::ProviderSourceKind::NativeHistory,
+            import_support: ctx_history_capture::ProviderImportSupport::Native,
+            catalog_support: ctx_history_capture::ProviderCatalogSupport::None,
+            status: ctx_history_capture::ProviderSourceStatus::Available,
+            unsupported_reason: None,
+            route_provenance: Default::default(),
+        },
+        ctx_history_capture::SourceBackedSelectorAuthority::DiscoveredWinner,
+        ctx_history_capture::SourceBackedRouteDriver::new(|_| Ok(()), |_| false, |_| true),
+    )
+    .unwrap();
+    let dirty_route = route.metadata().route_identity.clone().unwrap();
+    registry.register(route);
+    let watch_catalog = registry.watch_catalog();
+
+    let executor_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_executor_calls = Arc::clone(&executor_calls);
+    let coordinator = CoreRefreshEngine::with_runtime_for_test(
+        Arc::new(move |execution: SourceBackedRefreshExecution<'_>| {
+            observed_executor_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(publish_empty_authoritative_generation(&execution))
+        }),
+        Arc::new(|_data_root, _catalog| Ok(std::collections::BTreeMap::new())),
+        Arc::new(ctx_daemon_runtime::write_daemon_job_status),
+    );
+    coordinator.enqueue_for_test(None);
+    let mut runtime = DaemonRuntime::default();
+    run_daemon_scheduler_cycle_with_activity(
+        &daemon_args(),
+        &data_root,
+        &mut runtime,
+        None,
+        true,
+        None,
+        Some(&coordinator),
+    )
+    .unwrap();
+    assert_eq!(executor_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Run one semantic Drain slice so continuation is pending and fair turn is cleared.
+    let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    {
+        let _jobs = install_jobs(
+            calls.clone(),
+            Some(json!({
+                "status": "budget_exhausted",
+                "semantic_progress_sequence": 1,
+                "source_records_decoded": 1,
+                "source_generation_ready": false,
+                "source_work_remaining": true,
+            })),
+        );
+        let drained = run_daemon_scheduler_cycle_with_activity(
+            &daemon_args(),
+            &data_root,
+            &mut runtime,
+            None,
+            true,
+            None,
+            Some(&coordinator),
+        )
+        .unwrap();
+        assert!(drained.continue_immediately);
+    }
+    assert!(!runtime.sidecar_drain.semantic_turn_pending);
+    assert_eq!(calls.borrow().len(), 1);
+
+    // Install the watch catalog whose automatic root sits inside `data_root` so
+    // exact dirty-route admission fails without running the executor or clearing
+    // the due dirty route.
+    coordinator.install_watch_catalog(watch_catalog);
+    coordinator.record_watch_routes(
+        [(dirty_route.clone(), EventWatermark::new(1, 1))],
+        source_route_ledger_now_ms().saturating_sub(10_000),
+    );
+    assert_eq!(
+        coordinator.next_dirty_route_due_in_ms(source_route_ledger_now_ms()),
+        Some(0)
+    );
+    let failed_dirty = run_daemon_scheduler_cycle_with_activity(
+        &daemon_args(),
+        &data_root,
+        &mut runtime,
+        None,
+        true,
+        None,
+        Some(&coordinator),
+    )
+    .unwrap();
+    assert!(failed_dirty.failed);
+    assert!(!failed_dirty.did_work);
+    assert_eq!(
+        coordinator.next_dirty_route_due_in_ms(source_route_ledger_now_ms()),
+        Some(0),
+        "failed dirty-route admission leaves the route immediately due"
+    );
+    assert!(
+        !failed_dirty.continue_immediately,
+        "failed dirty-route admission must back off via daemon_wait_plan instead of hot-spinning"
+    );
+    assert!(
+        runtime.sidecar_drain.semantic_turn_pending,
+        "failed dirty-route admission must arm a bounded semantic fair turn so semantic does not starve"
+    );
+    assert_eq!(executor_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // On the next wakeup, semantic runs its bounded fair turn instead of retrying the broken admission.
+    {
+        let _jobs = install_jobs(
+            calls.clone(),
+            Some(json!({
+                "status": "budget_exhausted",
+                "semantic_progress_sequence": 2,
+                "source_records_decoded": 1,
+                "source_generation_ready": false,
+                "source_work_remaining": true,
+            })),
+        );
+        let semantic_step = run_daemon_scheduler_cycle_with_activity(
+            &daemon_args(),
+            &data_root,
+            &mut runtime,
+            None,
+            true,
+            None,
+            Some(&coordinator),
+        )
+        .unwrap();
+        assert!(semantic_step.did_work);
+    }
+    assert_eq!(calls.borrow().len(), 2);
+    assert_eq!(executor_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

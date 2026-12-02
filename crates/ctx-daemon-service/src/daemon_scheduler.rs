@@ -286,7 +286,7 @@ where
 
 fn resume_pending_semantic_after_core_refresh(
     data_root: &Path,
-    runtime: &DaemonRuntime,
+    runtime: &mut DaemonRuntime,
     cycle: &DaemonSchedulerCycleContext<'_>,
     query_generation: Option<u64>,
     source_refresh: Option<&CoreRefreshEngine>,
@@ -298,6 +298,17 @@ fn resume_pending_semantic_after_core_refresh(
         || !semantic_catch_up_pending(data_root, runtime, cycle.semantic_enabled, cycle.deadline)
     {
         return iteration;
+    }
+    let dirty_core_still_due =
+        daemon_scheduled_refresh_due(source_refresh, source_route_ledger_now_ms());
+    if dirty_core_still_due {
+        if !iteration.did_work {
+            if iteration.failed {
+                runtime.sidecar_drain.semantic_turn_pending = true;
+            }
+            return iteration;
+        }
+        runtime.sidecar_drain.semantic_turn_pending = true;
     }
     if daemon_foreground_query_preempts(cycle.query_activity, query_generation) {
         if let Some(activity) = cycle.query_activity {

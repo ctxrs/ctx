@@ -462,16 +462,18 @@ impl SemanticVectorStore {
         self.flat
             .finish_reconciliation_view_coordinated()
             .map_err(anyhow::Error::new)?;
-        self.conn.execute(
-            "DELETE FROM semantic_maintenance_state WHERE key = ?1",
-            [FULL_REBUILD_STATE],
-        )?;
         frontier.flat_publication = self
             .flat
             .active_publication_token()
             .map_err(anyhow::Error::new)?;
         frontier.flat_staging = None;
-        self.store_source_frontier(frontier)?;
+        let transaction = self.conn.transaction()?;
+        transaction.execute(
+            "DELETE FROM semantic_maintenance_state WHERE key = ?1",
+            [FULL_REBUILD_STATE],
+        )?;
+        super::commit_frontier_after_flat(&transaction, frontier, None, false)?;
+        transaction.commit()?;
         Ok(Some(SourceBackedSemanticOutcome {
             work_remaining: true,
             full_rebuild_boundary: true,

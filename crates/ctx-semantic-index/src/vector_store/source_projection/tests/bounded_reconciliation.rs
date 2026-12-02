@@ -402,7 +402,7 @@ fn post_crash_source_finalization_resume_does_not_double_count_completed_source(
 
     // Fail right after Flat commits source 0's receipt, leaving frontier still
     // pointing at source 0 with `source_scan_complete == true`.
-    store.flat.fail_after_source_publication_commit_once();
+    store.flat.fail_after_source_finalization_once();
     let injected = store.reconcile_source_backed_index_one_durable_boundary_with_progress_details(
         &index,
         &mut builder,
