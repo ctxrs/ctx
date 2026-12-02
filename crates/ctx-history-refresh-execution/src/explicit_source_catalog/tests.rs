@@ -755,4 +755,121 @@ mod tests {
         assert_ne!(alpha.session_id, beta.session_id);
         assert_ne!(alpha.source, beta.source);
     }
+
+    #[test]
+    fn upgrading_explicit_pi_route_from_unqualified_to_lineage_retires_legacy_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_root = temp.path().join("data");
+        let pi_root = temp.path().join("pi-explicit-upgrade");
+        fs::create_dir_all(&pi_root).unwrap();
+        fs::write(
+            pi_root.join("session.jsonl"),
+            concat!(
+                r#"{"type":"session","version":3,"id":"legacy-pi-session","timestamp":"2026-11-16T00:00:00.000Z","cwd":"/tmp/proj"}"#,
+                "\n",
+                r#"{"type":"message","id":"msg-1","parentId":null,"timestamp":"2026-11-16T00:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"v2.5 explicit pi body"}],"timestamp":1794787201000}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let source = provider_source_for_path(CaptureProvider::Pi, pi_root);
+        let upsert = upsert_explicit_source(&data_root, &source).unwrap();
+        let index_root = data_root.join("search/lexical");
+        let writer = ctx_history_index::WriterOptions {
+            indexer_threads: 1,
+            memory_bytes: 32 * 1024 * 1024,
+        };
+
+        // 1. Index the explicit Pi route with legacy unqualified (`None`) lineage,
+        // matching v2.5.0 indexes prior to per-path lineage scoping.
+        let mut legacy_registry = SourceBackedProviderRegistry::new();
+        ctx_history_capture::register_landed_source_backed_route_with_data_root(
+            &mut legacy_registry,
+            source.clone(),
+            SourceBackedRouteSelection::ExplicitManual,
+            &data_root,
+        )
+        .unwrap();
+        let legacy_receipt = ctx_history_capture::refresh_source_backed_generation(
+            &index_root,
+            &legacy_registry,
+            writer.clone(),
+        )
+        .unwrap();
+        assert!(
+            legacy_receipt.failed_routes.is_empty(),
+            "{legacy_receipt:?}"
+        );
+        assert_eq!(legacy_receipt.sources.len(), 1);
+        assert!(matches!(
+            legacy_receipt.sources[0].observation().source().anchor(),
+            ctx_history_core::SourceAnchor::ProviderNative {
+                key: ctx_history_core::TypedKey::Utf8(_),
+                ..
+            }
+        ));
+
+        // 2. Refresh the same route with v2.6.0 catalog lineage (`Some(lineage)`).
+        // The lineage-scoped adapter must claim and atomically retire the legacy
+        // unqualified base source instead of failing with UnclaimedBaseSource.
+        let mut upgraded_registry = SourceBackedProviderRegistry::new();
+        register_enabled_catalog_route(
+            &data_root,
+            &mut upgraded_registry,
+            source,
+            upsert.catalog_lineage,
+            &[],
+        )
+        .unwrap();
+        let upgraded_receipt = ctx_history_capture::refresh_source_backed_generation(
+            &index_root,
+            &upgraded_registry,
+            writer.clone(),
+        )
+        .unwrap();
+        assert!(
+            upgraded_receipt.failed_routes.is_empty(),
+            "{upgraded_receipt:?}"
+        );
+        assert!(
+            upgraded_receipt.logical_source_failures.is_empty(),
+            "{upgraded_receipt:?}"
+        );
+        assert_eq!(upgraded_receipt.sources.len(), 1);
+        assert_eq!(upgraded_receipt.removals.len(), 1);
+        assert!(matches!(
+            upgraded_receipt.sources[0].observation().source().anchor(),
+            ctx_history_core::SourceAnchor::ProviderNative {
+                key: ctx_history_core::TypedKey::Composite(_),
+                ..
+            }
+        ));
+
+        let index = ctx_history_index::VerifiedIndex::open_pinned(&index_root).unwrap();
+        let manifest = index.try_manifest().unwrap();
+        assert_eq!(manifest.sources.len(), 1);
+        let items = index
+            .core_source_event_page(manifest.sources[0].observation().source(), None, 64)
+            .unwrap()
+            .items;
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].core_record.content.normalized_body.as_deref(),
+            Some("v2.5 explicit pi body")
+        );
+
+        // 3. Subsequent refresh is clean with no churn or residual legacy sources.
+        let steady_receipt = ctx_history_capture::refresh_source_backed_generation(
+            &index_root,
+            &upgraded_registry,
+            writer,
+        )
+        .unwrap();
+        assert!(
+            steady_receipt.failed_routes.is_empty(),
+            "{steady_receipt:?}"
+        );
+        assert!(steady_receipt.removals.is_empty(), "{steady_receipt:?}");
+    }
 }

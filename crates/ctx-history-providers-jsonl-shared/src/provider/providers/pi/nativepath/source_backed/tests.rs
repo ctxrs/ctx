@@ -364,9 +364,9 @@ fn pi_adapter_owns_respects_source_anchor_scope() {
 
     assert!(adapter_a.owns_source(&source_a));
     assert!(!adapter_a.owns_source(&source_b));
-    assert!(!adapter_a.owns_source(&unqualified_source));
+    assert!(adapter_a.owns_source(&unqualified_source));
 
     assert!(adapter_b.owns_source(&source_b));
     assert!(!adapter_b.owns_source(&source_a));
-    assert!(!adapter_b.owns_source(&unqualified_source));
+    assert!(adapter_b.owns_source(&unqualified_source));
 }

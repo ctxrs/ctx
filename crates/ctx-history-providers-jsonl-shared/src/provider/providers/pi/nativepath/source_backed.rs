@@ -130,8 +130,11 @@ impl<R> PiJsonlAdapter<R> {
             ) => {
                 matches!(parts.first(), Some(TypedKey::Bytes(bytes)) if bytes.as_slice() == lineage)
             }
+            // Route base sources are already scoped to `self.route_identity`,
+            // so a lineage-scoped Pi adapter also claims legacy unqualified
+            // anchors from pre-2.6.0 indexes to retire them atomically on upgrade.
             (
-                SourceAnchorScope::Unqualified,
+                SourceAnchorScope::Lineage(_) | SourceAnchorScope::Unqualified,
                 SourceAnchor::ProviderNative {
                     key: TypedKey::Utf8(_) | TypedKey::Bytes(_),
                     ..
