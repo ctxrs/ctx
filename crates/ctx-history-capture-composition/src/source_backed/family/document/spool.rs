@@ -12,11 +12,10 @@ use ctx_history_source_io::PROVIDER_JSONL_INVENTORY_MAX_METADATA_ENTRIES;
 /// source-inventory entry ceiling.
 const LOGICAL_SNAPSHOT_SPOOL_MAX_CORE_RECORDS: usize =
     PROVIDER_JSONL_INVENTORY_MAX_METADATA_ENTRIES;
-/// This matches the existing bounded source-document catalog byte ceiling.
-/// Independent file scans remain bounded per leaf and by the shared worker
-/// cap; large database leaves use serial direct streaming instead.
+/// This per-source bound preserves failure isolation for append-based logical
+/// snapshots. Exhaustive SQLite leaves stream directly into their staged
+/// generation and do not consume this spool.
 const LOGICAL_SNAPSHOT_SPOOL_MAX_ENCODED_BYTES: usize = 256 * 1024 * 1024;
-
 pub struct DeferredCoreRecords {
     file: std::fs::File,
     budget: DeferredCoreRecordBudget,
@@ -543,5 +542,13 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn production_logical_spool_has_per_source_encoded_byte_ceiling() {
+        assert_eq!(
+            DeferredCoreRecordLimits::PRODUCTION.encoded_bytes,
+            LOGICAL_SNAPSHOT_SPOOL_MAX_ENCODED_BYTES
+        );
     }
 }

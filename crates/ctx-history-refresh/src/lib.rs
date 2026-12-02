@@ -32,6 +32,7 @@ use ctx_history_capture::{
     validate_automatic_provider_source_roots_outside_data_root, DiscoveryContext, RouteObservation,
     SourceBackedCoordinatorError, SourceBackedRouteControlExpectation, SourceBackedRouteError,
     SourceBackedRouteErrorKind, SourceBackedSourceFailureClass, SourceBackedWatchCatalog,
+    SourceBackedWatchTargetKind,
 };
 #[cfg(test)]
 use ctx_history_capture_model::{DiscoveryReport, ProviderSourceStatus};

@@ -36,6 +36,10 @@ use super::*;
 
 mod document_lifecycle;
 
+thread_local! {
+    pub(super) static FORBID_NO_IO_DOCUMENT_SPOOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[derive(Debug, thiserror::Error)]
 enum TestWorkerFailure {
     #[error("injected worker failure")]
@@ -790,6 +794,12 @@ struct NoIoDocumentSpool {
 
 impl DocumentRecordSpool for NoIoDocumentSpool {
     fn new(_resources: SourceBackedRouteResources) -> SourceBackedRouteResult<Self> {
+        FORBID_NO_IO_DOCUMENT_SPOOL.with(|forbid| {
+            assert!(
+                !forbid.get(),
+                "non-replayable replacement allocated a logical spool"
+            );
+        });
         Ok(Self::default())
     }
 

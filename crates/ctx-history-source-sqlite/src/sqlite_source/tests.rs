@@ -1041,3 +1041,21 @@ fn windows_system_io_not_found_maps_to_sqlite_io_not_found() {
         SqliteSourceAccessError::SnapshotUnavailable { .. }
     ));
 }
+
+#[test]
+fn zero_byte_sqlite_database_falls_back_from_exhaustive_wal_probe() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_root = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("empty.db");
+    fs::write(&db_path, []).unwrap();
+
+    let authority = retain_parent_in_data_root(data_root.path(), temp.path());
+    let snapshot = authority
+        .open_exhaustive_snapshot_with_progress(OsStr::new("empty.db"), |_| Ok::<(), ()>(()))
+        .expect("0-byte database should fall back cleanly from WAL header probe");
+    assert_eq!(
+        snapshot.strategy(),
+        SqliteSourceSnapshotStrategy::CopiedFamily
+    );
+    snapshot.seal().unwrap();
+}

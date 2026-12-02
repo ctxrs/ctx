@@ -1,5 +1,32 @@
 use super::*;
 
+pub(super) fn read_at_exact(
+    file: &File,
+    mut offset: u64,
+    mut buffer: &mut [u8],
+) -> std::io::Result<()> {
+    while !buffer.is_empty() {
+        #[cfg(unix)]
+        let read = std::os::unix::fs::FileExt::read_at(file, buffer, offset)?;
+        #[cfg(windows)]
+        let read = std::os::windows::fs::FileExt::seek_read(file, buffer, offset)?;
+        #[cfg(not(any(unix, windows)))]
+        let read = return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "positioned reads are unsupported on this platform",
+        ));
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short positioned read",
+            ));
+        }
+        offset = offset.saturating_add(read as u64);
+        buffer = &mut buffer[read..];
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(in super::super) enum ExpectedObjectKind {
     Directory,
@@ -44,6 +71,32 @@ impl NativeFileState {
         self.identity.hash_into(digest);
         digest.update(self.length.to_le_bytes());
         self.platform.hash_into(digest);
+    }
+
+    pub(super) fn read_named(
+        path: &Path,
+        expected_kind: ExpectedObjectKind,
+    ) -> SqliteSourceAccessResult<Self> {
+        let metadata =
+            std::fs::symlink_metadata(path).map_err(|source| SqliteSourceAccessError::Io {
+                operation: "reading named SQLite source metadata",
+                path: path.to_path_buf(),
+                source,
+            })?;
+        validate_opened_metadata(path, &metadata, expected_kind)?;
+        let (identity, platform) =
+            platform_file_state_from_metadata(&metadata).map_err(|source| {
+                SqliteSourceAccessError::Io {
+                    operation: "reading named SQLite source identity",
+                    path: path.to_path_buf(),
+                    source,
+                }
+            })?;
+        Ok(Self {
+            identity,
+            length: metadata.len(),
+            platform,
+        })
     }
 }
 
@@ -158,6 +211,37 @@ fn platform_file_state(
             changed_seconds: metadata.ctime(),
             changed_nanoseconds: metadata.ctime_nsec(),
         },
+    ))
+}
+
+#[cfg(unix)]
+fn platform_file_state_from_metadata(
+    metadata: &Metadata,
+) -> std::io::Result<(NativeFileIdentity, PlatformFileState)> {
+    use std::os::unix::fs::MetadataExt;
+
+    Ok((
+        NativeFileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
+        PlatformFileState {
+            mode: metadata.mode(),
+            modified_seconds: metadata.mtime(),
+            modified_nanoseconds: metadata.mtime_nsec(),
+            changed_seconds: metadata.ctime(),
+            changed_nanoseconds: metadata.ctime_nsec(),
+        },
+    ))
+}
+
+#[cfg(not(unix))]
+fn platform_file_state_from_metadata(
+    _metadata: &Metadata,
+) -> std::io::Result<(NativeFileIdentity, PlatformFileState)> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "named SQLite source identity requires an open-file identity API",
     ))
 }
 

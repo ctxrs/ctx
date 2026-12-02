@@ -122,6 +122,13 @@ impl SourceBackedWatchCatalog {
         self.routes.get(route)?.control.as_ref()
     }
 
+    pub fn route_watch_target_kind(
+        &self,
+        route: &SourceRouteIdentity,
+    ) -> Option<SourceBackedWatchTargetKind> {
+        self.routes.get(route)?.kind
+    }
+
     pub fn target_paths(&self) -> impl Iterator<Item = &Path> {
         self.routes
             .values()
@@ -674,6 +681,10 @@ mod tests {
             database.clone(),
             "opencode_sqlite",
         ));
+        assert_eq!(
+            catalog.route_watch_target_kind(&identity),
+            Some(SourceBackedWatchTargetKind::SqliteDatabase)
+        );
         let targets = catalog.route_targets().next().unwrap().1;
         assert_eq!(targets.len(), 4);
         assert!(targets.contains(&database));
