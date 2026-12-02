@@ -39,5 +39,6 @@ pub(super) fn event_kind(kind: ClaudeEventKind) -> &'static str {
         ClaudeEventKind::Notice => "notice",
         ClaudeEventKind::ToolCall => "tool_call",
         ClaudeEventKind::ToolOutput => "tool_output",
+        ClaudeEventKind::QueueEnqueue => "queue_enqueue",
     }
 }

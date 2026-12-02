@@ -10,6 +10,7 @@ const MAX_PROVIDER_CALL_ID_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RawRecordPreflight {
     pub(super) explicit_result: bool,
+    pub(super) queue_operation: bool,
     pub(super) duplicate_critical: bool,
     output_descriptors: Vec<RawOutputDescriptor>,
 }
@@ -79,6 +80,7 @@ pub(super) fn preflight_record(bytes: &[u8]) -> Result<RawRecordPreflight, serde
     }
     Ok(RawRecordPreflight {
         explicit_result: scanner.explicit_result,
+        queue_operation: scanner.queue_operation,
         duplicate_critical: scanner.duplicate_critical,
         output_descriptors: scanner.output_descriptors,
     })
@@ -112,6 +114,7 @@ struct ResultScanner<'a> {
     bytes: &'a [u8],
     index: usize,
     explicit_result: bool,
+    queue_operation: bool,
     duplicate_critical: bool,
     limit_violation: Option<&'static str>,
     output_descriptors: Vec<RawOutputDescriptor>,
@@ -123,6 +126,7 @@ impl<'a> ResultScanner<'a> {
             bytes,
             index: 0,
             explicit_result: false,
+            queue_operation: false,
             duplicate_critical: false,
             limit_violation: None,
             output_descriptors: Vec::new(),
@@ -246,7 +250,11 @@ impl<'a> ResultScanner<'a> {
         if value.len() > MAX_METADATA_BYTES {
             self.limit_violation = Some("Claude type metadata exceeds 4 KiB");
         }
-        let is_result = raw_label_eq(&self.bytes[value], b"tool_result");
+        let label = &self.bytes[value];
+        if matches!(kind, ObjectKind::Record) && raw_label_eq(label, b"queue-operation") {
+            self.queue_operation = true;
+        }
+        let is_result = raw_label_eq(label, b"tool_result");
         if is_result {
             self.explicit_result = true;
         }

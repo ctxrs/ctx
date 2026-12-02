@@ -41,7 +41,7 @@ fn claude_ownership_revision_reimports_lossy_records_with_stable_identities() {
     ] {
         assert_eq!(
             record.parser_revision,
-            "claude-shared-jsonl-core-activity-v3-record-ownership"
+            "claude-shared-jsonl-core-activity-v4-queue-enqueue"
         );
         assert_eq!(
             record.content.structured_content.as_ref().unwrap()["record_ownership"],

@@ -276,7 +276,11 @@ fn native_primary_owner(record: &CoreRecord) -> bool {
             // discarded these markers and cannot establish ownership.
             source.source_format() == "claude_projects_jsonl_tree"
                 && source.schema_variant() == "claude-nativepath-jsonl-v6"
-                && record.parser_revision == "claude-shared-jsonl-core-activity-v3-record-ownership"
+                && matches!(
+                    record.parser_revision.as_str(),
+                    "claude-shared-jsonl-core-activity-v3-record-ownership"
+                        | "claude-shared-jsonl-core-activity-v4-queue-enqueue"
+                )
                 && record
                     .content
                     .structured_content
