@@ -148,11 +148,7 @@ fn pi_cli_import_search_flow() {
     assert_source_backed_search(&search, "pi", "provider metadata");
 
     drop(daemon);
-    let legacy_generation = publish_pi_predecessor(
-        &data_root(&temp),
-        PI_V10_PARSER_REVISION,
-        true,
-    );
+    let legacy_generation = publish_pi_predecessor(&data_root(&temp), PI_V10_PARSER_REVISION, true);
     assert_ne!(legacy_generation, first_generation);
     assert_eq!(provider_core_counts(&data_root(&temp), "pi"), (2, 7));
     let _daemon = start_source_refresh_daemon(&temp);
@@ -173,7 +169,10 @@ fn pi_cli_import_search_flow() {
         second["sources"][0]["published_generation"], legacy_generation,
         "an unchanged Pi source must not reuse a v10 projection: {second:#}"
     );
-    assert_eq!(pi_parser_revision(&data_root(&temp)), PI_CURRENT_PARSER_REVISION);
+    assert_eq!(
+        pi_parser_revision(&data_root(&temp)),
+        PI_CURRENT_PARSER_REVISION
+    );
 
     drop(_daemon);
     let v13_generation = publish_pi_predecessor(&data_root(&temp), PI_V13_PARSER_REVISION, false);
@@ -188,8 +187,14 @@ fn pi_cli_import_search_flow() {
         "--format=json",
     ]));
     assert_authoritative_provider_publication(&v13_refresh);
-    assert_ne!(v13_refresh["sources"][0]["published_generation"], v13_generation);
-    assert_eq!(pi_parser_revision(&data_root(&temp)), PI_CURRENT_PARSER_REVISION);
+    assert_ne!(
+        v13_refresh["sources"][0]["published_generation"],
+        v13_generation
+    );
+    assert_eq!(
+        pi_parser_revision(&data_root(&temp)),
+        PI_CURRENT_PARSER_REVISION
+    );
 
     let records = provider_core_records(&data_root(&temp), "pi");
     assert_eq!(provider_core_counts(&data_root(&temp), "pi"), (2, 7));
@@ -200,7 +205,10 @@ fn pi_cli_import_search_flow() {
         .session_id;
     for record in &records {
         assert_eq!(record.root_session_id, None);
-        assert_eq!(serde_json::to_value(record.agent_scope).unwrap(), json!("primary"));
+        assert_eq!(
+            serde_json::to_value(record.agent_scope).unwrap(),
+            json!("primary")
+        );
         if record.provider_session_id.as_deref() == Some(PI_V10_CHILD_SESSION_ID) {
             assert_eq!(record.parent_session_id, Some(parent_session_id));
             assert_eq!(
@@ -264,7 +272,11 @@ fn pi_primary_filters_exclude_omp_subagent_transcripts() {
     let subagent_dir = project.join("2026-11-16T00-00-00-000Z_pi-primary-scope");
     fs::create_dir_all(&subagent_dir).unwrap();
     let subagent = subagent_dir.join("Researcher.jsonl");
-    write_pi_session_jsonl(&subagent, "pi-omp-subagent-scope", "pi subagent scope oracle");
+    write_pi_session_jsonl(
+        &subagent,
+        "pi-omp-subagent-scope",
+        "pi subagent scope oracle",
+    );
     let mut lines = fs::read_to_string(&subagent).unwrap();
     lines = lines.replacen(
         "\"cwd\":\"/workspace\"",
@@ -310,7 +322,10 @@ fn pi_primary_filters_exclude_omp_subagent_transcripts() {
     ]));
     let primary_text = serde_json::to_string(&primary_only).unwrap();
     assert!(primary_text.contains("pi-primary-scope"), "{primary_text}");
-    assert!(!primary_text.contains("pi-omp-subagent-scope"), "{primary_text}");
+    assert!(
+        !primary_text.contains("pi-omp-subagent-scope"),
+        "{primary_text}"
+    );
 
     let listed = json_output(ctx(&temp).args([
         "list",
@@ -324,7 +339,10 @@ fn pi_primary_filters_exclude_omp_subagent_transcripts() {
     ]));
     let listed_text = serde_json::to_string(&listed).unwrap();
     assert!(listed_text.contains("pi-primary-scope"), "{listed_text}");
-    assert!(!listed_text.contains("pi-omp-subagent-scope"), "{listed_text}");
+    assert!(
+        !listed_text.contains("pi-omp-subagent-scope"),
+        "{listed_text}"
+    );
 
     let archive = temp.path().join("pi-scope-archive");
     let exported = json_output(ctx(&temp).args([
@@ -364,16 +382,14 @@ fn pi_primary_filters_exclude_omp_subagent_transcripts() {
         !restored_primary_text.contains("pi-omp-subagent-scope"),
         "{restored_primary_text}"
     );
-    let restored_listed = json_output(ctx(&restored).args([
-        "list",
-        "events",
-        "--scope",
-        "primary",
-        "--format",
-        "json",
-    ]));
+    let restored_listed = json_output(
+        ctx(&restored).args(["list", "events", "--scope", "primary", "--format", "json"]),
+    );
     let restored_listed_text = serde_json::to_string(&restored_listed).unwrap();
-    assert!(restored_listed_text.contains("pi-primary-scope"), "{restored_listed_text}");
+    assert!(
+        restored_listed_text.contains("pi-primary-scope"),
+        "{restored_listed_text}"
+    );
     assert!(
         !restored_listed_text.contains("pi-omp-subagent-scope"),
         "{restored_listed_text}"
