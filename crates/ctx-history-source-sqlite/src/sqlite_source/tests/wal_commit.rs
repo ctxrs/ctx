@@ -307,3 +307,71 @@ fn unavailable_wal_headers_deny_replay_but_allow_private_capture() {
         .revalidate()
         .unwrap();
 }
+
+#[test]
+fn zero_byte_database_with_wal_never_unlinks_or_modifies_provider_wal() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let database = temp.path().join("provider.sqlite");
+    let wal = temp.path().join("provider.sqlite-wal");
+    fs::write(&database, b"").unwrap();
+    let original_wal = b"provider-owned-wal-sidecar-bytes".to_vec();
+    fs::write(&wal, &original_wal).unwrap();
+    let wal_meta_before = fs::metadata(&wal).unwrap();
+
+    let authority = retain_parent_in_data_root(data.path(), temp.path());
+
+    // Incremental pinned WAL path must reject the 0-byte DB without touching -wal.
+    let inc =
+        authority.open_incremental_snapshot_with_progress(OsStr::new("provider.sqlite"), |_| {
+            Ok::<_, ()>(())
+        });
+    assert!(matches!(
+        inc,
+        Err(SqliteSourceProgressError::Source(
+            SqliteSourceAccessError::SnapshotUnavailable { .. }
+        ))
+    ));
+    assert_eq!(fs::read(&wal).unwrap(), original_wal);
+    assert_eq!(fs::metadata(&wal).unwrap().ino(), wal_meta_before.ino());
+
+    // Exhaustive and selective paths must also leave -wal completely untouched.
+    let _ = authority
+        .open_exhaustive_snapshot_with_progress(OsStr::new("provider.sqlite"), |_| Ok::<_, ()>(()));
+    assert_eq!(fs::read(&wal).unwrap(), original_wal);
+    assert_eq!(fs::metadata(&wal).unwrap().ino(), wal_meta_before.ino());
+
+    let _ = authority.open_selected_tables_snapshot_with_progress(
+        OsStr::new("provider.sqlite"),
+        &["messages"],
+        |_| Ok::<_, ()>(()),
+    );
+    assert_eq!(fs::read(&wal).unwrap(), original_wal);
+    assert_eq!(fs::metadata(&wal).unwrap().ino(), wal_meta_before.ino());
+
+    // Even if a database is truncated to 0 bytes after admission, the ctx-unix-ro
+    // VFS xDelete refusal prevents SQLite's pagerOpenWalIfPresent from unlinking -wal.
+    let encoded_path =
+        url::form_urlencoded::byte_serialize(database.as_os_str().as_encoded_bytes())
+            .collect::<String>();
+    let uri = format!("file:{encoded_path}?mode=ro&readonly_shm=1&vfs=ctx-unix-ro");
+    if let Ok(conn) = Connection::open_with_flags(
+        &uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | rusqlite::OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
+            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    ) {
+        let _ = conn.execute_batch("BEGIN DEFERRED; SELECT name FROM sqlite_master;");
+    }
+    assert!(
+        wal.exists(),
+        "ctx-unix-ro VFS must never unlink provider -wal"
+    );
+    assert_eq!(fs::read(&wal).unwrap(), original_wal);
+    assert_eq!(fs::metadata(&wal).unwrap().ino(), wal_meta_before.ino());
+}
