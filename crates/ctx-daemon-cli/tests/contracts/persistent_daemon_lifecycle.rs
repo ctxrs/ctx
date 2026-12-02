@@ -1001,7 +1001,10 @@ mod native {
             let last = harness.daemon_status();
             if last["running"] == true
                 && last["core_refresh_endpoint"]["available"] == true
-                && previous_pid.is_none_or(|previous| live_pid(&last) != previous)
+                && json_u32(&last, "live_pid").is_some_and(|pid| {
+                    json_u32(&last["core_refresh_endpoint"], "owner_pid") == Some(pid)
+                        && previous_pid.is_none_or(|previous| pid != previous)
+                })
             {
                 return last;
             }
