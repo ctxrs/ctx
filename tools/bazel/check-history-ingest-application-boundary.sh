@@ -95,7 +95,7 @@ printf '%s\n' \
   '//crates/ctx-cli-presentation:lib' \
   '//crates/ctx-cli-presentation:qualification_lib' \
   '//crates/ctx-cli:ctx' \
-  '//crates/ctx-cli:ctx_auto_upgrade_acceptance_fixture' \
+  '//crates/ctx-cli:ctx_auto_upgrade_acceptance_fixture_bin' \
   '//crates/ctx-cli:ctx_hosted_uninstall_test_host' \
   '//crates/ctx-cli:ctx_upgrade_test_harness' \
   '//crates/ctx-history-cli:lib' \
