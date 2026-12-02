@@ -125,16 +125,20 @@ fn completed_opencode_migration_uses_v2_without_duplicates_or_resurrection() {
     .unwrap();
     assert_eq!(
         writer
-            .query_row("select value from kv where key='migration.v1-v2'", [], |row| row
-                .get::<_, String>(0))
+            .query_row(
+                "select value from kv where key='migration.v1-v2'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
             .unwrap(),
         "{\"phase\":\"completed\"}"
     );
-    writer.execute_batch(
-        "delete from session_message where id='message-deleted';
+    writer
+        .execute_batch(
+            "delete from session_message where id='message-deleted';
          delete from session_v2 where id='session-2';",
-    )
-    .unwrap();
+        )
+        .unwrap();
     let migrated = refresh();
     assert!(migrated.failed_routes.is_empty());
     assert_eq!(migrated.sources[0].counts().retained_records, 1);

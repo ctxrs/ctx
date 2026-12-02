@@ -122,6 +122,7 @@ daemon_worker_tests.rs
 lib.rs
 ports.rs
 query_service/server/dispatch.rs
+query_service/server/semantic_scan.rs
 query_service_transport_tests.rs
 resource_policy.rs
 source_backed_refresh_coordinator/restart_recovery_tests.rs

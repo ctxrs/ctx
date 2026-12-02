@@ -243,3 +243,64 @@ impl<'a, P> HistoryImportHost<'a, P> {
             .context("ingest refresh requested before progress initialization")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        io::Write,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+    };
+
+    use ctx_history_ingest_application::source_stats;
+
+    #[test]
+    fn source_stats_tolerates_live_appends_and_sibling_rename_churn() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("proj-live");
+        fs::create_dir_all(&project).unwrap();
+        let live_file = project.join("active.jsonl");
+        let peer_file = project.join("peer.jsonl");
+        fs::write(&live_file, b"{\"type\":\"user\",\"text\":\"initial\"}\n").unwrap();
+        fs::write(&peer_file, b"{\"type\":\"user\",\"text\":\"peer\"}\n").unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_writer = Arc::clone(&stop);
+        let live_writer = live_file.clone();
+        let project_writer = project.clone();
+        let writer = std::thread::spawn(move || {
+            let mut seq = 0_u64;
+            while !stop_writer.load(Ordering::Relaxed) {
+                if let Ok(mut file) = fs::OpenOptions::new().append(true).open(&live_writer) {
+                    let _ = writeln!(file, "{{\"seq\":{seq}}}");
+                }
+                let tmp = project_writer.join(format!("sessions-index.json.tmp.{seq}"));
+                let index = project_writer.join("sessions-index.json");
+                if fs::write(&tmp, format!("{{\"version\":1,\"seq\":{seq}}}\n")).is_ok() {
+                    let _ = fs::rename(&tmp, &index);
+                }
+                let lock = project_writer.join(format!("transient-{seq}.lock"));
+                if fs::write(&lock, b"1").is_ok() {
+                    let _ = fs::remove_file(&lock);
+                }
+                seq = seq.saturating_add(1);
+            }
+        });
+
+        for _ in 0..25 {
+            let dir_stats = source_stats(temp.path()).unwrap();
+            assert!(dir_stats.files >= 2, "{dir_stats:?}");
+            assert!(dir_stats.bytes > 0, "{dir_stats:?}");
+
+            let file_stats = source_stats(&live_file).unwrap();
+            assert_eq!(file_stats.files, 1);
+            assert!(file_stats.bytes > 0);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+    }
+}

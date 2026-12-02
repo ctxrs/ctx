@@ -39,6 +39,7 @@ def daemon_cli_binary_contract(
     support_deps = _BASE_SUPPORT_DEPS + extra_deps
     support_srcs = [
         "tests/contracts/support.rs",
+        "tests/contracts/support/tempdir_cleanup.rs",
         "//crates/ctx-cli-contract-tests:contract_support_base",
     ]
     support_rustc_flags = []
