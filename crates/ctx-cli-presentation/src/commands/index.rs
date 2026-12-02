@@ -167,15 +167,11 @@ pub fn run_index(
         }
         Some(IndexCommand::Mode(args)) => {
             telemetry.operation = Some(IndexOperation::Mode);
+            if args.interval_minutes.is_some() && args.mode != Some(IndexModeArg::Scheduled) {
+                anyhow::bail!("--interval-minutes applies only to `ctx index mode scheduled`");
+            }
             let report = match args.mode {
-                Some(requested) => {
-                    if args.interval_minutes.is_some() && requested != IndexModeArg::Scheduled {
-                        anyhow::bail!(
-                            "--interval-minutes applies only to `ctx index mode scheduled`"
-                        );
-                    }
-                    mode.update(&data_root, requested, args.interval_minutes)?
-                }
+                Some(requested) => mode.update(&data_root, requested, args.interval_minutes)?,
                 None => mode.current(&data_root)?,
             };
             if parent_json || args.format.is_json() {

@@ -403,3 +403,63 @@ fn stopped_queued_or_running_semantic_work_is_terminal_despite_stale_daemon_stat
         );
     }
 }
+
+#[test]
+fn index_mode_rejects_interval_minutes_without_scheduled_mode() {
+    struct UnusedReadiness;
+    impl super::IndexReadinessPort for UnusedReadiness {
+        fn snapshot(&mut self, _data_root: &std::path::Path) -> anyhow::Result<serde_json::Value> {
+            panic!("snapshot must not be called for `ctx index mode`");
+        }
+    }
+    struct RejectingModePort;
+    impl super::IndexModePort for RejectingModePort {
+        fn current(&mut self, _data_root: &std::path::Path) -> anyhow::Result<serde_json::Value> {
+            panic!("current must not be called when --interval-minutes is invalid");
+        }
+        fn update(
+            &mut self,
+            _data_root: &std::path::Path,
+            _mode: super::IndexModeArg,
+            _interval_minutes: Option<u64>,
+        ) -> anyhow::Result<serde_json::Value> {
+            panic!("update must not be called when --interval-minutes is invalid");
+        }
+    }
+
+    for mode_arg in [
+        None,
+        Some(super::IndexModeArg::Auto),
+        Some(super::IndexModeArg::Manual),
+    ] {
+        let args = super::IndexArgs {
+            format: JsonOutputFormat::Text,
+            command: Some(super::IndexCommand::Mode(super::IndexModeArgs {
+                mode: mode_arg,
+                interval_minutes: Some(30),
+                format: JsonOutputFormat::Text,
+            })),
+            wait_read_only: None,
+        };
+        let stdout_context = RenderContext::for_test(TestContext::pipe(StreamKind::Stdout));
+        let stderr_context = RenderContext::for_test(TestContext::pipe(StreamKind::Stderr));
+        let mut ui = Ui::with_writers(Vec::new(), stdout_context, Vec::new(), stderr_context);
+        let mut telemetry = crate::analytics::IndexTelemetry::default();
+        let error = super::run_index(
+            args,
+            std::path::PathBuf::from("/tmp/unused-ctx-root"),
+            false,
+            &mut telemetry,
+            &mut UnusedReadiness,
+            &mut RejectingModePort,
+            &mut ui,
+        )
+        .expect_err("interval_minutes without `scheduled` must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("--interval-minutes applies only to `ctx index mode scheduled`"),
+            "mode_arg={mode_arg:?}, error={error:#}"
+        );
+    }
+}
