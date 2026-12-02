@@ -65,13 +65,34 @@ pub(super) fn map_open_error(path: &Path, error: AuthorityOpenError) -> SourceIo
     }
 }
 
-pub(super) fn is_loop_or_not_a_directory(error: &io::Error) -> bool {
+fn is_raw_loop_or_not_a_directory(error: &io::Error) -> bool {
     if error.kind() == io::ErrorKind::NotADirectory {
         return true;
     }
     #[cfg(unix)]
     if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
         return true;
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_CANT_RESOLVE_FILENAME: i32 = 1921;
+        if error.raw_os_error() == Some(ERROR_CANT_RESOLVE_FILENAME) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn is_loop_or_not_a_directory(error: &io::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if err
+            .downcast_ref::<io::Error>()
+            .is_some_and(is_raw_loop_or_not_a_directory)
+        {
+            return true;
+        }
+        current = err.source();
     }
     false
 }
@@ -155,5 +176,29 @@ pub(super) fn changed_path(path: &Path) -> SourceIoError {
     SourceIoError::InvalidProviderTranscriptPath {
         path: path.to_path_buf(),
         reason: "provider source changed while its authority handle was retained",
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_loop_or_not_a_directory_walks_wrapped_error_sources() {
+        #[cfg(unix)]
+        let raw_code = libc::ELOOP;
+        #[cfg(windows)]
+        let raw_code = 1921; // ERROR_CANT_RESOLVE_FILENAME
+
+        let raw = io::Error::from_raw_os_error(raw_code);
+        let wrapped = io::Error::new(
+            raw.kind(),
+            ProviderSourceIoContext {
+                path: PathBuf::from("loop"),
+                source: raw,
+            },
+        );
+        assert_eq!(wrapped.raw_os_error(), None);
+        assert!(is_loop_or_not_a_directory(&wrapped));
     }
 }

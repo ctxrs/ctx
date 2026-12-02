@@ -745,7 +745,7 @@ fn revalidate_opened_path(opened: &OpenedProviderSourcePath) -> ctx_history_sour
     }
 }
 
-fn is_filesystem_loop_error(error: &std::io::Error) -> bool {
+fn is_raw_filesystem_loop_error(error: &std::io::Error) -> bool {
     // `ErrorKind::FilesystemLoop` remains unstable (`io_error_more`, #86442) on
     // Rust 1.97.1, so match the platform OS error codes directly.
     #[cfg(unix)]
@@ -762,6 +762,20 @@ fn is_filesystem_loop_error(error: &std::io::Error) -> bool {
         let _ = error;
         false
     }
+}
+
+fn is_filesystem_loop_error(error: &std::io::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(is_raw_filesystem_loop_error)
+        {
+            return true;
+        }
+        current = err.source();
+    }
+    false
 }
 
 fn source_path_error(error: SourceIoError) -> SourcePathError {
