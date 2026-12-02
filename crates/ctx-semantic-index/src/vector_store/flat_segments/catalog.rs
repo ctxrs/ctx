@@ -120,17 +120,25 @@ pub(super) fn load_active_events(
     manifest: &Manifest,
     source_filter: Option<&str>,
 ) -> FlatResult<(Arc<Vec<FlatActiveEvent>>, u64)> {
-    let mut active = BTreeMap::<Uuid, FlatActiveEvent>::new();
-    let mut touched = 0_u64;
+    let mut relevant = Vec::new();
     for descriptor in &manifest.segments {
         if source_filter.is_some_and(|source| descriptor.source_identity_digest != source) {
+            continue;
+        }
+        if descriptor.mutation_count == 0 {
             continue;
         }
         let floor = source_snapshot_generation(manifest, &descriptor.source_identity_digest);
         if descriptor.generation < floor {
             continue;
         }
-        let mutations = load_catalog_mutations(root, contract, descriptor)?;
+        relevant.push(descriptor);
+    }
+
+    let loaded_mutations = load_relevant_catalog_mutations(root, contract, &relevant)?;
+    let mut active = BTreeMap::<Uuid, FlatActiveEvent>::new();
+    let mut touched = 0_u64;
+    for (descriptor, mutations) in relevant.into_iter().zip(loaded_mutations) {
         touched = touched
             .checked_add(u64::try_from(mutations.len()).map_err(|_| {
                 FlatStoreError::Corrupt("catalog mutation count does not fit u64".to_owned())
@@ -170,6 +178,53 @@ pub(super) fn load_active_events(
         }
     }
     Ok((Arc::new(active.into_values().collect()), touched))
+}
+
+fn load_relevant_catalog_mutations(
+    root: &Path,
+    contract: &FlatModelContract,
+    relevant: &[&SegmentDescriptor],
+) -> FlatResult<Vec<Vec<EventMutation>>> {
+    let workers = parallel_segment_workers(relevant.len(), 64);
+    if workers <= 1 {
+        return relevant
+            .iter()
+            .map(|descriptor| load_catalog_mutations(root, contract, descriptor))
+            .collect();
+    }
+    let chunk_size = relevant.len().div_ceil(workers);
+    let results = std::thread::scope(|scope| {
+        let handles = relevant
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|descriptor| load_catalog_mutations(root, contract, descriptor))
+                        .collect::<FlatResult<Vec<_>>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut combined = Vec::with_capacity(relevant.len());
+        for handle in handles {
+            let part = handle.join().map_err(|_| {
+                FlatStoreError::Corrupt("flat catalog mutation loader panicked".to_owned())
+            })??;
+            combined.extend(part);
+        }
+        Ok(combined)
+    });
+    results
+}
+
+pub(super) fn parallel_segment_workers(items: usize, min_items: usize) -> usize {
+    if items < min_items {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, 4)
 }
 
 fn validate_event_locator(

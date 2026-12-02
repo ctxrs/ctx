@@ -83,34 +83,45 @@ pub(super) fn validate_vector_payload(
         .checked_mul(4)
         .ok_or_else(|| FlatStoreError::Corrupt("vector byte length overflow".to_owned()))?;
     for ordinal in 0..count {
-        let start = HEADER_BYTES
+        validate_vector_row(mapping, ordinal, vector_bytes, stride)?;
+    }
+    Ok(())
+}
+
+pub(super) fn validate_vector_row(
+    mapping: &Mmap,
+    ordinal: usize,
+    vector_bytes: usize,
+    stride: usize,
+) -> FlatResult<()> {
+    let start =
+        HEADER_BYTES
             .checked_add(ordinal.checked_mul(stride).ok_or_else(|| {
                 FlatStoreError::Corrupt("vector payload offset overflow".to_owned())
             })?)
             .ok_or_else(|| FlatStoreError::Corrupt("vector payload offset overflow".to_owned()))?;
-        let row = mapping.get(start..start + stride).ok_or_else(|| {
-            FlatStoreError::Corrupt("vector payload is shorter than declared".to_owned())
-        })?;
-        let mut norm_squared = 0.0_f64;
-        for value in row[..vector_bytes].chunks_exact(4) {
-            let value = f32::from_le_bytes([value[0], value[1], value[2], value[3]]);
-            if !value.is_finite() {
-                return Err(FlatStoreError::Corrupt(format!(
-                    "vector {ordinal} contains a non-finite component"
-                )));
-            }
-            norm_squared += f64::from(value) * f64::from(value);
-        }
-        if (norm_squared - 1.0).abs() > NORMALIZED_NORM_SQUARED_TOLERANCE {
+    let row = mapping.get(start..start + stride).ok_or_else(|| {
+        FlatStoreError::Corrupt("vector payload is shorter than declared".to_owned())
+    })?;
+    let mut norm_squared = 0.0_f64;
+    for value in row[..vector_bytes].chunks_exact(4) {
+        let value = f32::from_le_bytes([value[0], value[1], value[2], value[3]]);
+        if !value.is_finite() {
             return Err(FlatStoreError::Corrupt(format!(
-                "vector {ordinal} is not L2-normalized (norm squared {norm_squared})"
+                "vector {ordinal} contains a non-finite component"
             )));
         }
-        if row[vector_bytes..].iter().any(|byte| *byte != 0) {
-            return Err(FlatStoreError::Corrupt(format!(
-                "vector {ordinal} has non-zero alignment padding"
-            )));
-        }
+        norm_squared += f64::from(value) * f64::from(value);
+    }
+    if (norm_squared - 1.0).abs() > NORMALIZED_NORM_SQUARED_TOLERANCE {
+        return Err(FlatStoreError::Corrupt(format!(
+            "vector {ordinal} is not L2-normalized (norm squared {norm_squared})"
+        )));
+    }
+    if row[vector_bytes..].iter().any(|byte| *byte != 0) {
+        return Err(FlatStoreError::Corrupt(format!(
+            "vector {ordinal} has non-zero alignment padding"
+        )));
     }
     Ok(())
 }

@@ -771,3 +771,37 @@ fn upgrade_status_renders_manifest_scope_progress_and_eta_across_widths() {
     );
     assert_fits(&document, &ctx);
 }
+
+#[test]
+fn pending_refresh_held_by_semantic_catch_up_reports_real_wait_and_progress() {
+    let mut report = status_report(true, "ready", "pending");
+    report["lexical"]["generation_id"] = json!("gen-1");
+    report["refresh"]["reason"] = json!("waiting_for_semantic_catch_up");
+    report["daemon"]["running"] = json!(true);
+    report["daemon"]["started_at_ms"] = json!(1_000);
+    report["daemon"]["jobs"] = json!({
+        "core_refresh": {
+            "request_state": "admission_pending",
+            "trigger": "search",
+            "trigger_provenance": "manual",
+            "last_run_at_ms": 1_200,
+        }
+    });
+    report["semantic"]["catch_up"] = json!({
+        "core_generation_id": "gen-1",
+        "status": "budget_exhausted",
+        "sources_completed": 1287,
+        "sources_total": 4000,
+    });
+
+    let ctx = context(120, ColorMode::Never);
+    let rendered = render_report(&ctx, &report).render_plain();
+    let normalized = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        normalized.contains(
+            "History work waiting for semantic catch-up (1287 / 4000 sources, 32%); search request"
+        ),
+        "{rendered}"
+    );
+    assert!(!normalized.contains("waiting for admission"), "{rendered}");
+}

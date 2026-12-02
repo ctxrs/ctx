@@ -660,11 +660,11 @@ fn fixed_e5_http_migrates_legacy_receipts_without_reembedding_across_restart() -
     )?;
     let current = SourceBackedSemanticGeneration::from_verified_index(&index, model_contract)?;
     assert_ne!(legacy.contract_fingerprint, current.contract_fingerprint);
-    assert_eq!(legacy.trusted_legacy_contract_fingerprint, None);
-    assert_eq!(
-        current.trusted_legacy_contract_fingerprint.as_deref(),
-        Some(legacy.contract_fingerprint.as_str())
-    );
+    assert!(legacy.trusted_legacy_contract_fingerprints.is_empty());
+    assert!(current
+        .trusted_legacy_contract_fingerprints
+        .iter()
+        .any(|fingerprint| fingerprint == &legacy.contract_fingerprint));
 
     let mut store = SemanticVectorStore::open(&fixture.semantic_path, model_contract)?;
     let mut builder = CoreBuilder::default();

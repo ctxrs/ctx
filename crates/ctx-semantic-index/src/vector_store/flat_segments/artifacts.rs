@@ -47,7 +47,6 @@ pub(super) fn load_and_validate_segment(
         descriptor.generation,
     )?;
     Ok(LoadedSegment {
-        descriptor: descriptor.clone(),
         vectors,
         metadata,
         stride_bytes,

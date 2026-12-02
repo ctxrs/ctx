@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import tomllib
 from collections import Counter, defaultdict
 from collections.abc import Mapping
@@ -550,26 +551,44 @@ def exact_bound_urls(row: dict[str, Any], label: str) -> list[str]:
 
 
 def validate_evidence_url_reachable(
-    url: str, opener: Callable[..., Any] = urlopen
+    url: str,
+    opener: Callable[..., Any] = urlopen,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> None:
+    transient_statuses = {429, 502, 503, 504}
+    max_attempts = 4
+
     def request(method: str) -> None:
-        headers = {"Range": "bytes=0-0"} if method == "GET" else {}
+        headers = {"User-Agent": "ctx-docs-check/1.0"}
+        if method == "GET":
+            headers["Range"] = "bytes=0-0"
         with opener(Request(url, method=method, headers=headers), timeout=15) as response:
             status = getattr(response, "status", response.getcode())
             if not 200 <= status < 300:
                 fail(f"evidence URL returned HTTP {status}: {url}")
 
+    def request_with_retries(method: str, label: str) -> None:
+        for attempt in range(max_attempts):
+            try:
+                request(method)
+                return
+            except HTTPError as exc:
+                if method == "HEAD" and exc.code in {405, 501}:
+                    raise
+                if exc.code in transient_statuses and attempt + 1 < max_attempts:
+                    sleep(float(1 << attempt))
+                    continue
+                fail(f"evidence URL {label} returned HTTP {exc.code}: {url}")
+            except (URLError, OSError) as exc:
+                if attempt + 1 < max_attempts:
+                    sleep(float(1 << attempt))
+                    continue
+                fail(f"evidence URL {label} failed for {url}: {exc}")
+
     try:
-        request("HEAD")
-    except HTTPError as exc:
-        if exc.code not in {405, 501}:
-            fail(f"evidence URL HEAD returned HTTP {exc.code}: {url}")
-        try:
-            request("GET")
-        except (HTTPError, URLError, OSError) as fallback_exc:
-            fail(f"evidence URL fallback GET failed for {url}: {fallback_exc}")
-    except (URLError, OSError) as exc:
-        fail(f"evidence URL HEAD failed for {url}: {exc}")
+        request_with_retries("HEAD", "HEAD")
+    except HTTPError:
+        request_with_retries("GET", "fallback GET")
 
 
 def relative_file(path_text: Any, label: str) -> Path:

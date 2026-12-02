@@ -28,7 +28,13 @@ use serde_json::{json, Value};
 
 use crate::compact_json;
 
-use super::query_service::{daemon_query_request, DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION};
+mod daemon_scan;
+
+#[cfg(test)]
+use super::query_service::DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION;
+use daemon_scan::daemon_query_embedding;
+#[cfg(test)]
+use daemon_scan::{daemon_query_embedding_request, parse_daemon_query_embedding_response};
 
 const SEMANTIC_GENERATION_POLL_INTERVAL: StdDuration = StdDuration::from_millis(100);
 
@@ -127,7 +133,7 @@ where
             }
         }
         checkpoint()?;
-        match SemanticQueryPin::preflight(pin.verified_index(), data_root, &contract) {
+        match SemanticQueryPin::preflight_readiness(pin.verified_index(), data_root, &contract) {
             Ok(_) => {
                 checkpoint()?;
                 return Ok(pin);
@@ -545,7 +551,7 @@ impl SemanticQuerySession<'_> {
         data_root: &'a Path,
     ) -> std::result::Result<SemanticQuerySession<'a>, SemanticQueryError> {
         let contract = selected_semantic_contract(data_root).map_err(SemanticQueryError::from)?;
-        let pin = SemanticQueryPin::preflight(index, data_root, &contract)
+        let pin = SemanticQueryPin::preflight_lazy(index, data_root, &contract)
             .map_err(SemanticQueryError::from)?;
         Ok(SemanticQuerySession {
             pin,
@@ -637,6 +643,61 @@ impl SemanticQuerySession<'_> {
         filter: &CompiledSearchFilter,
         candidate_limit: usize,
     ) -> std::result::Result<(Vec<EventSearchCandidate>, Value), SemanticQueryError> {
+        if matches!(self.embedding_source, SemanticQueryEmbeddingSource::Daemon)
+            && self
+                .pin
+                .requires_embedding(self.index)
+                .map_err(SemanticQueryError::from)?
+        {
+            if let Some(result) = daemon_scan::try_daemon_scan_generation(
+                self.data_root,
+                self.index,
+                &self.contract,
+                &self.pin,
+                filter,
+                &self.embeddings,
+                candidate_limit,
+            )
+            .map_err(SemanticQueryError::from)?
+            {
+                return Ok(result);
+            }
+        }
+        self.pin
+            .search(self.index, filter, &self.embeddings, candidate_limit)
+            .map_err(SemanticQueryError::from)
+    }
+
+    #[cfg(test)]
+    fn search_with_daemon_request<SendRequest>(
+        &mut self,
+        filter: &CompiledSearchFilter,
+        candidate_limit: usize,
+        send_request: SendRequest,
+    ) -> std::result::Result<(Vec<EventSearchCandidate>, Value), SemanticQueryError>
+    where
+        SendRequest: FnMut(Value) -> Result<Option<Value>>,
+    {
+        if matches!(self.embedding_source, SemanticQueryEmbeddingSource::Daemon)
+            && self
+                .pin
+                .requires_embedding(self.index)
+                .map_err(SemanticQueryError::from)?
+        {
+            if let Some(result) = daemon_scan::try_daemon_scan_generation_with(
+                self.index,
+                &self.contract,
+                &self.pin,
+                filter,
+                &self.embeddings,
+                candidate_limit,
+                send_request,
+            )
+            .map_err(SemanticQueryError::from)?
+            {
+                return Ok(result);
+            }
+        }
         self.pin
             .search(self.index, filter, &self.embeddings, candidate_limit)
             .map_err(SemanticQueryError::from)
@@ -866,116 +927,6 @@ impl From<SemanticQueryError> for HistorySemanticError {
             SemanticQueryError::Failed { detail } => Self::failed(detail),
         }
     }
-}
-
-fn daemon_query_embedding(
-    data_root: &Path,
-    contract: &SemanticModelContract,
-    semantic_text: &str,
-) -> Result<Option<(Vec<f32>, u64)>> {
-    let Some(response) = daemon_query_request(
-        data_root,
-        daemon_query_embedding_request(contract, semantic_text),
-        StdDuration::from_secs(30),
-        1024 * 1024,
-    )?
-    else {
-        return Ok(None);
-    };
-    parse_daemon_query_embedding_response(&response, contract).map(Some)
-}
-
-fn daemon_query_embedding_request(contract: &SemanticModelContract, semantic_text: &str) -> Value {
-    compact_json(json!({
-        "schema_version": DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION,
-        "op": "embed_query",
-        "model_key": contract.model_key(),
-        "model_contract_fingerprint": contract.fingerprint(),
-        "executor_route_identity": contract.executor_route_identity(),
-        "text": semantic_text,
-    }))
-}
-
-fn parse_daemon_query_embedding_response(
-    response: &Value,
-    contract: &SemanticModelContract,
-) -> Result<(Vec<f32>, u64)> {
-    let ok = response.get("ok").and_then(Value::as_bool);
-    if response.get("schema_version").and_then(Value::as_u64)
-        != Some(DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION)
-    {
-        return Err(anyhow!("daemon query response schema_version mismatch"));
-    }
-    let model_key = response
-        .get("model_key")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if model_key != contract.model_key() {
-        return Err(anyhow!("daemon query response model key mismatch"));
-    }
-    let model_contract_fingerprint = response
-        .get("model_contract_fingerprint")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if model_contract_fingerprint != contract.fingerprint() {
-        return Err(anyhow!(
-            "daemon query response model contract fingerprint mismatch"
-        ));
-    }
-    let executor_route_identity = response
-        .get("executor_route_identity")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if executor_route_identity != contract.executor_route_identity() {
-        return Err(anyhow!(
-            "daemon query response executor route identity mismatch"
-        ));
-    }
-    if ok != Some(true) {
-        let message = response
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("daemon query failed");
-        return Err(anyhow!("{message}"));
-    }
-    let query_embed_ms = response
-        .get("query_embed_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let embedding = response
-        .get("embedding")
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow!("daemon query response missing embedding"))?
-        .iter()
-        .map(|value| {
-            value
-                .as_f64()
-                .map(|value| value as f32)
-                .ok_or_else(|| anyhow!("daemon query embedding contains a non-number"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    if embedding.len() != contract.dimensions() {
-        return Err(anyhow!(
-            "daemon query embedding returned {} dimensions, expected {}",
-            embedding.len(),
-            contract.dimensions()
-        ));
-    }
-    if embedding.iter().any(|value| !value.is_finite()) {
-        return Err(anyhow!(
-            "daemon query embedding contains a non-finite value"
-        ));
-    }
-    let norm_squared = embedding.iter().fold(0.0_f64, |norm_squared, value| {
-        f64::from(*value).mul_add(f64::from(*value), norm_squared)
-    });
-    const NORMALIZED_NORM_SQUARED_TOLERANCE: f64 = 1.0e-3;
-    if !norm_squared.is_finite() || (norm_squared - 1.0).abs() > NORMALIZED_NORM_SQUARED_TOLERANCE {
-        return Err(anyhow!(
-            "daemon query embedding is not L2-normalized (norm squared {norm_squared})"
-        ));
-    }
-    Ok((embedding, query_embed_ms))
 }
 
 #[cfg(test)]

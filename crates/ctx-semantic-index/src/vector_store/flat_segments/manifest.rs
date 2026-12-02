@@ -158,7 +158,6 @@ pub(super) struct FlatChunkMetadata {
 }
 
 pub(super) struct LoadedSegment {
-    pub(super) descriptor: SegmentDescriptor,
     pub(super) vectors: Mmap,
     pub(super) metadata: Mmap,
     pub(super) stride_bytes: usize,
@@ -218,7 +217,9 @@ pub(super) fn select_manifest(
     Ok(selected)
 }
 
-pub(super) fn select_manifest_any(root: &Path) -> FlatResult<Option<SelectedManifest>> {
+pub(super) fn find_highest_manifest_candidate(
+    root: &Path,
+) -> FlatResult<Option<(u64, String, PathBuf)>> {
     let directory = manifests_directory(root);
     let entries = fs::read_dir(&directory)
         .map_err(|source| io_error("read flat manifest directory", &directory, source))?;
@@ -264,9 +265,14 @@ pub(super) fn select_manifest_any(root: &Path) -> FlatResult<Option<SelectedMani
             "multiple manifests claim generation {highest_generation}"
         )));
     }
-    let (filename_generation, filename_digest, path) = candidates
-        .pop()
-        .ok_or_else(|| FlatStoreError::Corrupt("manifest selection failed".to_owned()))?;
+    Ok(candidates.pop())
+}
+
+pub(super) fn select_manifest_any(root: &Path) -> FlatResult<Option<SelectedManifest>> {
+    let Some((filename_generation, filename_digest, path)) = find_highest_manifest_candidate(root)?
+    else {
+        return Ok(None);
+    };
     let envelope = read_manifest(&path)?;
     validate_manifest(&envelope, filename_generation, &filename_digest)?;
     Ok(Some(SelectedManifest {

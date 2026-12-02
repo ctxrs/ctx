@@ -19,13 +19,14 @@ mod vector_store_state;
 pub use ctx_semantic_model::{semantic_model_contract, SemanticModelContract};
 use ctx_semantic_model::{ExternalSemanticSpace, SemanticEmbeddingExecutorConfig};
 pub use document::SemanticEventDocument;
-pub use query_index::{SemanticNotReady, SemanticQueryPin};
+pub use query_index::{SemanticNotReady, SemanticQueryPin, SemanticScanHit};
 pub use source_document::SourceBackedSemanticDocumentBuilder;
 pub use vector_store::{
     semantic_core_content_is_control, source_backed_semantic_contract_fingerprint,
     source_backed_semantic_vector_path, PinnedFlatGeneration, SemanticBatchEmbedder,
     SemanticChunkDocument, SemanticDocumentBuilder, SemanticVectorStore, SourceBackedGenerationPin,
-    SourceBackedSemanticOutcome,
+    SourceBackedGenerationReadiness, SourceBackedReconciliationBudget, SourceBackedSemanticOutcome,
+    SourceBackedSemanticProgress,
 };
 pub use vector_store_schema::{semantic_vector_failure_kind, SemanticVectorFailureKind};
 

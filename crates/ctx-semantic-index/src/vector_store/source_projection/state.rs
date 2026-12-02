@@ -8,11 +8,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::manifest::{
-    semantic_policy_fingerprint, source_consumer_build_id, source_contract_fingerprint,
-    trusted_legacy_source_contract_fingerprint, validate_generation_id,
-    AcknowledgedSourceProjection, SourceProjectionAcknowledgement, SourceProjectionFrontier,
-    SourceTraversalPhase, SOURCE_ACKNOWLEDGEMENT_STATE, SOURCE_CONTRACT_VERSION,
-    SOURCE_FRONTIER_STATE,
+    source_consumer_build_id, source_contract_fingerprint,
+    trusted_legacy_source_contract_fingerprints, SourceProjectionAcknowledgement,
+    SourceProjectionFrontier, SourceTraversalPhase, SOURCE_ACKNOWLEDGEMENT_STATE,
+    SOURCE_CONTRACT_VERSION, SOURCE_FRONTIER_STATE,
 };
 use super::{
     SemanticVectorStore, SourceBackedSemanticGeneration, SourceBackedSemanticOutcome,
@@ -22,19 +21,15 @@ use crate::{
     vector_store::control::FULL_REBUILD_STATE,
     vector_store::flat_segments::{
         FlatPublicationToken, FlatPublishOutcome, FlatSourceReceipt, FlatSourceState,
-        PinnedFlatGeneration,
     },
-    vector_store_schema::{semantic_owned_sidecar_result, SemanticVectorStoreError},
+    vector_store_schema::SemanticVectorStoreError,
 };
+
+mod readiness;
+pub use readiness::{SourceBackedGenerationPin, SourceBackedGenerationReadiness};
 
 const SOURCE_RECONCILIATION_DOMAIN: &[u8] = b"ctx-semantic-source-reconciliation-v1\0";
 const RECEIPT_SET_DOMAIN: &[u8] = b"ctx-semantic-source-receipt-set-v1\0";
-
-pub enum SourceBackedGenerationPin {
-    NotReady,
-    ReadyEmpty,
-    Ready(PinnedFlatGeneration),
-}
 
 pub(super) type SourceProjectionStates = BTreeMap<String, Option<FlatSourceReceipt>>;
 
@@ -63,14 +58,39 @@ pub(super) fn source_receipt_matches(
             == Some(receipt.semantic_eligible_documents)
 }
 
+pub(super) fn count_completed_sources(
+    generation: &SourceBackedSemanticGeneration,
+    states: &SourceProjectionStates,
+) -> u64 {
+    generation
+        .sources
+        .iter()
+        .filter(|source| {
+            states
+                .get(source.aggregate.source_identity_digest())
+                .and_then(Option::as_ref)
+                .is_some_and(|receipt| {
+                    source_receipt_matches(
+                        receipt,
+                        source,
+                        &generation.contract_fingerprint,
+                        &generation.semantic_policy_fingerprint,
+                    )
+                })
+        })
+        .count() as u64
+}
+
 pub(super) fn source_receipt_allows_vector_reuse(
     receipt: &FlatSourceReceipt,
     generation: &SourceBackedSemanticGeneration,
 ) -> bool {
     receipt.semantic_policy_fingerprint == generation.semantic_policy_fingerprint
         && (receipt.contract_fingerprint == generation.contract_fingerprint
-            || generation.trusted_legacy_contract_fingerprint.as_deref()
-                == Some(receipt.contract_fingerprint.as_str()))
+            || generation
+                .trusted_legacy_contract_fingerprints
+                .iter()
+                .any(|fingerprint| fingerprint == &receipt.contract_fingerprint))
 }
 
 impl SourceBackedSemanticGeneration {
@@ -84,8 +104,8 @@ impl SourceBackedSemanticGeneration {
             semantic_policy,
             model_contract.descriptor().to_owned(),
         )?;
-        generation.trusted_legacy_contract_fingerprint =
-            trusted_legacy_source_contract_fingerprint(
+        generation.trusted_legacy_contract_fingerprints =
+            trusted_legacy_source_contract_fingerprints(
                 model_contract,
                 &generation.semantic_policy_fingerprint,
             )?;
@@ -485,150 +505,6 @@ impl SemanticVectorStore {
         })
     }
 
-    pub fn source_backed_generation_pin_exact(
-        &self,
-        core_generation_id: &str,
-        semantic_documents: u64,
-    ) -> Result<SourceBackedGenerationPin> {
-        self.validate_passive_snapshot_coordination()?;
-        let pin = semantic_owned_sidecar_result((|| {
-            let Some(projection) = self.acknowledged_source_projection(
-                core_generation_id,
-                Some(semantic_documents),
-                None,
-                None,
-                true,
-            )?
-            else {
-                return Ok(SourceBackedGenerationPin::NotReady);
-            };
-            if projection.projected_documents == 0 {
-                return Ok(SourceBackedGenerationPin::ReadyEmpty);
-            }
-            projection
-                .flat
-                .map(SourceBackedGenerationPin::Ready)
-                .ok_or_else(|| {
-                    SemanticVectorStoreError::reset_required(
-                        "nonempty acknowledged semantic generation has no flat pin",
-                    )
-                    .into()
-                })
-        })())?;
-        self.validate_passive_snapshot_coordination()?;
-        Ok(pin)
-    }
-
-    pub(super) fn acknowledged_source_projection(
-        &self,
-        core_generation_id: &str,
-        expected_semantic_documents: Option<u64>,
-        expected_contract_fingerprint: Option<&str>,
-        expected_semantic_policy_fingerprint: Option<&str>,
-        require_pin: bool,
-    ) -> Result<Option<AcknowledgedSourceProjection>> {
-        validate_generation_id(core_generation_id)?;
-        let full_rebuild_pending = self.conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM semantic_maintenance_state WHERE key = ?1
-             )",
-            [FULL_REBUILD_STATE],
-            |row| row.get::<_, bool>(0),
-        )?;
-        if full_rebuild_pending {
-            return Ok(None);
-        }
-        let Some(acknowledgement) = self.source_acknowledgement()? else {
-            return Ok(None);
-        };
-        if self.source_frontier()?.is_some() {
-            return Ok(None);
-        }
-        let fingerprint = match expected_contract_fingerprint {
-            Some(fingerprint) => fingerprint.to_owned(),
-            None => source_contract_fingerprint(self.contract())?,
-        };
-        if acknowledgement.contract_version != SOURCE_CONTRACT_VERSION
-            || acknowledgement.contract_fingerprint != fingerprint
-            || acknowledgement.core_generation_id != core_generation_id
-            || acknowledgement.semantic_policy_fingerprint
-                != expected_semantic_policy_fingerprint
-                    .map(str::to_owned)
-                    .unwrap_or(semantic_policy_fingerprint(self.contract())?)
-            || acknowledgement.consumer_build_id
-                != source_consumer_build_id(&fingerprint, core_generation_id)
-            || expected_semantic_documents
-                .is_some_and(|expected| acknowledgement.semantic_documents != expected)
-        {
-            return Ok(None);
-        }
-        let states =
-            source_projection_states(self.flat.source_states().map_err(anyhow::Error::new)?);
-        if states.values().any(Option::is_none) {
-            return Ok(None);
-        }
-        let (
-            receipt_count,
-            receipt_hash,
-            semantic_documents,
-            projected_documents,
-            filtered_documents,
-        ) = self.source_receipts_summary(&states)?;
-        if acknowledgement.source_receipt_count != receipt_count
-            || acknowledgement.source_receipts_hash != receipt_hash
-            || acknowledgement.semantic_documents != semantic_documents
-            || acknowledgement.projected_documents != projected_documents
-            || acknowledgement.filtered_documents != filtered_documents
-            || acknowledgement
-                .projected_documents
-                .checked_add(acknowledgement.filtered_documents)
-                != Some(acknowledgement.semantic_documents)
-        {
-            return Ok(None);
-        }
-        let manifest_stats = self.flat.active_stats().map_err(anyhow::Error::new)?;
-        let exact_publication = acknowledgement.flat_generation == manifest_stats.generation
-            && acknowledgement.flat_generation_hash
-                == manifest_stats
-                    .generation_hash
-                    .as_deref()
-                    .unwrap_or_default();
-        let lossless_compaction = manifest_stats.generation > acknowledgement.flat_generation
-            && self.flat_authority_matches_acknowledgement(&acknowledgement)?;
-        let manifest_matches = (exact_publication || lossless_compaction)
-            && acknowledgement.flat_active_events == manifest_stats.active_events as u64
-            && acknowledgement.flat_active_chunks == manifest_stats.active_chunks as u64
-            && acknowledgement.flat_active_events == acknowledgement.projected_documents
-            && (acknowledgement.projected_documents != 0
-                || acknowledgement.flat_active_chunks == 0);
-        if !manifest_matches {
-            return Ok(None);
-        }
-        let flat = if require_pin && acknowledgement.projected_documents != 0 {
-            let Some(pinned) = self.flat_pin_generation()? else {
-                return Ok(None);
-            };
-            if pinned.generation() != manifest_stats.generation
-                || pinned.generation_hash()
-                    != manifest_stats
-                        .generation_hash
-                        .as_deref()
-                        .unwrap_or_default()
-                || pinned.stats().active_events as u64 != acknowledgement.flat_active_events
-                || pinned.stats().active_chunks as u64 != acknowledgement.flat_active_chunks
-            {
-                return Ok(None);
-            }
-            Some(pinned)
-        } else {
-            None
-        };
-        Ok(Some(AcknowledgedSourceProjection {
-            flat,
-            projected_documents: acknowledgement.projected_documents,
-        }))
-    }
-
     pub(super) fn begin_or_resume_source_generation(
         &self,
         generation: &SourceBackedSemanticGeneration,
@@ -644,34 +520,94 @@ impl SemanticVectorStore {
                 return Ok(frontier.clone());
             }
         }
-        let frontier = SourceProjectionFrontier {
-            contract_version: SOURCE_CONTRACT_VERSION,
-            contract_fingerprint: fingerprint.clone(),
-            core_generation_id: generation.core_generation_id.clone(),
-            semantic_policy_fingerprint: generation.semantic_policy_fingerprint.clone(),
-            consumer_build_id: source_consumer_build_id(
-                &fingerprint,
-                &generation.core_generation_id,
-            ),
-            source_traversal_phase: SourceTraversalPhase::RemovingStaleSources,
-            source_traversal_after_identity_digest: None,
-            active_source_identity_digest: None,
-            active_source_reconciliation_id: None,
-            active_source_indexed_documents: 0,
-            processed_source_documents: 0,
-            processed_source_semantic_documents: 0,
-            processed_source_filtered_documents: 0,
-            after_identity: None,
-            source_scan_complete: false,
-            removing_source: false,
-            vector_reuse_allowed: false,
-            last_failure: None,
-            flat_publication: self
-                .flat
-                .active_publication_token()
-                .map_err(anyhow::Error::new)?,
-            flat_staging: None,
-            semantic_progress_sequence: 0,
+        let current_flat = self
+            .flat
+            .active_publication_token()
+            .map_err(anyhow::Error::new)?;
+        let full_rebuild_pending = self.full_rebuild_pending()?;
+        let carry_over = (!full_rebuild_pending)
+            .then_some(previous_frontier.as_ref())
+            .flatten()
+            .filter(|previous| {
+                previous.contract_version == SOURCE_CONTRACT_VERSION
+                    && previous.contract_fingerprint == fingerprint
+                    && previous.semantic_policy_fingerprint
+                        == generation.semantic_policy_fingerprint
+                    && !previous.removing_source
+                    && previous.flat_publication == current_flat
+                    && previous
+                        .active_source_identity_digest
+                        .as_deref()
+                        .and_then(|digest| generation.source(digest))
+                        .is_some_and(|source| {
+                            let expected_id = source_reconciliation_id(
+                                &fingerprint,
+                                &generation.semantic_policy_fingerprint,
+                                &source.aggregate,
+                            );
+                            previous.active_source_reconciliation_id.as_deref()
+                                == Some(expected_id.as_str())
+                                && previous.active_source_indexed_documents
+                                    == source.aggregate.indexed_documents()
+                        })
+            });
+        let frontier = if let Some(previous) = carry_over {
+            // Preserve durable in-flight staging for an unchanged source across
+            // a Core generation advance so interleaving Core refreshes never
+            // throws away already-embedded pages or starves multi-page sources.
+            SourceProjectionFrontier {
+                contract_version: SOURCE_CONTRACT_VERSION,
+                contract_fingerprint: fingerprint.clone(),
+                core_generation_id: generation.core_generation_id.clone(),
+                semantic_policy_fingerprint: generation.semantic_policy_fingerprint.clone(),
+                consumer_build_id: source_consumer_build_id(
+                    &fingerprint,
+                    &generation.core_generation_id,
+                ),
+                source_traversal_phase: SourceTraversalPhase::RemovingStaleSources,
+                source_traversal_after_identity_digest: None,
+                active_source_identity_digest: previous.active_source_identity_digest.clone(),
+                active_source_reconciliation_id: previous.active_source_reconciliation_id.clone(),
+                active_source_indexed_documents: previous.active_source_indexed_documents,
+                processed_source_documents: previous.processed_source_documents,
+                processed_source_semantic_documents: previous.processed_source_semantic_documents,
+                processed_source_filtered_documents: previous.processed_source_filtered_documents,
+                after_identity: previous.after_identity.clone(),
+                source_scan_complete: previous.source_scan_complete,
+                removing_source: false,
+                vector_reuse_allowed: previous.vector_reuse_allowed,
+                last_failure: None,
+                flat_publication: current_flat,
+                flat_staging: previous.flat_staging.clone(),
+                semantic_progress_sequence: 0,
+            }
+        } else {
+            SourceProjectionFrontier {
+                contract_version: SOURCE_CONTRACT_VERSION,
+                contract_fingerprint: fingerprint.clone(),
+                core_generation_id: generation.core_generation_id.clone(),
+                semantic_policy_fingerprint: generation.semantic_policy_fingerprint.clone(),
+                consumer_build_id: source_consumer_build_id(
+                    &fingerprint,
+                    &generation.core_generation_id,
+                ),
+                source_traversal_phase: SourceTraversalPhase::RemovingStaleSources,
+                source_traversal_after_identity_digest: None,
+                active_source_identity_digest: None,
+                active_source_reconciliation_id: None,
+                active_source_indexed_documents: 0,
+                processed_source_documents: 0,
+                processed_source_semantic_documents: 0,
+                processed_source_filtered_documents: 0,
+                after_identity: None,
+                source_scan_complete: false,
+                removing_source: false,
+                vector_reuse_allowed: false,
+                last_failure: None,
+                flat_publication: current_flat,
+                flat_staging: None,
+                semantic_progress_sequence: 0,
+            }
         };
         let transaction = self.conn.unchecked_transaction()?;
         store_frontier(&transaction, &frontier)?;

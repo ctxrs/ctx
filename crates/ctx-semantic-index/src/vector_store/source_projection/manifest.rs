@@ -92,6 +92,11 @@ pub(super) struct SourceProjectionAcknowledgement {
 pub(super) struct AcknowledgedSourceProjection {
     pub(super) flat: Option<PinnedFlatGeneration>,
     pub(super) projected_documents: u64,
+    pub(super) flat_generation: u64,
+    pub(super) flat_generation_hash: String,
+    pub(super) active_events: usize,
+    pub(super) active_chunks: usize,
+    pub(super) active_vector_bytes: u64,
 }
 
 pub(super) fn validate_generation(generation: &SourceBackedSemanticGeneration) -> Result<()> {
@@ -251,27 +256,56 @@ pub(super) fn source_contract_fingerprint(
     )
 }
 
-pub(super) fn trusted_legacy_source_contract_fingerprint(
+pub(super) fn trusted_legacy_source_contract_fingerprints(
     model_contract: &SemanticModelContract,
     semantic_policy_fingerprint: &str,
-) -> Result<Option<String>> {
-    model_contract
-        .legacy_builtin_descriptor_alias()
-        .map(|descriptor| {
-            source_contract_fingerprint_with_authority(semantic_policy_fingerprint, descriptor)
-        })
-        .transpose()
+) -> Result<Vec<String>> {
+    // Lexical schema 22 -> 23 added Tantivy membership fields for incremental
+    // Codex suffix resume without changing semantic document text, chunking,
+    // or vector contracts. Trust schema-22 receipts for vector reuse while
+    // still re-validating every event's exact source_text_hash.
+    const LEGACY_SOURCE_INPUT_LEXICAL_SCHEMA_VERSION: u32 = 22;
+    let mut fingerprints = vec![source_contract_fingerprint_with_schema(
+        semantic_policy_fingerprint,
+        model_contract.descriptor(),
+        LEGACY_SOURCE_INPUT_LEXICAL_SCHEMA_VERSION,
+    )?];
+    if let Some(descriptor) = model_contract.legacy_builtin_descriptor_alias() {
+        fingerprints.push(source_contract_fingerprint_with_schema(
+            semantic_policy_fingerprint,
+            descriptor,
+            SOURCE_INPUT_LEXICAL_SCHEMA_VERSION,
+        )?);
+        fingerprints.push(source_contract_fingerprint_with_schema(
+            semantic_policy_fingerprint,
+            descriptor,
+            LEGACY_SOURCE_INPUT_LEXICAL_SCHEMA_VERSION,
+        )?);
+    }
+    Ok(fingerprints)
 }
 
 pub(super) fn source_contract_fingerprint_with_authority(
     semantic_policy_fingerprint: &str,
     model_descriptor: &str,
 ) -> Result<String> {
+    source_contract_fingerprint_with_schema(
+        semantic_policy_fingerprint,
+        model_descriptor,
+        SOURCE_INPUT_LEXICAL_SCHEMA_VERSION,
+    )
+}
+
+fn source_contract_fingerprint_with_schema(
+    semantic_policy_fingerprint: &str,
+    model_descriptor: &str,
+    lexical_schema_version: u32,
+) -> Result<String> {
     let mut digest = Sha256::new();
     digest.update(SOURCE_CONTRACT_DOMAIN);
     digest.update(SOURCE_CONTRACT_VERSION.to_be_bytes());
     digest.update(IDENTITY_VERSION.to_be_bytes());
-    digest.update(SOURCE_INPUT_LEXICAL_SCHEMA_VERSION.to_be_bytes());
+    digest.update(lexical_schema_version.to_be_bytes());
     digest.update(core_record_contract_fingerprint().as_bytes());
     digest.update(semantic_policy_fingerprint.as_bytes());
     digest.update(model_descriptor.as_bytes());
@@ -348,6 +382,21 @@ mod tests {
         assert_eq!(
             baseline,
             source_contract_fingerprint(model_contract).unwrap()
+        );
+    }
+
+    #[test]
+    fn v2_3_0_schema_22_contract_fingerprint_is_trusted_for_vector_reuse() {
+        const V2_3_0_BUILTIN_FINGERPRINT: &str =
+            "6c5d22aa6d3a38d8bb5874c1ecc45a2b68644ff466ee66da6a130ff746f70756";
+        let model_contract = semantic_model_contract();
+        let policy = semantic_policy_fingerprint(model_contract).unwrap();
+        let current = source_contract_fingerprint(model_contract).unwrap();
+        let trusted = trusted_legacy_source_contract_fingerprints(model_contract, &policy).unwrap();
+        assert_ne!(current, V2_3_0_BUILTIN_FINGERPRINT);
+        assert!(
+            trusted.iter().any(|fp| fp == V2_3_0_BUILTIN_FINGERPRINT),
+            "trusted legacy fingerprints {trusted:?} must include v2.3.0 schema-22 fingerprint {V2_3_0_BUILTIN_FINGERPRINT}"
         );
     }
 }
