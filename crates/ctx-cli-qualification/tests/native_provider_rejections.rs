@@ -68,7 +68,7 @@ fn opencode_rejection_diagnostics_reach_the_import_contract() {
                 "opencode-cli-native-unsupported",
                 "opencode-cli-native-assistant",
                 "opencode-cli-native",
-                json!({"type": "future_part", "value": "unsupported"}).to_string(),
+                vec![0xde_u8, 0xad, 0xbe, 0xef],
             ],
         )
         .unwrap();
@@ -94,7 +94,7 @@ fn opencode_rejection_diagnostics_reach_the_import_contract() {
     assert!(
         diagnostics[0]["detail"]
             .as_str()
-            .is_some_and(|detail| detail.contains("unsupported record type")),
+            .is_some_and(|detail| detail.contains("unsupported SQLite storage class")),
         "{report:#}"
     );
 

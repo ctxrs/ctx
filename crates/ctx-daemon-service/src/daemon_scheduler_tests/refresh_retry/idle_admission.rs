@@ -248,9 +248,9 @@ fn shutdown_cancelled_core_refresh_preserves_queue_retry_state_and_skips_failure
     runtime.config.daemon.mode = DaemonMode::SourceRefreshOnly;
 
     let mut telemetry = crate::daemon::telemetry::DaemonTelemetry::new(
-        crate::analytics::DaemonRunFactsV1::new(
-            crate::analytics::DaemonStartModeV1::Manual,
-            crate::analytics::DaemonSupervisorV1::User,
+        ctx_client_observability::analytics::DaemonRunFactsV1::new(
+            ctx_client_observability::analytics::DaemonStartModeV1::Manual,
+            ctx_client_observability::analytics::DaemonSupervisorV1::User,
             None,
         ),
         Instant::now(),
@@ -271,7 +271,10 @@ fn shutdown_cancelled_core_refresh_preserves_queue_retry_state_and_skips_failure
 
         let events = telemetry.observe_cycle(&mut iteration, Duration::from_millis(5));
         for event in &events {
-            if let crate::analytics::PublicEventV1::RuntimeObservation(observation) = event {
+            if let ctx_client_observability::analytics::PublicEventV1::RuntimeObservation(
+                observation,
+            ) = event
+            {
                 let mut properties = serde_json::Map::new();
                 observation.kind.insert_properties(&mut properties);
                 assert_ne!(
