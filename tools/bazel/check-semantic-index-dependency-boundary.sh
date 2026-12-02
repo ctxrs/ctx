@@ -57,7 +57,7 @@ write_expected_external() {
 @crates//serde_json-1.0.151:serde_json-1.0.151
 @crates//sha2-0.10.9:sha2-0.10.9
 @crates//thiserror-1.0.69:thiserror-1.0.69
-@crates//url-2.5.8:url-2.5.8
+@crates//url-2.5.9:url-2.5.9
 @crates//uuid-1.23.4:uuid-1.23.4
 EOF
 }

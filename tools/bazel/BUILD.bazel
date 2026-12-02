@@ -231,7 +231,7 @@ cargo_vendor_sources(
         "@@rules_rust++crate+crates__cc-1.2.67//:cc",
         "@@rules_rust++crate+crates__cfg_aliases-0.2.1//:cfg_aliases",
         "@@rules_rust++crate+crates__chacha20-0.10.1//:chacha20",
-        "@@rules_rust++crate+crates__cookie-0.18.1//:cookie",
+        "@@rules_rust++crate+crates__cookie-0.18.3//:cookie",
         "@@rules_rust++crate+crates__cookie_store-0.22.1//:cookie_store",
         "@@rules_rust++crate+crates__core-foundation-0.10.1//:core_foundation",
         "@@rules_rust++crate+crates__core-foundation-sys-0.8.7//:core_foundation_sys",
