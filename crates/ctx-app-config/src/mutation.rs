@@ -103,10 +103,120 @@ pub fn persisted_daemon_enabled(data_root: &Path) -> Result<bool> {
     Ok(AppConfig::load_persisted(data_root)?
         .indexing
         .mode
-        .is_automatic())
+        .runs_daemon())
+}
+
+pub fn persisted_indexing_mode(data_root: &Path) -> Result<IndexingMode> {
+    Ok(AppConfig::load_persisted(data_root)?.indexing.mode)
+}
+
+pub fn persisted_indexing_policy(data_root: &Path) -> Result<(IndexingMode, Option<u32>)> {
+    let config = AppConfig::load_persisted(data_root)?;
+    Ok((config.indexing.mode, config.indexing.interval_minutes))
 }
 
 pub fn set_indexing_mode(data_root: &Path, mode: IndexingMode) -> Result<()> {
+    set_indexing_mode_and_interval_minutes(data_root, mode, None)
+}
+
+/// Atomically persists `indexing.mode` and, when supplied,
+/// `indexing.interval_minutes` under one config mutation lock.
+pub fn set_indexing_mode_and_interval_minutes(
+    data_root: &Path,
+    mode: IndexingMode,
+    interval_minutes: Option<u64>,
+) -> Result<()> {
+    let validated_interval = interval_minutes
+        .map(|minutes| {
+            crate::toml_subset::validate_indexing_interval_minutes(
+                "indexing.interval_minutes",
+                minutes,
+            )
+        })
+        .transpose()?;
+    edit_indexing_table(data_root, |document| {
+        let indexing = indexing_table(document)?;
+        indexing.insert("mode", toml_edit::value(mode.as_str()));
+        if let Some(minutes) = validated_interval {
+            indexing.insert("interval_minutes", toml_edit::value(i64::from(minutes)));
+        }
+        if let Some(daemon) = document
+            .as_table_mut()
+            .get_mut("daemon")
+            .and_then(toml_edit::Item::as_table_mut)
+        {
+            daemon.remove("enabled");
+        }
+        Ok(())
+    })
+}
+
+/// Restores both `indexing.mode` and `indexing.interval_minutes` (removing
+/// `interval_minutes` when `None`) under one config mutation lock.
+pub fn restore_indexing_policy(
+    data_root: &Path,
+    mode: IndexingMode,
+    interval_minutes: Option<u32>,
+) -> Result<()> {
+    let validated_interval = interval_minutes
+        .map(|minutes| {
+            crate::toml_subset::validate_indexing_interval_minutes(
+                "indexing.interval_minutes",
+                u64::from(minutes),
+            )
+        })
+        .transpose()?;
+    edit_indexing_table(data_root, |document| {
+        let indexing = indexing_table(document)?;
+        indexing.insert("mode", toml_edit::value(mode.as_str()));
+        match validated_interval {
+            Some(minutes) => {
+                indexing.insert("interval_minutes", toml_edit::value(i64::from(minutes)));
+            }
+            None => {
+                indexing.remove("interval_minutes");
+            }
+        }
+        if let Some(daemon) = document
+            .as_table_mut()
+            .get_mut("daemon")
+            .and_then(toml_edit::Item::as_table_mut)
+        {
+            daemon.remove("enabled");
+        }
+        Ok(())
+    })
+}
+
+/// Persists the `scheduled` mode refresh interval in minutes.
+pub fn set_indexing_interval_minutes(data_root: &Path, minutes: u64) -> Result<()> {
+    let minutes = crate::toml_subset::validate_indexing_interval_minutes(
+        "indexing.interval_minutes",
+        minutes,
+    )?;
+    edit_indexing_table(data_root, |document| {
+        indexing_table(document)?.insert("interval_minutes", toml_edit::value(i64::from(minutes)));
+        Ok(())
+    })
+}
+
+fn indexing_table(document: &mut toml_edit::DocumentMut) -> Result<&mut toml_edit::Table> {
+    if document.as_table().get("indexing").is_none() {
+        document
+            .as_table_mut()
+            .insert("indexing", toml_edit::table());
+    }
+    document
+        .as_table_mut()
+        .get_mut("indexing")
+        .and_then(toml_edit::Item::as_table_mut)
+        .ok_or_else(|| anyhow::anyhow!("indexing configuration must be a table"))
+}
+
+fn edit_indexing_table(
+    data_root: &Path,
+    edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
+) -> Result<()> {
     let path = config_path_for_mutation(data_root)?;
     let _mutation_lock = ConfigMutationLock::acquire(&path)?;
     let text = read_config_text(&path)?;
@@ -122,24 +232,7 @@ pub fn set_indexing_mode(data_root: &Path, mode: IndexingMode) -> Result<()> {
     let mut document = text
         .parse::<toml_edit::DocumentMut>()
         .with_context(|| format!("parse {}", path.display()))?;
-    if document.as_table().get("indexing").is_none() {
-        document
-            .as_table_mut()
-            .insert("indexing", toml_edit::table());
-    }
-    let indexing = document
-        .as_table_mut()
-        .get_mut("indexing")
-        .and_then(toml_edit::Item::as_table_mut)
-        .ok_or_else(|| anyhow::anyhow!("indexing configuration must be a table"))?;
-    indexing.insert("mode", toml_edit::value(mode.as_str()));
-    if let Some(daemon) = document
-        .as_table_mut()
-        .get_mut("daemon")
-        .and_then(toml_edit::Item::as_table_mut)
-    {
-        daemon.remove("enabled");
-    }
+    edit(&mut document)?;
     let updated = document.to_string();
     let parsed =
         parse_toml_subset(&updated).with_context(|| format!("parse updated {}", path.display()))?;

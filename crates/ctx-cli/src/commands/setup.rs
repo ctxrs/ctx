@@ -39,10 +39,10 @@ pub(crate) fn run_setup(
 
     let json_output = args.format.is_json();
     let daemon_autostart_requested =
-        config.automatic_indexing_enabled() && !args.no_daemon && suppression_reason.is_none();
+        config.indexing_runs_daemon() && !args.no_daemon && suppression_reason.is_none();
     let daemon_autostart_reason = if args.no_daemon {
         Some("explicit_opt_out")
-    } else if !config.automatic_indexing_enabled() {
+    } else if !config.indexing_runs_daemon() {
         Some("daemon_disabled")
     } else {
         suppression_reason
@@ -60,7 +60,7 @@ pub(crate) fn run_setup(
         let mut progress = setup_progress_reporter(ui, args.progress, json_output, quiet);
         request_source_refresh(
             &data_root,
-            config.automatic_indexing_enabled(),
+            config.indexing_runs_daemon(),
             args.no_daemon,
             args.wait,
             false,

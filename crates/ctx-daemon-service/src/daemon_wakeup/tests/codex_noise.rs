@@ -121,8 +121,9 @@ fn codex_non_source_filter_retains_rename_delete_directory_and_uncertainty() {
     );
     assert!(ambiguous.rearm);
     let rescan = classify(NativeWatchEvent::rescan(vec![renamed.clone()]), 3);
-    assert_eq!(rescan.reconcile, Some(EventWatermark::new(18, 3)));
-    assert!(rescan.rearm);
+    assert_eq!(rescan.routes.get(&route), Some(&EventWatermark::new(18, 3)));
+    assert!(rescan.reconcile.is_none());
+    assert!(!rescan.rearm);
 
     fs::remove_file(&renamed).unwrap();
     let deleted = classify(NativeWatchEvent::ordinary(vec![renamed]), 4);

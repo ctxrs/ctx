@@ -61,6 +61,8 @@ ctx index --format json
 ctx index mode
 ctx index mode auto
 ctx index mode manual
+ctx index mode scheduled
+ctx index mode scheduled --interval-minutes 10
 ctx index watch
 ctx index wait
 ctx semantic enable
@@ -163,10 +165,13 @@ ctx daemon status --all --format json
   current indexing mode, lexical publication, refresh progress, semantic
   coverage, and background process state. Use `--format json` for the
   readiness snapshot.
-- `index mode` prints the current mode. Its setters persist the requested mode
-  and reconcile supervision to the effective mode. When auto is not overridden,
+- `index mode` prints the current mode and, for scheduled mode, its configured
+  effective refresh interval. Its setters persist the requested mode and
+  reconcile supervision to the effective mode. When auto is not overridden,
   ctx installs or repairs supervision and starts the persistent background
-  daemon. Manual mode stops it and removes supervision. In manual mode,
+  daemon. Scheduled mode keeps supervision without filesystem watching and
+  accepts `--interval-minutes` from 1 through 1440, defaulting to 10. Manual
+  mode stops it and removes supervision. In manual mode,
   `ctx import` and `ctx search --refresh wait` can still start finite workers
   for explicit refreshes.
 - `index watch` redraws indexing progress until the default readiness target is
@@ -1306,6 +1311,7 @@ ctx index --format json
 ctx index mode --format json
 ctx index mode auto --format json
 ctx index mode manual --format json
+ctx index mode scheduled --format json
 ctx index watch --format jsonl
 ctx index wait --format json
 ctx sources --format json

@@ -402,6 +402,24 @@ impl<'a> DaemonApplication<'a> {
         control::update_daemon_enabled(self.host, data_root, enabled)
     }
 
+    pub fn update_daemon_indexing_mode<P>(
+        &self,
+        data_root: &Path,
+        requested_enabled: bool,
+        snapshot_previous: impl FnMut() -> anyhow::Result<P>,
+        persist_requested: impl FnMut(&P) -> anyhow::Result<bool>,
+        persist_previous: impl FnMut(&P) -> anyhow::Result<()>,
+    ) -> std::result::Result<DaemonEnabledUpdate, DaemonEnabledUpdateError> {
+        control::update_daemon_indexing_mode(
+            self.host,
+            data_root,
+            requested_enabled,
+            snapshot_previous,
+            persist_requested,
+            persist_previous,
+        )
+    }
+
     pub fn prepare_daemon_status<'b>(
         &'b self,
         data_root: &'b Path,

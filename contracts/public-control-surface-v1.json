@@ -85,6 +85,12 @@
       "environment_variable": "CTX_INDEXING_MEMORY_MB"
     },
     {
+      "behavior": "scheduled indexing interval",
+      "config_key": "indexing.interval_minutes",
+      "environment_variable": null,
+      "introduced_after": "v0.25.0"
+    },
+    {
       "behavior": "indexing worker concurrency",
       "config_key": "indexing.workers",
       "environment_variable": "CTX_INDEXING_WORKERS"

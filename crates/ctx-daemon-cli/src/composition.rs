@@ -31,6 +31,15 @@ impl DaemonMode {
 pub struct DaemonConfig {
     pub enabled: bool,
     pub mode: DaemonMode,
+    /// Set in `scheduled` indexing mode; see `DaemonProductConfig`.
+    pub scheduled_import_interval: Option<Duration>,
+}
+
+impl DaemonConfig {
+    /// Whether this daemon configuration watches the filesystem (`auto` mode).
+    pub const fn watches_filesystem(&self) -> bool {
+        self.enabled && self.scheduled_import_interval.is_none()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -72,11 +81,12 @@ impl DaemonRuntimeConfig {
             config.upgrade.channel.clone(),
             config.upgrade.interval,
             DaemonConfig {
-                enabled: config.automatic_indexing_enabled(),
+                enabled: config.indexing_runs_daemon(),
                 mode: match config.daemon.mode {
                     ctx_app_config::DaemonMode::Full => DaemonMode::Full,
                     ctx_app_config::DaemonMode::SourceRefreshOnly => DaemonMode::SourceRefreshOnly,
                 },
+                scheduled_import_interval: config.indexing.scheduled_interval(),
             },
             config.semantic_search_enabled(),
             config.semantic_search_source(),
@@ -234,6 +244,7 @@ impl Default for DaemonRuntimeConfig {
             DaemonConfig {
                 enabled: true,
                 mode: DaemonMode::Full,
+                scheduled_import_interval: None,
             },
             false,
             "default",

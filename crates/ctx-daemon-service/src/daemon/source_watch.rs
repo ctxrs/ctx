@@ -70,6 +70,32 @@ pub(super) struct DaemonWaitPlan {
 }
 
 impl DaemonWaitPlan {
+    pub(super) fn with_scheduled_import_wait(
+        self,
+        scheduled_wait: Option<StdDuration>,
+        did_work: bool,
+    ) -> Self {
+        let Some(scheduled_wait) = scheduled_wait else {
+            return self;
+        };
+        let (duration, reason) = if !did_work && scheduled_wait.is_zero() {
+            // An overdue scheduled tick that was not admitted during an idle
+            // cycle (for example, when no refresh service is active) must not
+            // spin at zero delay.
+            (
+                super::super::daemon_retry::DaemonRetryBackoff::BASE_DELAY,
+                DaemonWaitReason::RetryBackoff,
+            )
+        } else {
+            (scheduled_wait, DaemonWaitReason::ScheduledRefresh)
+        };
+        if duration < self.duration {
+            Self { duration, reason }
+        } else {
+            self
+        }
+    }
+
     pub(super) fn with_sharing_wait(self, sharing_wait: StdDuration) -> Self {
         if sharing_wait < self.duration {
             Self {
@@ -340,6 +366,66 @@ mod tests {
                 true
             ),
             DaemonTimeoutClassification::default()
+        );
+    }
+
+    #[test]
+    fn scheduled_import_wait_classifies_shorter_tick_and_clamps_idle_zero_wait() {
+        let retry_plan = DaemonWaitPlan {
+            duration: StdDuration::from_secs(120),
+            reason: DaemonWaitReason::RetryBackoff,
+        };
+        let scheduled_wins =
+            retry_plan.with_scheduled_import_wait(Some(StdDuration::from_secs(60)), false);
+        assert_eq!(scheduled_wins.duration, StdDuration::from_secs(60));
+        assert_eq!(scheduled_wins.reason, DaemonWaitReason::ScheduledRefresh);
+        assert_eq!(
+            classify_daemon_timeout_wakeup(true, scheduled_wins.reason, false, false, false),
+            DaemonTimeoutClassification {
+                retry_due: false,
+                daemon_refresh_due: true,
+                scheduled_refresh_due: true,
+            }
+        );
+
+        let sharing_wins = scheduled_wins.with_sharing_wait(StdDuration::from_secs(30));
+        assert_eq!(sharing_wins.duration, StdDuration::from_secs(30));
+        assert_eq!(sharing_wins.reason, DaemonWaitReason::SharingDiscovery);
+
+        let retry_wins =
+            retry_plan.with_scheduled_import_wait(Some(StdDuration::from_secs(300)), false);
+        assert_eq!(retry_wins, retry_plan);
+        assert_eq!(
+            retry_plan.with_scheduled_import_wait(None, false),
+            retry_plan
+        );
+
+        let idle_zero_clamped =
+            retry_plan.with_scheduled_import_wait(Some(StdDuration::ZERO), false);
+        assert_eq!(
+            idle_zero_clamped,
+            DaemonWaitPlan {
+                duration: super::super::super::daemon_retry::DaemonRetryBackoff::BASE_DELAY,
+                reason: DaemonWaitReason::RetryBackoff,
+            }
+        );
+
+        let short_safety = DaemonWaitPlan {
+            duration: StdDuration::from_secs(5),
+            reason: DaemonWaitReason::SafetyReconcile,
+        };
+        assert_eq!(
+            short_safety.with_scheduled_import_wait(Some(StdDuration::ZERO), false),
+            short_safety
+        );
+
+        let active_zero = retry_plan.with_scheduled_import_wait(Some(StdDuration::ZERO), true);
+        assert_eq!(
+            active_zero,
+            DaemonWaitPlan {
+                duration: StdDuration::ZERO,
+                reason: DaemonWaitReason::ScheduledRefresh,
+            }
         );
     }
 

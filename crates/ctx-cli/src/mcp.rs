@@ -166,7 +166,7 @@ fn mcp_startup_daemon_config(data_root: &Path) -> Option<ctx_app_config::AppConf
     }
     let daemon_config = ctx_app_config::AppConfig::load_read_only(data_root).ok()?;
     daemon_config
-        .automatic_indexing_enabled()
+        .indexing_runs_daemon()
         .then_some(daemon_config)
 }
 
@@ -453,5 +453,19 @@ mod tests {
         let daemon_dir_only = temp.path().join("daemon-dir-only");
         std::fs::create_dir_all(daemon_dir_only.join("daemon")).unwrap();
         assert!(super::mcp_startup_daemon_config(&daemon_dir_only).is_some());
+
+        let scheduled_root = temp.path().join("scheduled");
+        std::fs::create_dir_all(scheduled_root.join("search")).unwrap();
+        ctx_app_config::set_indexing_mode(&scheduled_root, ctx_app_config::IndexingMode::Scheduled)
+            .unwrap();
+        assert!(super::mcp_startup_daemon_config(&scheduled_root).is_some());
+
+        let scheduled_config_only = temp.path().join("scheduled-config-only");
+        ctx_app_config::set_indexing_mode(
+            &scheduled_config_only,
+            ctx_app_config::IndexingMode::Scheduled,
+        )
+        .unwrap();
+        assert!(super::mcp_startup_daemon_config(&scheduled_config_only).is_none());
     }
 }

@@ -128,6 +128,9 @@ impl Default for DaemonConfigSnapshot {
 pub struct DaemonProductConfig {
     pub enabled: bool,
     pub mode: DaemonMode,
+    /// `scheduled` indexing mode: run without filesystem watching and submit
+    /// an incremental refresh of all history every interval.
+    pub scheduled_import_interval: Option<Duration>,
 }
 
 impl DaemonConfigSnapshot {
@@ -221,6 +224,10 @@ pub enum DaemonAvailabilityDemand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonAvailability {
     Available,
+    /// Persistent daemon is running in `scheduled` mode: keep it alive for
+    /// scheduled ticks and semantic queries, but read the currently published
+    /// snapshot on background search without submitting an automatic refresh.
+    Scheduled,
     Disabled,
 }
 
@@ -478,6 +485,7 @@ mod tests {
             daemon: DaemonProductConfig {
                 enabled: true,
                 mode: DaemonMode::Full,
+                scheduled_import_interval: None,
             },
             indexing_memory_mb: None,
             indexing_workers: None,

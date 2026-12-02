@@ -377,8 +377,8 @@ fn coordinate_source_backed_refresh_with_policy(
         });
     }
 
-    if allow_daemon_autostart
-        && availability
+    if allow_daemon_autostart {
+        match availability
             .ensure_available(
                 data_root,
                 daemon_trigger(trigger),
@@ -393,9 +393,33 @@ fn coordinate_source_backed_refresh_with_policy(
                 },
             )
             .context("start or recover daemon before source-backed refresh")?
-            == crate::DaemonAvailability::Disabled
-    {
-        return daemon_unavailable_fallback(data_root, mode, retain_peer, None);
+        {
+            crate::DaemonAvailability::Available => {}
+            crate::DaemonAvailability::Scheduled => {
+                let pin = if retain_peer {
+                    pin_published_generation_with_retained_peer(data_root)?
+                } else {
+                    pin_published_generation(data_root)?
+                };
+                if let Some(pin) = pin {
+                    return Ok(SourceBackedRefreshObservation {
+                        mode,
+                        status: "scheduled".to_owned(),
+                        request_id: None,
+                        daemon_available: true,
+                        source_count: 0,
+                        request_previous_generation: None,
+                        request_generation_changed: false,
+                        scanned_routes: None,
+                        receipt: None,
+                        pin,
+                    });
+                }
+            }
+            crate::DaemonAvailability::Disabled => {
+                return daemon_unavailable_fallback(data_root, mode, retain_peer, None);
+            }
+        }
     }
     // Availability may synchronously launch and retain a finite worker. Catch
     // an interrupt from that work before admission can reach IPC.

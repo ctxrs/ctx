@@ -29,6 +29,7 @@ impl ctx_cli_presentation::commands::index::IndexModePort for CliIndexMode {
         Ok(index_mode_report(
             data_root,
             config.indexing.mode.as_str(),
+            &config,
             None,
             None,
         ))
@@ -38,13 +39,22 @@ impl ctx_cli_presentation::commands::index::IndexModePort for CliIndexMode {
         &mut self,
         data_root: &Path,
         mode: ctx_cli_presentation::commands::index::IndexModeArg,
+        interval_minutes: Option<u64>,
     ) -> Result<Value> {
+        use ctx_cli_presentation::commands::index::IndexModeArg;
         let config = config::AppConfig::load(data_root)?;
-        let update = crate::semantic::update_indexing_mode(data_root, &config, mode.is_auto())?;
-        let applied_mode = if update.automatic { "auto" } else { "manual" };
+        let requested = match mode {
+            IndexModeArg::Auto => config::IndexingMode::Automatic,
+            IndexModeArg::Manual => config::IndexingMode::Manual,
+            IndexModeArg::Scheduled => config::IndexingMode::Scheduled,
+        };
+        let update =
+            crate::semantic::update_indexing_mode(data_root, &config, requested, interval_minutes)?;
+        let applied = config::AppConfig::load(data_root)?;
         Ok(index_mode_report(
             data_root,
-            applied_mode,
+            applied.indexing.mode.as_str(),
+            &applied,
             Some(mode.as_str()),
             Some(update),
         ))
@@ -72,6 +82,7 @@ pub(crate) fn run_index(
 fn index_mode_report(
     data_root: &Path,
     mode: &str,
+    config: &config::AppConfig,
     requested_mode: Option<&str>,
     update: Option<ctx_daemon_cli::IndexingModeUpdate>,
 ) -> Value {
@@ -79,6 +90,8 @@ fn index_mode_report(
         "schema_version": 2,
         "indexing": {
             "mode": mode,
+            "interval_minutes": config.indexing.interval_minutes,
+            "effective_interval_minutes": config.indexing.scheduled_interval().map(|duration| duration.as_secs() / 60),
         },
         "config_path": data_root.join(CONFIG_FILE),
         "read_only": update.is_none(),
@@ -110,6 +123,8 @@ fn index_readiness_snapshot(data_root: &Path) -> Result<Value> {
         "initialized": source.initialized,
         "indexing": {
             "mode": config.indexing.mode.as_str(),
+            "interval_minutes": config.indexing.interval_minutes,
+            "effective_interval_minutes": config.indexing.scheduled_interval().map(|duration| duration.as_secs() / 60),
         },
         "lexical": {
             "status": source_lexical.get("status"),

@@ -32,7 +32,7 @@ pub(crate) fn run_semantic(
                 .http_endpoint()
                 .is_some();
             let explicit_executor_selection = args.executor.is_some();
-            if args.wait && !config.automatic_indexing_enabled() {
+            if args.wait && !config.indexing_runs_daemon() {
                 bail!(
                     "semantic --wait requires automatic indexing; run `ctx index mode auto` or omit --wait and use an explicit semantic search with --refresh wait"
                 );
@@ -42,7 +42,7 @@ pub(crate) fn run_semantic(
             } else {
                 set_semantic_policy(&data_root, config, true)?;
             }
-            if config.automatic_indexing_enabled() {
+            if config.indexing_runs_daemon() {
                 let credential_boundary_may_have_changed =
                     semantic_mutation_requires_daemon_restart(
                         previous_executor_was_http,
@@ -87,7 +87,7 @@ pub(crate) fn run_semantic(
                 .is_some();
             set_semantic_policy(&data_root, config, false)?;
             crate::semantic::clear_embedding_auth_endpoint();
-            if config.automatic_indexing_enabled() && selected_executor_is_http {
+            if config.indexing_runs_daemon() && selected_executor_is_http {
                 crate::semantic::restart_daemon_with_current_environment_and_wait(
                     &data_root,
                     config,
@@ -291,7 +291,7 @@ fn semantic_lifecycle_state(
             .get("running")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if source_pending && config.automatic_indexing_enabled() && !daemon_running {
+        if source_pending && config.indexing_runs_daemon() && !daemon_running {
             return (json!("unavailable"), json!("daemon_not_running"));
         }
     }

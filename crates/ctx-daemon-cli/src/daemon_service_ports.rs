@@ -62,6 +62,7 @@ fn config_snapshot_with_channel(
                 crate::composition::DaemonMode::Full => DaemonMode::Full,
                 crate::composition::DaemonMode::SourceRefreshOnly => DaemonMode::SourceRefreshOnly,
             },
+            scheduled_import_interval: config.daemon.scheduled_import_interval,
         },
         indexing_memory_mb: config.indexing_memory_mb(),
         indexing_workers: config.indexing_workers(),
@@ -183,7 +184,7 @@ impl DaemonAvailabilityPort for CliDaemonAvailabilityPort {
                 &config,
                 cli_trigger(trigger),
             )?;
-            return Ok(DaemonAvailability::Available);
+            return Ok(running_daemon_availability(&config, trigger, demand));
         }
         if demand == DaemonAvailabilityDemand::Background {
             return Ok(DaemonAvailability::Disabled);
@@ -346,11 +347,102 @@ impl ArtifactFetcher for CliDaemonArtifactFetcher {
     }
 }
 
+fn running_daemon_availability(
+    config: &crate::composition::DaemonRuntimeConfig,
+    trigger: DaemonTrigger,
+    demand: DaemonAvailabilityDemand,
+) -> DaemonAvailability {
+    if demand == DaemonAvailabilityDemand::Background
+        && trigger == DaemonTrigger::Search
+        && !config.daemon.watches_filesystem()
+    {
+        DaemonAvailability::Scheduled
+    } else {
+        DaemonAvailability::Available
+    }
+}
+
 fn cli_trigger(trigger: DaemonTrigger) -> DaemonTriggerCommandArg {
     match trigger {
         DaemonTrigger::Setup => DaemonTriggerCommandArg::Setup,
         DaemonTrigger::Import => DaemonTriggerCommandArg::Import,
         DaemonTrigger::Search => DaemonTriggerCommandArg::Search,
         DaemonTrigger::Semantic => DaemonTriggerCommandArg::Semantic,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::composition::{DaemonConfig, DaemonMode, DaemonRuntimeConfig};
+
+    fn runtime_config(scheduled_import_interval: Option<Duration>) -> DaemonRuntimeConfig {
+        DaemonRuntimeConfig::new(
+            false,
+            false,
+            String::new(),
+            Duration::ZERO,
+            DaemonConfig {
+                enabled: true,
+                mode: DaemonMode::Full,
+                scheduled_import_interval,
+            },
+            false,
+            "default",
+        )
+    }
+
+    #[test]
+    fn scheduled_mode_skips_only_background_search_refresh() {
+        let scheduled = runtime_config(Some(Duration::from_secs(1440 * 60)));
+        assert_eq!(
+            running_daemon_availability(
+                &scheduled,
+                DaemonTrigger::Search,
+                DaemonAvailabilityDemand::Background,
+            ),
+            DaemonAvailability::Scheduled,
+            "default `ctx search` in scheduled mode must not trigger background refresh"
+        );
+        assert_eq!(
+            running_daemon_availability(
+                &scheduled,
+                DaemonTrigger::Search,
+                DaemonAvailabilityDemand::ExplicitWait,
+            ),
+            DaemonAvailability::Available,
+            "`ctx search --refresh wait` in scheduled mode must still refresh immediately"
+        );
+        assert_eq!(
+            running_daemon_availability(
+                &scheduled,
+                DaemonTrigger::Import,
+                DaemonAvailabilityDemand::ExplicitWait,
+            ),
+            DaemonAvailability::Available,
+            "`ctx import` in scheduled mode must still refresh immediately"
+        );
+        assert_eq!(
+            running_daemon_availability(
+                &scheduled,
+                DaemonTrigger::Setup,
+                DaemonAvailabilityDemand::Background,
+            ),
+            DaemonAvailability::Available,
+            "`ctx setup` keeps its explicit setup refresh"
+        );
+
+        let automatic = runtime_config(None);
+        assert_eq!(
+            running_daemon_availability(
+                &automatic,
+                DaemonTrigger::Search,
+                DaemonAvailabilityDemand::Background,
+            ),
+            DaemonAvailability::Available,
+            "`auto` mode keeps background search refresh"
+        );
     }
 }

@@ -768,6 +768,110 @@ fn manual_background_reads_published_generation_without_ipc_admission() -> Resul
 }
 
 #[test]
+fn scheduled_background_reads_published_generation_without_ipc_admission() -> Result<()> {
+    struct ScheduledAvailability;
+    impl crate::DaemonAvailabilityPort for ScheduledAvailability {
+        fn ensure_available(
+            &self,
+            _data_root: &Path,
+            trigger: crate::DaemonTrigger,
+            demand: crate::DaemonAvailabilityDemand,
+        ) -> Result<crate::DaemonAvailability> {
+            assert_eq!(trigger, crate::DaemonTrigger::Search);
+            assert_eq!(demand, crate::DaemonAvailabilityDemand::Background);
+            Ok(crate::DaemonAvailability::Scheduled)
+        }
+    }
+    let data_root = short_data_root()?;
+    ctx_history_platform::platform_security::establish_private_data_root(data_root.path())?;
+    let generation = super::publish_authoritative_empty_generation_for_test(
+        &source_backed_index_root(data_root.path()),
+        "scheduled-background-fixture",
+        ctx_history_refresh::RefreshOperation::Refresh,
+        ctx_history_capture::SourceBackedRefreshScope::All,
+        None,
+    )?
+    .generation_id;
+    let (observation, exchanges) = foreground_transport_fixture(
+        data_root.path(),
+        |_| bail!("scheduled background search must not submit an IPC refresh"),
+        || {
+            coordinate_source_backed_refresh(
+                &ScheduledAvailability,
+                data_root.path(),
+                SourceBackedRefreshMode::Background,
+            )
+        },
+    )?;
+    let observation = observation?;
+    assert!(exchanges.is_empty());
+    assert_eq!(observation.status, "scheduled");
+    assert!(observation.request_id.is_none());
+    assert!(observation.daemon_available);
+    assert_eq!(observation.pin.generation_id(), generation);
+    assert!(!crate::paths_status::daemon_source_backed_refresh_job_path(data_root.path()).exists());
+    Ok(())
+}
+
+#[test]
+fn scheduled_background_without_published_generation_falls_through_to_ipc_admission() -> Result<()>
+{
+    struct ScheduledAvailability;
+    impl crate::DaemonAvailabilityPort for ScheduledAvailability {
+        fn ensure_available(
+            &self,
+            _data_root: &Path,
+            trigger: crate::DaemonTrigger,
+            demand: crate::DaemonAvailabilityDemand,
+        ) -> Result<crate::DaemonAvailability> {
+            assert_eq!(trigger, crate::DaemonTrigger::Search);
+            assert_eq!(demand, crate::DaemonAvailabilityDemand::Background);
+            Ok(crate::DaemonAvailability::Scheduled)
+        }
+    }
+    for retain_peer in [false, true] {
+        let data_root = short_data_root()?;
+        ctx_history_platform::platform_security::establish_private_data_root(data_root.path())?;
+        let engine = Arc::new(CoreRefreshEngine::new());
+        let server_engine = Arc::clone(&engine);
+        let server_root = data_root.path().to_owned();
+        let (outcome, exchanges) = foreground_transport_fixture(
+            data_root.path(),
+            move |request| {
+                server_engine
+                    .handle_ipc_request(&server_root, request)?
+                    .context("wire response")
+            },
+            || {
+                coordinate_source_backed_refresh_with_policy(
+                    &ScheduledAvailability,
+                    data_root.path(),
+                    SourceBackedRefreshMode::Background,
+                    SourceBackedRefreshRequestPolicy::refresh(RefreshRequestTrigger::Search),
+                    retain_peer,
+                    None,
+                )
+            },
+        )?;
+        let error = outcome
+            .err()
+            .context("cold scheduled search without published generation must report pending")?;
+        let pending = error
+            .downcast_ref::<SourceBackedRefreshPendingPublication>()
+            .with_context(|| format!("expected pending publication error, got: {error:#}"))?;
+        assert_eq!(pending.request_state(), "admission_pending");
+        assert_eq!(exchanges.len(), 1);
+        assert!(engine.has_pending_request());
+        let durable = crate::paths_status::read_daemon_job_status(
+            &crate::paths_status::daemon_source_backed_refresh_job_path(data_root.path()),
+        )
+        .context("cold scheduled fallback durable admission")?;
+        assert_eq!(durable["request_id"], pending.request_id());
+    }
+    Ok(())
+}
+
+#[test]
 fn optional_background_queue_full_reads_pin_without_acceptance() -> Result<()> {
     for retain_peer in [false, true] {
         let data_root = short_data_root()?;
