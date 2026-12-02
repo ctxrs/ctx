@@ -9,7 +9,14 @@ use crate::{CaptureError, Result, MAX_PROVIDER_SQLITE_VALUE_BYTES};
 use super::model::OpenCodeNativeSchemaFamily;
 use crate::provider::providers::opencode::OpenCodeSqliteDialect;
 
-pub(super) const PAYLOAD_TABLES: &[&str] = &["session_message", "session_entry", "message", "part"];
+pub(super) const PAYLOAD_TABLES: &[&str] = &[
+    "session_message",
+    "session_entry",
+    "session_part",
+    "message",
+    "part",
+];
+const CANDIDATE_FAMILY_TABLES: &[&str] = &["session_message", "session_entry", "message", "part"];
 
 const MAX_NATIVE_IDENTITY_BYTES: i64 = 4 * 1024;
 const JSON_HINT_BYTES: usize = 256;
@@ -18,7 +25,7 @@ const CONVERSATION_ROLES: &str =
 const CONVERSATION_TYPES: &str =
     "'user','assistant','system','developer','message','text','reasoning','summary','patch',\
      'stepstart','stepfinish','snapshot','toolcall','tooluse','tool','shell','synthetic',\
-     'compaction'";
+     'compaction','skill'";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct OpenCodeNativeSchema {
@@ -29,8 +36,9 @@ pub(super) struct OpenCodeNativeSchema {
     pub(super) schema_version: i64,
     pub(super) session_table: &'static str,
     pub(super) session_columns: BTreeSet<String>,
+    pub(super) has_session_part: bool,
     pub(super) event_has_type: bool,
-    pub(super) proven_legacy_overlap: bool,
+    pub(super) preserve_legacy_session_identity: bool,
     pub(super) message_part_indexed_streaming: bool,
     pub(super) event_validation_traversals: u64,
 }
@@ -131,6 +139,25 @@ impl OpenCodeNativeSchema {
         } else {
             None
         };
+        let has_session_part = if tables.contains("session_part") {
+            let parts = table_capabilities(conn, "session_part")?;
+            require_text_column(&parts, "session_part", "message_id")?;
+            require_text_column(&parts, "session_part", "session_id")?;
+            require_integer_column(&parts, "session_part", "ordinal")?;
+            require_text_column(&parts, "session_part", "type")?;
+            require_integer_column(&parts, "session_part", "time_created")?;
+            require_integer_column(&parts, "session_part", "time_updated")?;
+            require_text_column(&parts, "session_part", "data")?;
+            if !index_has_column_prefix(conn, "session_part", &["message_id", "ordinal"])? {
+                return Err(CaptureError::InvalidPayload(
+                    "OpenCode NativePath session_part requires a (message_id, ordinal) index"
+                        .to_owned(),
+                ));
+            }
+            true
+        } else {
+            false
+        };
         let message_part_join = if message.is_some() && part.is_some() {
             conn.query_row(
                 "select exists(
@@ -145,9 +172,12 @@ impl OpenCodeNativeSchema {
             false
         };
 
+        let migration_completed = migration_v1_v2_completed(conn, &tables)?;
+        let has_session_v2 = tables.contains("session_v2");
         let (family, event_has_type) = select_schema_family(
-            conn,
             dialect,
+            migration_completed,
+            has_session_v2,
             session_message,
             session_entry,
             message,
@@ -155,9 +185,13 @@ impl OpenCodeNativeSchema {
             message_part_join,
         )?;
 
-        let session_table = if tables.contains("session_v2")
-            && matches!(family, OpenCodeNativeSchemaFamily::SessionMessageSeq)
-        {
+        let session_table = if has_session_v2
+            && (!tables.contains("session")
+                || matches!(
+                    family,
+                    OpenCodeNativeSchemaFamily::SessionMessageSeq
+                        | OpenCodeNativeSchemaFamily::SessionMessageSynthesizedSeq
+                )) {
             "session_v2"
         } else {
             "session"
@@ -195,25 +229,49 @@ impl OpenCodeNativeSchema {
             schema_version,
             session_table,
             session_columns: session.keys().cloned().collect(),
+            has_session_part,
             event_has_type,
-            proven_legacy_overlap: family == OpenCodeNativeSchemaFamily::SessionMessageSeq
-                && message.is_some_and(|(_, populated)| populated)
-                && part.is_some(),
+            preserve_legacy_session_identity: migration_completed
+                && part.is_some()
+                && (message.is_some_and(|(_, populated)| populated)
+                    || part.is_some_and(|(_, populated)| populated)),
             message_part_indexed_streaming,
             event_validation_traversals,
         })
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_schema_family(
-    conn: &Connection,
     dialect: &OpenCodeSqliteDialect,
+    migration_completed: bool,
+    has_session_v2: bool,
     session_message: Option<(OpenCodeNativeSchemaFamily, bool, CurrentTableRows)>,
     session_entry: Option<(OpenCodeNativeSchemaFamily, bool, CurrentTableRows)>,
     message: Option<(bool, bool)>,
     part: Option<(bool, bool)>,
     message_part_join: bool,
 ) -> Result<(OpenCodeNativeSchemaFamily, bool)> {
+    // OpenCode leaves the v1 tables in place after upgrading. When v1 still has
+    // data, it remains the authority until its durable completion marker is
+    // written. In-progress, failed, malformed, and absent markers therefore
+    // continue to read populated v1 tables.
+    if !migration_completed {
+        if message_part_join || part.is_some_and(|(_, populated)| populated) {
+            return Ok((
+                OpenCodeNativeSchemaFamily::MessagePart,
+                part.is_some_and(|(has_type, _)| has_type),
+            ));
+        }
+        if let Some((has_type, true)) = message {
+            return Ok((OpenCodeNativeSchemaFamily::LegacyMessage, has_type));
+        }
+    }
+    if migration_completed {
+        if let Some((family, has_type, _)) = session_message {
+            return Ok((family, has_type));
+        }
+    }
     let mut populated = Vec::new();
     if let Some((family, has_type, CurrentTableRows::ConversationBearing)) = session_message {
         populated.push((family, has_type));
@@ -234,22 +292,6 @@ fn select_schema_family(
         [selected] => return Ok(*selected),
         [] => {}
         _ => {
-            if let [(OpenCodeNativeSchemaFamily::SessionMessageSeq, true), (legacy, _)] =
-                populated.as_slice()
-            {
-                if message.is_some()
-                    && matches!(
-                        legacy,
-                        OpenCodeNativeSchemaFamily::MessagePart
-                            | OpenCodeNativeSchemaFamily::LegacyMessage
-                    )
-                    && part.is_some()
-                    && overlap_indexes_are_exact(conn)?
-                    && super::overlap::legacy_is_covered(conn, dialect)?
-                {
-                    return Ok((OpenCodeNativeSchemaFamily::SessionMessageSeq, true));
-                }
-            }
             let families = populated
                 .iter()
                 .map(|(family, _)| family.label())
@@ -265,7 +307,16 @@ fn select_schema_family(
     // An entirely empty database still has one stable schema identity. Table
     // presence is used only after proving that every supported representation
     // is empty, so an empty migration table can never hide populated history.
-    if let Some((family, has_type, _)) = session_message {
+    if let Some((family, has_type, _)) =
+        session_message.filter(|_| has_session_v2 || (part.is_none() && message.is_none()))
+    {
+        Ok((family, has_type))
+    } else if !has_session_v2 && message.is_some() && part.is_some() {
+        Ok((
+            OpenCodeNativeSchemaFamily::MessagePart,
+            part.is_some_and(|(has_type, _)| has_type),
+        ))
+    } else if let Some((family, has_type, _)) = session_message {
         Ok((family, has_type))
     } else if let Some((family, has_type, _)) = session_entry {
         Ok((family, has_type))
@@ -284,29 +335,32 @@ fn select_schema_family(
     }
 }
 
-fn overlap_indexes_are_exact(conn: &Connection) -> Result<bool> {
-    // The proof performs identity and per-message part lookups. Require the
-    // producer's exact keys instead of borrowing case-folded identities or
-    // repeatedly scanning/sorting an unindexed part corpus.
-    let session_table = if sqlite_tables(conn)?.contains("session_v2") {
-        "session_v2"
-    } else {
-        "session"
-    };
-    for table in ["message", "part", "session_message", session_table] {
-        if !conn.query_row(
-            "select exists(select 1 from pragma_index_list(?1) i
-             where i.origin='pk' and i.\"unique\"=1 and i.partial=0
-               and (select count(*) from pragma_index_xinfo(i.name) where key=1)=1
-               and exists(select 1 from pragma_index_xinfo(i.name)
-                          where key=1 and name='id' and coll='BINARY'))",
-            [table],
-            |row| row.get::<_, bool>(0),
-        )? {
-            return Ok(false);
-        }
+fn migration_v1_v2_completed(conn: &Connection, tables: &BTreeSet<String>) -> Result<bool> {
+    // OpenCode's pre-split migration renames `session` to `session_v2` before
+    // the durable migration marker is written. Its completion rule is
+    // `!hasLegacySessions || phase == "completed"`, so an absent legacy
+    // session table is itself authoritative.
+    if !tables.contains("session") && tables.contains("session_v2") {
+        return Ok(true);
     }
-    index_has_column_prefix(conn, "part", &["message_id", "id"])
+    if !tables.contains("kv") {
+        return Ok(false);
+    }
+    let columns = table_capabilities(conn, "kv")?;
+    if !columns.contains_key("key") || !columns.contains_key("value") {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "select exists(
+             select 1 from kv
+             where key = 'migration.v1-v2'
+               and typeof(value) = 'text'
+               and json_valid(value)
+               and json_extract(value, '$.phase') = 'completed'
+         )",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?)
 }
 
 fn sqlite_tables(conn: &Connection) -> Result<BTreeSet<String>> {
@@ -436,7 +490,9 @@ fn index_has_column_prefix(conn: &Connection, table: &str, expected: &[&str]) ->
                 |((column, descending, collation, _), expected)| {
                     column.as_deref() == Some(*expected)
                         && !descending
-                        && collation.as_deref() == Some("BINARY")
+                        && collation
+                            .as_deref()
+                            .is_some_and(|collation| collation.eq_ignore_ascii_case("BINARY"))
                 },
             )
         {
@@ -657,7 +713,7 @@ fn capability_digest(
         }
         tables.insert(table.clone(), columns);
     }
-    let candidate_families = PAYLOAD_TABLES
+    let candidate_families = CANDIDATE_FAMILY_TABLES
         .iter()
         .copied()
         .filter(|table| table_names.contains(*table))
@@ -860,7 +916,7 @@ mod tests {
     }
 
     #[test]
-    fn independently_populated_conversation_families_fail_closed() {
+    fn incomplete_migration_keeps_v1_as_authority() {
         let session_message = mixed_schema(CurrentTable::SessionMessage);
         CurrentTable::SessionMessage.insert(
             &session_message,
@@ -869,11 +925,9 @@ mod tests {
             &json!({"agent": "build", "model": {"id": "gpt-5"}, "time": {"created": 0}})
                 .to_string(),
         );
-        let error =
-            OpenCodeNativeSchema::probe(&session_message, &OPENCODE_SQLITE_DIALECT).unwrap_err();
-        assert!(error.to_string().contains(
-            "ambiguous populated message schema families: session_message_seq, message_part"
-        ));
+        let schema =
+            OpenCodeNativeSchema::probe(&session_message, &OPENCODE_SQLITE_DIALECT).unwrap();
+        assert_eq!(schema.family, OpenCodeNativeSchemaFamily::MessagePart);
 
         let session_entry = mixed_schema(CurrentTable::SessionEntry);
         CurrentTable::SessionEntry.insert(
@@ -882,11 +936,8 @@ mod tests {
             "label",
             &json!({"role": "user", "time": {"created": 0}}).to_string(),
         );
-        let error =
-            OpenCodeNativeSchema::probe(&session_entry, &OPENCODE_SQLITE_DIALECT).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("ambiguous populated message schema families: session_entry, message_part"));
+        let schema = OpenCodeNativeSchema::probe(&session_entry, &OPENCODE_SQLITE_DIALECT).unwrap();
+        assert_eq!(schema.family, OpenCodeNativeSchemaFamily::MessagePart);
     }
 
     #[test]
@@ -894,5 +945,25 @@ mod tests {
         let conn = mixed_schema(CurrentTable::SessionMessage);
         let schema = OpenCodeNativeSchema::probe(&conn, &OPENCODE_SQLITE_DIALECT).unwrap();
         assert_eq!(schema.family, OpenCodeNativeSchemaFamily::MessagePart);
+    }
+
+    #[test]
+    fn completed_migration_makes_v2_the_sole_authority() {
+        let conn = mixed_schema(CurrentTable::SessionMessage);
+        conn.execute_batch(
+            "create table kv (key text primary key, value text not null,
+                              time_created integer not null, time_updated integer not null);
+             insert into kv values ('migration.v1-v2', '{\"phase\":\"completed\"}', 1, 1);",
+        )
+        .unwrap();
+        CurrentTable::SessionMessage.insert(
+            &conn,
+            0,
+            "assistant",
+            &json!({"agent": "build", "time": {"created": 0}}).to_string(),
+        );
+        let schema = OpenCodeNativeSchema::probe(&conn, &OPENCODE_SQLITE_DIALECT).unwrap();
+        assert_eq!(schema.family, OpenCodeNativeSchemaFamily::SessionMessageSeq);
+        assert_eq!(schema.session_table, "session");
     }
 }

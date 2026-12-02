@@ -365,6 +365,7 @@ fn opencode_retained_and_migrated_tuples_preserve_native_primary_and_child_admis
         "opencode-family-source-backed-v13-bounded-oversized-content",
         "opencode-family-source-backed-v14-proven-v2-overlap",
         "opencode-family-source-backed-v15-canonical-parent-order",
+        "opencode-family-source-backed-v16-completed-v2-authority",
     ] {
         for primary in [false, true] {
             let mut record = provider_record("opencode", false)?;

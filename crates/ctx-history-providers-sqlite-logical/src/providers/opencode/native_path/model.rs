@@ -80,6 +80,5 @@ pub(super) enum OpenCodeNativeRejectionKind {
     MissingSession,
     MissingMessage,
     SessionRelationshipMismatch,
-    UnknownRecordType,
     InvalidTimestamp,
 }

@@ -319,6 +319,7 @@ fn discover_document_tree_with_progress(
         path,
         dialect,
         source_scope,
+        base_sources,
         report_progress,
     ) {
         Ok(tree) => Ok(tree),
@@ -399,6 +400,7 @@ fn observe_present_document_tree_with_progress(
     path: &std::path::Path,
     dialect: &'static crate::provider::providers::opencode::OpenCodeSqliteDialect,
     source_scope: SourceAnchorScope,
+    base_sources: &[CertifiedSource],
     report_progress: &mut dyn FnMut(
         SourceBackedCurrentSourceProgress,
     ) -> SourceBackedRouteResult<()>,
@@ -409,6 +411,7 @@ fn observe_present_document_tree_with_progress(
         &authorized.sqlite_snapshot,
         dialect,
         source_scope,
+        base_sources,
         report_progress,
     );
     let observation = match observation {

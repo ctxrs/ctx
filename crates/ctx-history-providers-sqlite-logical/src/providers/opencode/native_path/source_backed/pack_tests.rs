@@ -34,6 +34,8 @@ mod snapshot_memory;
 mod sqlite_diagnostics;
 #[path = "tests/temp_authority.rs"]
 mod temp_authority;
+#[path = "tests/v2_authority_regressions.rs"]
+mod v2_authority_regressions;
 
 const OVER_LIMIT_OPTIONAL_METADATA_BYTES: usize = 64 * 1024 + 1;
 
@@ -205,6 +207,23 @@ fn write_current_schema(
     create_message_part_indexes(&connection, false);
     connection
         .execute_batch(
+            "create table session_part (
+                 message_id text not null,
+                 session_id text not null,
+                 ordinal integer not null,
+                 type text not null,
+                 call_id text,
+                 time_created integer not null,
+                 time_updated integer not null,
+                 data text not null,
+                 primary key (message_id, ordinal)
+             );
+             create index session_part_session_message_idx
+                 on session_part (session_id, message_id, ordinal);",
+        )
+        .unwrap();
+    connection
+        .execute_batch(
             "create table event (
                  id text primary key,
                  aggregate_id text not null,
@@ -253,6 +272,15 @@ fn write_current_schema(
         .execute(
             "insert into part values (
                  'current-part', 'current-assistant', 'current-session',
+                 1782259201000, 1782259201000, ?1
+             )",
+            [part_data.to_string()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "insert into session_part values (
+                 'current-assistant', 'current-session', 0, 'text', null,
                  1782259201000, 1782259201000, ?1
              )",
             [part_data.to_string()],

@@ -38,6 +38,48 @@ pub(super) fn source_key_scoped(
     )?)
 }
 
+pub(super) fn source_key_for_schema(
+    dialect: &OpenCodeSqliteDialect,
+    schema: &super::super::schema::OpenCodeNativeSchema,
+    source_scope: SourceAnchorScope,
+) -> OpenCodeSourceBackedResult<SourceKey> {
+    if schema.preserve_legacy_session_identity
+        && schema.family == OpenCodeNativeSchemaFamily::SessionMessageSeq
+    {
+        return source_key_scoped(
+            dialect,
+            OpenCodeNativeSchemaFamily::MessagePart,
+            source_scope,
+        );
+    }
+    source_key_scoped(dialect, schema.family, source_scope)
+}
+
+pub(super) fn source_key_for_schema_with_base(
+    dialect: &OpenCodeSqliteDialect,
+    schema: &super::super::schema::OpenCodeNativeSchema,
+    source_scope: SourceAnchorScope,
+    base_sources: &[CertifiedSource],
+) -> OpenCodeSourceBackedResult<SourceKey> {
+    let current = source_key_for_schema(dialect, schema, source_scope)?;
+    if schema.family != OpenCodeNativeSchemaFamily::SessionMessageSeq {
+        return Ok(current);
+    }
+    Ok(base_sources
+        .iter()
+        .find(|base| {
+            base.counts().retained_records > 0
+                && matches!(
+                    schema_family_for_source(dialect, base.observation().source(), source_scope),
+                    Some(
+                        OpenCodeNativeSchemaFamily::MessagePart
+                            | OpenCodeNativeSchemaFamily::SessionMessageSeq
+                    )
+                )
+        })
+        .map_or(current, |base| base.observation().source().clone()))
+}
+
 pub(super) fn schema_family_for_source(
     dialect: &OpenCodeSqliteDialect,
     source: &SourceKey,

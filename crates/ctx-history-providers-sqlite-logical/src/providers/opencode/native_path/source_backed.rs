@@ -45,13 +45,17 @@ use crate::{
 
 const SOURCE_ANCHOR_KEY: &str = "active-database";
 const SOURCE_IDENTITY_VERSION: u32 = 1;
-const PARSER_REVISION: &str = "opencode-family-source-backed-v15-canonical-parent-order";
+const PARSER_REVISION: &str = "opencode-family-source-backed-v16-completed-v2-authority";
 const LOGICAL_SESSION_KIND: &str = "opencode-family-session";
 const LOGICAL_EVENT_KIND: &str = "opencode-family-event";
 const NATIVE_SESSION_NAMESPACE: &str = "opencode-family.session-id";
 const SOURCE_BACKED_MAX_NATIVE_IDENTITY_BYTES: usize = 4 * 1024;
 pub(super) const SOURCE_OVERSIZED_TEXT: i64 = 1;
 pub(super) const PARENT_OVERSIZED_TEXT: i64 = 1 << 1;
+pub(super) const SESSION_PART_OVERSIZED_TEXT: i64 = 1 << 2;
+pub(super) const SESSION_PART_UNSUPPORTED_STORAGE: i64 = 1 << 3;
+pub(super) const SESSION_PART_MALFORMED_JSON: i64 = 1 << 4;
+pub(super) const SESSION_PART_SESSION_MISMATCH: i64 = 1 << 5;
 const KNOWN_OVERSIZED_TEXT: i64 = SOURCE_OVERSIZED_TEXT | PARENT_OVERSIZED_TEXT;
 const LOGICAL_SCAN_PROGRESS_ROW_CADENCE: u64 = 4_096;
 const SQLITE_SOURCE_INVALID_REASON: &str =
@@ -114,7 +118,9 @@ use diagnostics::{
     record_local_core_projection_failure,
 };
 use fingerprint::*;
-use identity::{schema_family_for_source, session_id, source_key_scoped};
+#[cfg(test)]
+use identity::source_key_scoped;
+use identity::{schema_family_for_source, session_id};
 use ordering::{
     initialize_ordering_scratch, stream_fallback_ordered_events, stream_ordered_session_identities,
     OPENCODE_FALLBACK_SCRATCH_MAX_BYTES,
@@ -374,6 +380,7 @@ fn observe_logical_source_with_progress(
         snapshot,
         dialect,
         SourceAnchorScope::Unqualified,
+        &[],
         report_progress,
     )
 }
@@ -382,6 +389,7 @@ fn observe_logical_source_with_progress_scoped(
     snapshot: &SqliteSourceReadSnapshot,
     dialect: &'static OpenCodeSqliteDialect,
     source_scope: SourceAnchorScope,
+    base_sources: &[CertifiedSource],
     report_progress: &mut dyn FnMut(
         SourceBackedCurrentSourceProgress,
     ) -> SourceBackedRouteResult<()>,
@@ -398,7 +406,19 @@ fn observe_logical_source_with_progress_scoped(
     )
     .map_err(OpenCodeSourceBackedError::from)
     .map_err(|error| diagnose_provider_query_error(error, SqliteFailurePhase::Schema))?;
-    let source = source_key_scoped(dialect, schema.family, source_scope)?;
+    let source =
+        identity::source_key_for_schema_with_base(dialect, &schema, source_scope, base_sources)?;
+    let preserve_legacy_session_identity = schema.family
+        == OpenCodeNativeSchemaFamily::SessionMessageSeq
+        && source.schema_variant() == "opencode-family-message_part-v1";
+    let schema = if preserve_legacy_session_identity == schema.preserve_legacy_session_identity {
+        schema
+    } else {
+        OpenCodeNativeSchema {
+            preserve_legacy_session_identity,
+            ..schema
+        }
+    };
     report_progress(opencode_logical_progress(
         SourceBackedCurrentSourceProgressStage::LogicalFingerprint,
         0,
@@ -457,10 +477,6 @@ fn stream_logical_rows(
 ) -> OpenCodeSourceBackedResult<StreamedLogicalRows> {
     let session_by_id_sql = format!("{} where id = ?1", session_source_sql(schema));
     let mut session_by_id = connection.prepare(&session_by_id_sql)?;
-    let mut legacy_parts = schema
-        .proven_legacy_overlap
-        .then(|| super::overlap::legacy_part_rows(connection))
-        .transpose()?;
     let SessionScanState {
         mut content_hasher,
         session_rows_scanned,
@@ -510,17 +526,7 @@ fn stream_logical_rows(
             }
             emit(OpenCodeScanOutput::CompletedBytes(event.content_bytes))?;
             let disposition = projection_disposition(&event.projection);
-            let mut retained = retained_projection(&event.projection);
-            let (legacy_covered, enriched) = match (&mut legacy_parts, &mut retained) {
-                (Some(parts), Some(retained)) if retained.effective_type == "assistant" => {
-                    super::overlap::restore_assistant_fields(
-                        parts,
-                        &event.message_identity,
-                        &mut retained.body,
-                    )?
-                }
-                _ => (false, false),
-            };
+            let retained = retained_projection(&event.projection);
             match disposition {
                 ProjectionDisposition::Retained => {}
                 ProjectionDisposition::Rejected => {
@@ -542,15 +548,6 @@ fn stream_logical_rows(
             let Some(retained) = retained else {
                 return Ok(());
             };
-            if enriched {
-                content_hasher.update(b"restored-assistant-fields\0");
-                let evidence = serde_json::to_vec(&retained.body).map_err(|error| {
-                    CaptureError::InvalidPayload(format!(
-                        "OpenCode enriched evidence serialization failed: {error}"
-                    ))
-                })?;
-                hash_bytes(&mut content_hasher, &evidence);
-            }
             if current_session
                 .as_ref()
                 .map(|session| session.native_identity.as_str())
@@ -586,7 +583,6 @@ fn stream_logical_rows(
                 &mut next_session_sequence,
             ) {
                 Ok(document) => document,
-                Err(error) if legacy_covered => return Err(error),
                 Err(OpenCodeSourceBackedError::CoreRecord(error)) => {
                     if !record_local_core_projection_failure(&error) {
                         return Err(OpenCodeSourceBackedError::CoreRecord(error));
@@ -605,13 +601,6 @@ fn stream_logical_rows(
                 }
                 Err(error) => return Err(error),
             };
-            if legacy_covered && document.content.structured_content.is_none() {
-                return Err(CaptureError::InvalidPayload(
-                    "OpenCode covered legacy assistant exceeds Core structured-content limits"
-                        .into(),
-                )
-                .into());
-            }
             counts.retained_records = checked_add(counts.retained_records, 1)?;
             counts.indexed_documents = checked_add(counts.indexed_documents, 1)?;
             emit(OpenCodeScanOutput::Document(document))
@@ -858,6 +847,8 @@ fn open_root_authorized_snapshot_retained_with_hook_and_progress(
                         "part",
                         "session_message",
                         "session_entry",
+                        "session_part",
+                        "kv",
                     ],
                     Some(SqliteSourceColumnBound {
                         tables: super::schema::PAYLOAD_TABLES,

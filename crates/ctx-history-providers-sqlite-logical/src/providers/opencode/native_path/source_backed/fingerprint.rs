@@ -7,7 +7,8 @@ pub(super) fn relevant_schema_evidence(schema: &OpenCodeNativeSchema) -> Vec<u8>
     hash_str(&mut hasher, schema.session_table);
     hasher.update(schema.user_version.to_le_bytes());
     hasher.update([u8::from(schema.event_has_type)]);
-    hasher.update([u8::from(schema.proven_legacy_overlap)]);
+    hasher.update([u8::from(schema.preserve_legacy_session_identity)]);
+    hasher.update([u8::from(schema.has_session_part)]);
     for column in ["parent_id", "directory", "branch", "agent"] {
         hash_str(&mut hasher, column);
         hasher.update([u8::from(schema.session_columns.contains(column))]);
@@ -45,7 +46,8 @@ pub(super) fn hash_source_event(hasher: &mut Sha256, event: &SourceEventRow) {
 
 fn hash_projection(hasher: &mut Sha256, projection: &OpenCodeJsonProjection) {
     match projection {
-        OpenCodeJsonProjection::Retained(retained) => {
+        OpenCodeJsonProjection::Retained(retained)
+        | OpenCodeJsonProjection::NewerSchema(retained) => {
             hasher.update([1]);
             hash_str(hasher, &retained.effective_type);
             hash_str(hasher, &retained.role);
@@ -79,8 +81,7 @@ fn rejection_kind_tag(kind: OpenCodeNativeRejectionKind) -> u8 {
         OpenCodeNativeRejectionKind::MissingSession => 5,
         OpenCodeNativeRejectionKind::MissingMessage => 6,
         OpenCodeNativeRejectionKind::SessionRelationshipMismatch => 7,
-        OpenCodeNativeRejectionKind::UnknownRecordType => 8,
-        OpenCodeNativeRejectionKind::InvalidTimestamp => 9,
+        OpenCodeNativeRejectionKind::InvalidTimestamp => 8,
     }
 }
 
@@ -125,7 +126,9 @@ fn hash_native_order(hasher: &mut Sha256, order: &super::super::model::OpenCodeN
 
 pub(super) fn projection_disposition(projection: &OpenCodeJsonProjection) -> ProjectionDisposition {
     match projection {
-        OpenCodeJsonProjection::Retained(_) => ProjectionDisposition::Retained,
+        OpenCodeJsonProjection::Retained(_) | OpenCodeJsonProjection::NewerSchema(_) => {
+            ProjectionDisposition::Retained
+        }
         OpenCodeJsonProjection::Output(output) if output.diagnostic.is_some() => {
             ProjectionDisposition::Retained
         }

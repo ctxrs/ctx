@@ -1,4 +1,5 @@
 use super::*;
+use ctx_history_core::{derive_event_id, EventIdentityInput, NativeItemKey};
 
 #[path = "scan_measurement.rs"]
 mod scan_measurement;
@@ -107,7 +108,7 @@ fn current_file_parts_are_ignored_without_indexing_attachment_payloads() {
 }
 
 #[test]
-fn unsupported_current_parts_emit_bounded_row_diagnostics() {
+fn newer_schema_current_parts_are_retained_without_rejection() {
     let temp = crate::test_support_paths::tempdir().unwrap();
     let database = temp.path().join("unsupported-current-part-opencode.db");
     drop(write_current_schema(
@@ -118,20 +119,9 @@ fn unsupported_current_parts_emit_bounded_row_diagnostics() {
 
     let (_, scan, records, rejections) = scan_current_schema_with_rejections(&database);
 
-    assert!(records.is_empty());
-    assert_eq!(scan.certificate.counts().rejected_records, 1);
-    let [rejection] = rejections.as_slice() else {
-        panic!("expected one bounded OpenCode row diagnostic");
-    };
-    assert_eq!(rejection.provider, CaptureProvider::OpenCode);
-    assert_eq!(rejection.source_selector, database.to_string_lossy());
-    assert_eq!(rejection.line_number, 1);
-    assert_eq!(rejection.payload_type.as_deref(), Some("sqlite_row"));
-    assert_eq!(
-        rejection.class,
-        SourceBackedRecordRejectionClass::UnsupportedRecord
-    );
-    assert!(rejection.detail.contains("unsupported record type"));
+    assert_eq!(records.len(), 1);
+    assert!(rejections.is_empty());
+    assert_eq!(scan.certificate.counts().rejected_records, 0);
 }
 
 #[test]
@@ -505,7 +495,7 @@ fn native_task_parent_is_delegated_unique_but_fresh_id_fork_shape_stays_root_unk
 }
 
 #[test]
-fn independently_populated_representations_fail_closed() {
+fn incomplete_migration_ignores_populated_v2_representation() {
     let temp = crate::test_support_paths::tempdir().unwrap();
     let database = temp.path().join("opencode.db");
     let connection = write_current_schema(
@@ -528,14 +518,12 @@ fn independently_populated_representations_fail_closed() {
         )
         .unwrap();
 
-    let error = OpenCodeNativeSchema::probe(
+    let schema = OpenCodeNativeSchema::probe(
         &connection,
         &crate::provider::providers::opencode::OPENCODE_SQLITE_DIALECT,
     )
-    .unwrap_err();
-    assert!(error.to_string().contains(
-        "ambiguous populated message schema families: session_message_seq, message_part"
-    ));
+    .unwrap();
+    assert_eq!(schema.family, OpenCodeNativeSchemaFamily::MessagePart);
 }
 
 /// Adds what an OpenCode 2 upgrade leaves behind: `session_v2` and
@@ -545,7 +533,7 @@ fn independently_populated_representations_fail_closed() {
 fn upgrade_to_opencode2(connection: &Connection, directory: &Path) {
     connection
         .execute_batch(
-            "create table session_v2 (
+            r#"create table session_v2 (
                  id text primary key,
                  project_id text not null,
                  parent_id text,
@@ -556,7 +544,35 @@ fn upgrade_to_opencode2(connection: &Connection, directory: &Path) {
                  agent text,
                  time_created integer not null,
                  time_updated integer not null
-             );",
+             );"#,
+        )
+        .unwrap();
+    connection
+        .execute_batch(
+            r#"create table if not exists session_part (
+                 message_id text not null,
+                 session_id text not null,
+                 ordinal integer not null,
+                 type text not null,
+                 call_id text,
+                 time_created integer not null,
+                 time_updated integer not null,
+                 data text not null,
+                 primary key (message_id, ordinal)
+             );
+             create index if not exists session_part_session_message_idx
+                 on session_part (session_id, message_id, ordinal);"#,
+        )
+        .unwrap();
+    connection
+        .execute_batch(
+            "create table kv (
+                 key text primary key,
+                 value text not null,
+                 time_created integer not null,
+                 time_updated integer not null
+             );
+             insert into kv values ('migration.v1-v2', '{\"phase\":\"completed\"}', 1, 1);",
         )
         .unwrap();
     let directory = directory.to_string_lossy();
@@ -594,7 +610,7 @@ fn upgrade_to_opencode2(connection: &Connection, directory: &Path) {
             "current-session",
             "assistant",
             1782259201000,
-            json!({"content": [{"type": "text", "text": legacy_text}]}),
+            json!({"content": []}),
         ),
         (
             "v2-parent-message",
@@ -630,6 +646,16 @@ fn upgrade_to_opencode2(connection: &Connection, directory: &Path) {
             )
             .unwrap();
     }
+    connection
+        .execute(
+            "insert or ignore into session_part values (?1, 'current-session', 0, 'text', null, ?2, ?2, ?3)",
+            params![
+                "current-assistant",
+                1782259201000_i64,
+                json!({"type": "text", "text": legacy_text}).to_string(),
+            ],
+        )
+        .unwrap();
 }
 
 #[test]
@@ -681,6 +707,232 @@ fn opencode2_upgrade_reads_session_message_with_session_v2_metadata() {
 }
 
 #[test]
+fn opencode2_split_assistant_parts_keep_prose_and_tool_output_conversational() {
+    let temp = crate::test_support_paths::tempdir().unwrap();
+    let database = temp.path().join("opencode-split-assistant.db");
+    let connection = write_current_schema(
+        &database,
+        temp.path(),
+        &json!({"type": "text", "text": "legacy assistant text"}),
+    );
+    upgrade_to_opencode2(&connection, temp.path());
+    connection
+        .execute(
+            "delete from session_part where message_id = 'current-assistant'",
+            [],
+        )
+        .unwrap();
+    for (ordinal, data) in [
+        (0_i64, json!({"type": "text", "text": "assistant prose"})),
+        (
+            1_i64,
+            json!({
+                "type": "tool",
+                "tool": "bash",
+                "state": {"metadata": {"output": "tool output"}}
+            }),
+        ),
+    ] {
+        connection
+            .execute(
+                "insert into session_part values (
+                     'current-assistant', 'current-session', ?1, 'text', null,
+                     1782259201000, 1782259201000, ?2
+                 )",
+                rusqlite::params![ordinal, data.to_string()],
+            )
+            .unwrap();
+    }
+    drop(connection);
+
+    let (_, _, records, rejections) = scan_current_schema_with_rejections(&database);
+    assert!(
+        rejections.is_empty(),
+        "split assistant rows must be retained"
+    );
+    let assistant = records
+        .iter()
+        .find(|record| {
+            record.native_event_id.as_ref().is_some_and(
+                |id| matches!(id, TypedKey::Utf8(value) if value == "current-assistant"),
+            )
+        })
+        .unwrap();
+    assert_eq!(assistant.event_type, "message");
+    assert_eq!(assistant.role.as_deref(), Some("assistant"));
+    assert_eq!(
+        assistant.content.normalized_body.as_deref(),
+        Some("assistant prose")
+    );
+    assert!(assistant
+        .content
+        .structured_content
+        .as_ref()
+        .unwrap()
+        .to_string()
+        .contains("tool output"));
+}
+
+#[test]
+fn opencode2_pre_split_schema_uses_v2_authority_without_a_marker() {
+    let temp = crate::test_support_paths::tempdir().unwrap();
+    let database = temp.path().join("opencode-pre-split.db");
+    let connection = write_current_schema(
+        &database,
+        temp.path(),
+        &json!({"type": "text", "text": "frozen v1 row"}),
+    );
+    connection
+        .execute_batch("alter table session rename to session_v2;")
+        .unwrap();
+    connection
+        .execute(
+            "insert into session_message
+             select id, session_id, json_extract(data, '$.role'), row_number() over (
+                 partition by session_id order by time_created, id
+             ) - 1, time_created, time_updated, data
+             from message",
+            [],
+        )
+        .unwrap();
+    let schema = OpenCodeNativeSchema::probe(
+        &connection,
+        &crate::provider::providers::opencode::OPENCODE_SQLITE_DIALECT,
+    )
+    .unwrap();
+    assert_eq!(schema.family, OpenCodeNativeSchemaFamily::SessionMessageSeq);
+    assert_eq!(schema.session_table, "session_v2");
+    drop(connection);
+
+    let (_, _, records, rejections) = scan_current_schema_with_rejections(&database);
+    assert!(
+        rejections.is_empty(),
+        "pre-split v2 rows must be importable: {rejections:?}"
+    );
+    assert!(records.iter().any(|record| {
+        record.provider_session_id.as_deref() == Some("current-session")
+            && record
+                .content
+                .normalized_body
+                .as_deref()
+                .is_some_and(|body| body.contains("current OpenCode prompt"))
+    }));
+}
+
+#[test]
+fn opencode2_fresh_v2_schema_uses_session_message_authority() {
+    let temp = crate::test_support_paths::tempdir().unwrap();
+    let database = temp.path().join("opencode-fresh-v2.db");
+    let connection = Connection::open(&database).unwrap();
+    connection
+        .execute_batch(
+            r#"create table session_v2 (
+                 id text primary key,
+                 project_id text not null,
+                 parent_id text,
+                 slug text not null,
+                 directory text not null,
+                 title text,
+                 version text not null,
+                 agent text,
+                 time_created integer not null,
+                 time_updated integer not null
+             );
+             create table session_message (
+                 id text primary key,
+                 session_id text not null,
+                 type text not null,
+                 seq integer not null,
+                 time_created integer not null,
+                 time_updated integer not null,
+                 data text not null
+             );
+             create table session (
+                 id text primary key,
+                 time_created integer not null,
+                 time_updated integer not null
+             );
+             create table message (
+                 id text primary key,
+                 session_id text not null,
+                 time_created integer not null,
+                 time_updated integer not null,
+                 data text not null
+             );
+             create table part (
+                 id text primary key,
+                 message_id text not null,
+                 session_id text not null,
+                 time_created integer not null,
+                 time_updated integer not null,
+                 data text not null
+             );
+             create table session_part (
+                 message_id text not null,
+                 session_id text not null,
+                 ordinal integer not null,
+                 type text not null,
+                 call_id text,
+                 time_created integer not null,
+                 time_updated integer not null,
+                 data text not null,
+                 primary key (message_id, ordinal)
+             );
+             create index session_part_session_message_idx
+                 on session_part (session_id, message_id, ordinal);
+             create table kv (
+                 key text primary key,
+                 value text not null,
+                 time_created integer not null,
+                 time_updated integer not null
+             );
+             insert into kv values ('migration.v1-v2','{"phase":"completed"}',1,1);
+             insert into session_v2 values
+               ('fresh-session', 'project-1', null, 'fresh', '.', 'Fresh', '2.4.3', 'build', 1, 1);
+             insert into session_message values
+               ('fresh-message', 'fresh-session', 'user', 0, 1, 1,
+                '{"role":"user","text":"fresh v2","time":{"created":1}}');"#,
+        )
+        .unwrap();
+    let schema = OpenCodeNativeSchema::probe(
+        &connection,
+        &crate::provider::providers::opencode::OPENCODE_SQLITE_DIALECT,
+    )
+    .unwrap();
+    assert_eq!(schema.family, OpenCodeNativeSchemaFamily::SessionMessageSeq);
+    assert_eq!(schema.session_table, "session_v2");
+    assert!(!schema.preserve_legacy_session_identity);
+    drop(connection);
+
+    let (_, _, records, rejections) = scan_current_schema_with_rejections(&database);
+    assert!(rejections.is_empty());
+    let source = source_key_scoped(
+        &crate::provider::providers::opencode::OPENCODE_SQLITE_DIALECT,
+        OpenCodeNativeSchemaFamily::SessionMessageSeq,
+        SourceAnchorScope::Unqualified,
+    )
+    .unwrap();
+    let expected_session = session_id(&source, "fresh-session").unwrap();
+    let record = records.first().unwrap();
+    assert_eq!(record.source, source);
+    assert_eq!(record.session_id, expected_session);
+    let native_key = NativeItemKey::native_id(
+        "opencode-native-message-id-v1",
+        TypedKey::utf8("fresh-message").unwrap(),
+    )
+    .unwrap();
+    let expected_event = derive_event_id(EventIdentityInput {
+        source: &source,
+        session_id: expected_session,
+        logical_item_kind: "opencode-family-event",
+        native_item_key: &native_key,
+        subrecord_selector: None,
+    })
+    .unwrap();
+    assert_eq!(record.event_id, expected_event);
+}
+
+#[test]
 fn opencode2_upgrade_keeps_the_source_identity_indexed_before_the_upgrade() {
     let temp = crate::test_support_paths::tempdir().unwrap();
     let database = temp.path().join("opencode.db");
@@ -702,11 +954,10 @@ fn opencode2_upgrade_keeps_the_source_identity_indexed_before_the_upgrade() {
         after.schema.family,
         OpenCodeNativeSchemaFamily::SessionMessageSeq
     );
-    // The database keeps its source identity. The selected representation has
-    // a distinct descriptor and compact session identity, so canonical citations
-    // remain bound to the schema that produced them.
+    // The database keeps its source identity and the native session IDs remain
+    // stable while authority switches from the frozen v1 tables to v2.
     assert_eq!(after.source.identity(), before.source.identity());
-    assert!(!after.source.exact_descriptor_eq(&before.source));
+    assert!(after.source.exact_descriptor_eq(&before.source));
 
     let session_id = |records: &[CoreRecord]| {
         records
@@ -717,11 +968,11 @@ fn opencode2_upgrade_keeps_the_source_identity_indexed_before_the_upgrade() {
             .encode_canonical()
             .unwrap()
     };
-    assert_ne!(session_id(&before_records), session_id(&after_records));
+    assert_eq!(session_id(&before_records), session_id(&after_records));
 }
 
 #[test]
-fn opencode2_upgrade_with_v1_only_history_fails_closed() {
+fn opencode2_upgrade_with_v1_only_history_uses_v2_authority() {
     let temp = crate::test_support_paths::tempdir().unwrap();
     let database = temp.path().join("opencode.db");
     let connection = write_current_schema(
@@ -737,18 +988,43 @@ fn opencode2_upgrade_with_v1_only_history_fails_closed() {
         )
         .unwrap();
 
-    let error = OpenCodeNativeSchema::probe(
+    let schema = OpenCodeNativeSchema::probe(
         &connection,
         &crate::provider::providers::opencode::OPENCODE_SQLITE_DIALECT,
     )
-    .unwrap_err();
-    assert!(error.to_string().contains(
-        "ambiguous populated message schema families: session_message_seq, message_part"
-    ));
+    .unwrap();
+    assert_eq!(schema.family, OpenCodeNativeSchemaFamily::SessionMessageSeq);
 }
 
 #[test]
-fn opencode2_upgrade_with_a_missing_message_in_a_covered_session_fails_closed() {
+fn opencode2_in_progress_or_malformed_marker_keeps_v1_authority() {
+    let temp = crate::test_support_paths::tempdir().unwrap();
+    let database = temp.path().join("opencode.db");
+    let connection = write_current_schema(
+        &database,
+        temp.path(),
+        &json!({"type": "text", "text": "v1 authority"}),
+    );
+    upgrade_to_opencode2(&connection, temp.path());
+    for value in [
+        r#"{"phase":"sessions"}"#,
+        r#"{"phase":"sessions","cursor":"session-1"}"#,
+        "not-json",
+    ] {
+        connection
+            .execute("update kv set value = ?1", [value])
+            .unwrap();
+        let schema = OpenCodeNativeSchema::probe(
+            &connection,
+            &crate::provider::providers::opencode::OPENCODE_SQLITE_DIALECT,
+        )
+        .unwrap();
+        assert_eq!(schema.family, OpenCodeNativeSchemaFamily::MessagePart);
+    }
+}
+
+#[test]
+fn opencode2_upgrade_with_a_missing_message_stays_readable() {
     let temp = crate::test_support_paths::tempdir().unwrap();
     let database = temp.path().join("opencode.db");
     let connection = write_current_schema(
@@ -764,18 +1040,16 @@ fn opencode2_upgrade_with_a_missing_message_in_a_covered_session_fails_closed() 
         )
         .unwrap();
 
-    let error = OpenCodeNativeSchema::probe(
+    let schema = OpenCodeNativeSchema::probe(
         &connection,
         &crate::provider::providers::opencode::OPENCODE_SQLITE_DIALECT,
     )
-    .unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("ambiguous populated message schema families"));
+    .unwrap();
+    assert_eq!(schema.family, OpenCodeNativeSchemaFamily::SessionMessageSeq);
 }
 
 #[test]
-fn opencode2_upgrade_with_different_text_for_the_same_message_fails_closed() {
+fn opencode2_upgrade_with_different_text_uses_v2_content() {
     let temp = crate::test_support_paths::tempdir().unwrap();
     let database = temp.path().join("opencode.db");
     let connection = write_current_schema(
@@ -792,14 +1066,12 @@ fn opencode2_upgrade_with_different_text_for_the_same_message_fails_closed() {
         )
         .unwrap();
 
-    let error = OpenCodeNativeSchema::probe(
+    let schema = OpenCodeNativeSchema::probe(
         &connection,
         &crate::provider::providers::opencode::OPENCODE_SQLITE_DIALECT,
     )
-    .unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("ambiguous populated message schema families"));
+    .unwrap();
+    assert_eq!(schema.family, OpenCodeNativeSchemaFamily::SessionMessageSeq);
 }
 
 #[cfg(unix)]
@@ -1016,17 +1288,22 @@ fn native_selected_snapshot_matches_full_family_capture() {
                 "message",
                 "part",
                 "session_message",
+                "session_part",
                 "session_entry",
+                "kv",
             ],
             |_| Ok::<(), ()>(()),
         )
         .unwrap();
     let tables = [
         "session",
+        "session_v2",
         "message",
         "part",
         "session_message",
+        "session_part",
         "session_entry",
+        "kv",
     ];
     for table in tables {
         let schema = "SELECT type,name,sql FROM sqlite_schema WHERE tbl_name=?1 AND type IN ('table','index') ORDER BY name";
@@ -1090,4 +1367,27 @@ fn native_selected_snapshot_matches_full_family_capture() {
         "capture must exercise conversation content"
     );
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn opencode_two_lifecycle_rows_are_ignored_without_rejections() {
+    let temp = crate::test_support_paths::tempdir().unwrap();
+    let database = temp.path().join("lifecycle-opencode.db");
+    let connection = create_current_fixture(&database);
+    connection
+        .execute_batch(
+            r#"insert into session_message values
+                ('idle-row', 'session-1', 'idle', 1, 10, 10,
+                 '{"time":{"created":10},"outcome":"succeeded"}'),
+                ('location-row', 'session-1', 'location-switched', 2, 11, 11,
+                 '{"location":"/new","projectID":"project-2","previous":{"location":"/old","projectID":"project-1"},"time":{"created":11}}');"#,
+        )
+        .unwrap();
+    drop(connection);
+
+    let (_, scan, records, rejections) = scan_current_schema_with_rejections(&database);
+    assert!(records.is_empty());
+    assert!(rejections.is_empty());
+    assert_eq!(scan.certificate.counts().rejected_records, 0);
+    assert_eq!(scan.certificate.counts().ignored_records, 2);
 }

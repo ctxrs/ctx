@@ -76,13 +76,21 @@ pub(super) fn is_retained_type(family: Option<OpenCodeNativeSchemaFamily>, value
             | "agentswitched"
             | "modelswitched"
             | "synthetic"
+            | "skill"
+            | "shell"
             | "compaction"
     ) || (family != Some(OpenCodeNativeSchemaFamily::MessagePart)
         && normalize_token(value) == "message")
 }
 
 pub(super) fn is_ignored_type(family: OpenCodeNativeSchemaFamily, value: &str) -> bool {
-    family == OpenCodeNativeSchemaFamily::MessagePart && normalize_token(value) == "file"
+    let token = normalize_token(value);
+    // These session_message records describe provider state transitions. They
+    // carry no conversation content and are deliberately omitted from Core,
+    // just like native file attachment carriers in the message_part family.
+    token == "idle"
+        || token == "locationswitched"
+        || (family == OpenCodeNativeSchemaFamily::MessagePart && token == "file")
 }
 
 pub(super) fn is_tool_token(value: &str) -> bool {

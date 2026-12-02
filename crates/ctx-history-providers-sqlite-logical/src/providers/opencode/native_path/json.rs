@@ -12,9 +12,8 @@ mod output;
 use audit::audit_json;
 use output::*;
 
-pub(super) fn unambiguous_object(raw: &str) -> Option<Value> {
-    let audited = audit_json(raw).ok()?;
-    (audited.value.is_object() && !audited.duplicate_key).then_some(audited.value)
+pub(super) fn json_has_duplicate_keys(raw: &str) -> bool {
+    audit_json(raw).is_ok_and(|value| value.duplicate_key)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -32,6 +31,7 @@ pub(super) struct OpenCodeOutputJson {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum OpenCodeJsonProjection {
     Retained(OpenCodeRetainedJson),
+    NewerSchema(OpenCodeRetainedJson),
     Output(OpenCodeOutputJson),
     Rejected(OpenCodeNativeRejectionKind),
     RejectedWithReason(OpenCodeNativeRejectionKind, String),
@@ -41,7 +41,8 @@ pub(super) fn retained_projection(
     projection: &OpenCodeJsonProjection,
 ) -> Option<OpenCodeRetainedJson> {
     match projection {
-        OpenCodeJsonProjection::Retained(retained) => Some(retained.clone()),
+        OpenCodeJsonProjection::Retained(retained)
+        | OpenCodeJsonProjection::NewerSchema(retained) => Some(retained.clone()),
         OpenCodeJsonProjection::Output(output) => output.diagnostic.clone(),
         OpenCodeJsonProjection::Rejected(_) | OpenCodeJsonProjection::RejectedWithReason(_, _) => {
             None
@@ -104,10 +105,12 @@ pub(super) fn project_json(
         // bytes or metadata into Core.
         return OpenCodeJsonProjection::Output(OpenCodeOutputJson { diagnostic: None });
     }
+    let conversational = matches!(effective_type.as_str(), "assistant" | "user");
     let output = direct_column_output
         || is_direct_output_token(&effective_type)
-        || body.forbidden_output
-        || parent.as_ref().is_some_and(|value| value.forbidden_output);
+        || (!conversational
+            && (body.forbidden_output
+                || parent.as_ref().is_some_and(|value| value.forbidden_output)));
     if output {
         if body.duplicate_key || parent.as_ref().is_some_and(|value| value.duplicate_key) {
             return OpenCodeJsonProjection::Output(OpenCodeOutputJson { diagnostic: None });
@@ -117,15 +120,6 @@ pub(super) fn project_json(
     if body.duplicate_key || parent.as_ref().is_some_and(|value| value.duplicate_key) {
         return OpenCodeJsonProjection::Rejected(OpenCodeNativeRejectionKind::MalformedJson);
     }
-    if is_tool_token(&effective_type) {
-        if tool_call_is_retained(&body.value) {
-            // Continue below and retain the input-side projection.
-        } else {
-            return project_output(&body.value, &effective_type);
-        }
-    } else if !is_retained_type(Some(family), &effective_type) {
-        return OpenCodeJsonProjection::Rejected(OpenCodeNativeRejectionKind::UnknownRecordType);
-    }
     let role = if family == OpenCodeNativeSchemaFamily::MessagePart {
         first_nonempty(&[parent_role, body_role])
     } else {
@@ -133,6 +127,19 @@ pub(super) fn project_json(
     }
     .unwrap_or("assistant")
     .to_owned();
+    if is_tool_token(&effective_type) {
+        if tool_call_is_retained(&body.value) {
+            // Continue below and retain the input-side projection.
+        } else {
+            return project_output(&body.value, &effective_type);
+        }
+    } else if !is_retained_type(Some(family), &effective_type) {
+        return OpenCodeJsonProjection::NewerSchema(OpenCodeRetainedJson {
+            effective_type: format!("newer OpenCode schema: {effective_type}"),
+            role,
+            body: body.value,
+        });
+    }
     OpenCodeJsonProjection::Retained(OpenCodeRetainedJson {
         effective_type,
         role,
@@ -237,6 +244,22 @@ mod tests {
     }
 
     #[test]
+    fn assistant_with_bash_metadata_output_stays_conversational() {
+        let (projection, _) = project(
+            r#"{"type":"assistant","content":[{"type":"text","text":"I ran bash"},{"type":"tool","tool":"bash","state":{"input":{"command":"pwd"},"metadata":{"output":"/repo"}}}],"time":{"created":1}}"#,
+            "assistant",
+            None,
+            OpenCodeNativeSchemaFamily::SessionMessageSeq,
+        );
+        let OpenCodeJsonProjection::Retained(retained) = projection else {
+            panic!("assistant row was classified as output");
+        };
+        assert_eq!(retained.effective_type, "assistant");
+        assert_eq!(retained.role, "assistant");
+        assert_eq!(retained.body["content"][0]["text"], "I ran bash");
+    }
+
+    #[test]
     fn direct_projection_preserves_malformed_and_duplicate_fail_closed_classes() {
         assert!(matches!(
             project(
@@ -328,5 +351,38 @@ mod tests {
             projection,
             OpenCodeJsonProjection::Output(OpenCodeOutputJson { diagnostic: None })
         );
+    }
+
+    #[test]
+    fn lifecycle_and_newer_schema_rows_have_explicit_non_rejection_dispositions() {
+        let (idle_success, _) = project(
+            r#"{"type":"idle","outcome":"succeeded","time":{"created":1}}"#,
+            "idle",
+            None,
+            OpenCodeNativeSchemaFamily::SessionMessageSeq,
+        );
+        assert_eq!(
+            idle_success,
+            OpenCodeJsonProjection::Output(OpenCodeOutputJson { diagnostic: None })
+        );
+
+        let (idle_failure, _) = project(
+            r#"{"type":"idle","outcome":"failed","error":{"name":"Error"},"time":{"created":1}}"#,
+            "idle",
+            None,
+            OpenCodeNativeSchemaFamily::SessionMessageSeq,
+        );
+        assert_eq!(
+            idle_failure,
+            OpenCodeJsonProjection::Output(OpenCodeOutputJson { diagnostic: None })
+        );
+
+        let (unknown, _) = project(
+            r#"{"type":"future","time":{"created":1}}"#,
+            "future",
+            None,
+            OpenCodeNativeSchemaFamily::SessionMessageSeq,
+        );
+        assert!(matches!(unknown, OpenCodeJsonProjection::NewerSchema(_)));
     }
 }

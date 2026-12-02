@@ -10,6 +10,8 @@ fn assert_migrated_overlap_equivalence(oversized: bool, automatic_index: bool) {
     create_minimal_session_table(&source);
     create_message_part_tables(&source);
     create_session_message_table(&source);
+    source.execute_batch("CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+        INSERT INTO kv VALUES('migration.v1-v2','{\"phase\":\"completed\"}',1,1);").unwrap();
     source.execute_batch("INSERT INTO session VALUES('session-1',1,1);
         INSERT INTO message VALUES('message-1','session-1',1,1,'{\"role\":\"user\",\"time\":{\"created\":1}}');
         INSERT INTO part VALUES('part-1','message-1','session-1',1,1,'{\"type\":\"text\",\"text\":\"valid migrated sibling\"}');

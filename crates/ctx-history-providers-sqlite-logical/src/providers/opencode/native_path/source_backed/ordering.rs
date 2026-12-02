@@ -6,6 +6,7 @@ use rusqlite::{
     Connection, StatementStatus,
 };
 
+use super::projection::SessionPartPayload;
 use super::{
     checked_add, decode_source_event_row, OpenCodeSourceBackedError, OpenCodeSourceBackedResult,
     SourceEventRow,
@@ -21,7 +22,7 @@ use crate::{
         OpenCodeSqliteDialect,
     },
     provider::sqlite::SqliteLengthPreflightGuard,
-    provider_sources::SqliteSourceAccessError,
+    provider_sources::{SqliteSourceAccessError, SqliteSourceColumnBound},
     CaptureError, MAX_PROVIDER_SQLITE_VALUE_BYTES,
 };
 
@@ -413,6 +414,7 @@ fn hydrate_requested_events(
     // two independently accepted 16 MiB values can share one result row.
     let _length_guard = SqliteLengthPreflightGuard::new(source)?;
     let sql = source_backed_fallback_events_by_rowids_sql(schema, requests.len());
+    let mut session_parts = hydrate_session_parts(source, schema, requests)?;
     let mut point = source.prepare_cached(&sql)?;
     let mut source_rows = point.query(params_from_iter(
         requests.iter().map(|request| request.source_rowid),
@@ -420,7 +422,10 @@ fn hydrate_requested_events(
     let mut events = HashMap::with_capacity(requests.len());
     while let Some(source_row) = source_rows.next()? {
         let source_rowid = source_row.get::<_, i64>(11)?;
-        let event = decode_source_event_row(source_row, schema, dialect, None)?;
+        let message_id = source_row.get::<_, String>(1)?;
+        let mut parts = session_parts.remove(&message_id);
+        let event =
+            decode_source_event_row(source_row, schema, dialect, None, parts.as_deref_mut())?;
         if events.insert(source_rowid, event).is_some() {
             return Err(CaptureError::SystemInvariant(
                 "OpenCode batched payload hydration duplicated a source row",
@@ -448,6 +453,171 @@ fn hydrate_requested_events(
         .into());
     }
     Ok(())
+}
+
+fn hydrate_session_parts(
+    source: &Connection,
+    schema: &OpenCodeNativeSchema,
+    requests: &[HydrationRequest],
+) -> OpenCodeSourceBackedResult<HashMap<String, Box<SessionPartPayload>>> {
+    if !schema.has_session_part
+        || !matches!(
+            schema.family,
+            super::super::model::OpenCodeNativeSchemaFamily::SessionMessageSeq
+                | super::super::model::OpenCodeNativeSchemaFamily::SessionMessageSynthesizedSeq
+        )
+    {
+        return Ok(HashMap::new());
+    }
+    let placeholders = (1..=requests.len())
+        .map(|parameter| format!("?{parameter}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let message_sql =
+        format!("select id, session_id from session_message where rowid in ({placeholders})");
+    let mut message_statement = source.prepare_cached(&message_sql)?;
+    let mut message_rows = message_statement.query(params_from_iter(
+        requests.iter().map(|request| request.source_rowid),
+    ))?;
+    let mut message_ids = Vec::with_capacity(requests.len());
+    let mut message_sessions = HashMap::with_capacity(requests.len());
+    while let Some(row) = message_rows.next()? {
+        let id = row.get::<_, String>(0)?;
+        let session_id = row.get::<_, String>(1)?;
+        message_sessions.insert(id.clone(), session_id);
+        message_ids.push(id);
+    }
+    drop(message_rows);
+    if message_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let message_placeholders = (1..=message_ids.len())
+        .map(|parameter| format!("?{parameter}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let raw_bytes_expression = if schema.bounded_payloads {
+        format!(
+            "coalesce({}, octet_length(data))",
+            SqliteSourceColumnBound::BYTES_COLUMN
+        )
+    } else {
+        "octet_length(data)".to_owned()
+    };
+    let bytes_expression = format!(
+        "case when typeof(data) in ('text', 'blob') then coalesce({raw_bytes_expression}, 0) else 0 end"
+    );
+    let bounded_data = format!(
+        "case when typeof(data) in ('text', 'blob') and {bytes_expression} > {MAX_PROVIDER_SQLITE_VALUE_BYTES} then null else data end"
+    );
+    let max_identity_bytes = super::SOURCE_BACKED_MAX_NATIVE_IDENTITY_BYTES;
+    let parts_sql = format!(
+        "select message_id,
+                case when typeof(ordinal) = 'integer' then ordinal else null end,
+                case when typeof(session_id) = 'text' and octet_length(session_id) <= {max_identity_bytes}
+                     then session_id else null end,
+                typeof(data),
+                {bounded_data},
+                {bytes_expression}
+           from session_part
+          where message_id collate binary in ({message_placeholders})
+          order by message_id collate binary, ordinal collate binary"
+    );
+    if query_plan_with_nulls_uses_temp_sort(source, &parts_sql, message_ids.len())? {
+        return Err(CaptureError::SystemInvariant(
+            "OpenCode session_part hydration unexpectedly used SQLite temporary sorting",
+        )
+        .into());
+    }
+    let mut parts_statement = source.prepare_cached(&parts_sql)?;
+    let mut rows = parts_statement.query(params_from_iter(message_ids.iter()))?;
+    let mut parts = HashMap::<String, Box<SessionPartPayload>>::new();
+    let mut previous = None::<(String, i64)>;
+    while let Some(row) = rows.next()? {
+        let message_id = row.get::<_, String>(0)?;
+        let original_bytes = u64::try_from(row.get::<_, i64>(5)?).map_err(|_| {
+            CaptureError::InvalidPayload(
+                "OpenCode NativePath session_part byte count is negative".to_owned(),
+            )
+        })?;
+        let session_matches = match (row.get_ref(2)?, message_sessions.get(&message_id)) {
+            (ValueRef::Text(actual), Some(expected)) => actual == expected.as_bytes(),
+            _ => false,
+        };
+        let ordinal = match row.get_ref(1)? {
+            ValueRef::Integer(ordinal) => Some(ordinal),
+            _ => None,
+        };
+        let entry = parts.entry(message_id.clone()).or_default();
+        entry.original_bytes = entry
+            .original_bytes
+            .checked_add(original_bytes)
+            .ok_or(OpenCodeSourceBackedError::CountOverflow)?;
+        if !session_matches {
+            entry.disposition |= super::SESSION_PART_SESSION_MISMATCH;
+        }
+        match ordinal {
+            Some(ordinal) => {
+                if previous.as_ref().is_some_and(|(id, previous_ordinal)| {
+                    id == &message_id && *previous_ordinal == ordinal
+                }) {
+                    entry.disposition |= super::SESSION_PART_MALFORMED_JSON;
+                } else {
+                    previous = Some((message_id, ordinal));
+                }
+            }
+            None => {
+                entry.disposition |= super::SESSION_PART_UNSUPPORTED_STORAGE;
+            }
+        }
+        if row.get_ref(3)? != ValueRef::Text(b"text") {
+            entry.disposition |= super::SESSION_PART_UNSUPPORTED_STORAGE;
+            entry.content.clear();
+            continue;
+        }
+        entry.hydrated_bytes = entry.hydrated_bytes.saturating_add(original_bytes);
+        if original_bytes > MAX_PROVIDER_SQLITE_VALUE_BYTES as u64
+            || entry.hydrated_bytes > MAX_PROVIDER_SQLITE_VALUE_BYTES as u64
+        {
+            entry.disposition |= super::SESSION_PART_OVERSIZED_TEXT;
+            entry.content.clear();
+            continue;
+        }
+        if entry.disposition != 0 {
+            entry.content.clear();
+            continue;
+        }
+        let value = match row.get_ref(4)? {
+            ValueRef::Text(value) => value,
+            _ => {
+                entry.disposition |= super::SESSION_PART_UNSUPPORTED_STORAGE;
+                entry.content.clear();
+                continue;
+            }
+        };
+        match std::str::from_utf8(value) {
+            Ok(value) if super::super::json::json_has_duplicate_keys(value) => {
+                entry.disposition |= super::SESSION_PART_MALFORMED_JSON;
+                entry.content.clear();
+            }
+            Ok(value) => match serde_json::from_str::<serde_json::Value>(value) {
+                Ok(value) => entry.content.push(value),
+                Err(_) => {
+                    entry.disposition |= super::SESSION_PART_MALFORMED_JSON;
+                    entry.content.clear();
+                }
+            },
+            Err(_) => {
+                entry.disposition |= super::SESSION_PART_MALFORMED_JSON;
+                entry.content.clear();
+            }
+        }
+    }
+    drop(rows);
+    require_no_ambient_temp(
+        &parts_statement,
+        "OpenCode session_part hydration unexpectedly used SQLite temporary storage",
+    )?;
+    Ok(parts)
 }
 
 fn record_sort_key_batch(
@@ -559,7 +729,15 @@ fn require_no_ambient_temp(
 }
 
 fn hydration_singleton_max_bytes(schema: &OpenCodeNativeSchema) -> u64 {
-    if schema.family == crate::provider::providers::opencode::native_path::model::OpenCodeNativeSchemaFamily::MessagePart {
+    use crate::provider::providers::opencode::native_path::model::OpenCodeNativeSchemaFamily;
+    if schema.family == OpenCodeNativeSchemaFamily::MessagePart
+        || (schema.has_session_part
+            && matches!(
+                schema.family,
+                OpenCodeNativeSchemaFamily::SessionMessageSeq
+                    | OpenCodeNativeSchemaFamily::SessionMessageSynthesizedSeq
+            ))
+    {
         OPENCODE_HYDRATION_SINGLETON_MAX_BYTES
     } else {
         MAX_PROVIDER_SQLITE_VALUE_BYTES as u64

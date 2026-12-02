@@ -25,9 +25,14 @@ pub(super) fn source_backed_retained_event_kind(
     {
         return OpenCodeNativeEventKind::ToolOutput;
     }
+    // A v2 assistant message can contain prose/reasoning alongside tool
+    // blocks. Keep the message classification so that prose remains indexed.
+    if role == "assistant" && body.get("content").is_some() {
+        return OpenCodeNativeEventKind::Message;
+    }
     if matches!(
         effective_type,
-        "tool" | "tool_call" | "tool-call" | "tool_use" | "tooluse"
+        "tool" | "tool_call" | "tool-call" | "tool_use" | "tooluse" | "shell"
     ) || json_contains_tool_call(body)
     {
         OpenCodeNativeEventKind::ToolCall
@@ -84,12 +89,18 @@ pub(super) fn source_backed_retained_searchable_text(
             .get("tool")
             .or_else(|| body.get("name"))
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("tool");
+            .filter(|tool| !tool.is_empty())
+            .unwrap_or(if effective_type == "shell" {
+                "shell"
+            } else {
+                "tool"
+            });
         let command = body
             .pointer("/state/input/command")
             .or_else(|| body.pointer("/input/command"))
             .or_else(|| body.get("command"))
-            .and_then(serde_json::Value::as_str);
+            .and_then(serde_json::Value::as_str)
+            .filter(|command| !command.is_empty());
         return command.map_or_else(
             || format!("tool call: {tool}"),
             |command| format!("{tool}\n{command}"),
@@ -98,16 +109,23 @@ pub(super) fn source_backed_retained_searchable_text(
     if let Some(content) = body.get("content") {
         let text = match content {
             serde_json::Value::String(value) => value.clone(),
-            serde_json::Value::Array(values) => values
-                .iter()
-                .filter_map(|value| {
-                    value
-                        .get("text")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
+            serde_json::Value::Array(values) => {
+                let text = values
+                    .iter()
+                    .filter_map(|value| {
+                        value
+                            .get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|text| !text.is_empty())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.is_empty() {
+                    text
+                } else {
+                    content_tool_searchable_text(values)
+                }
+            }
             _ => String::new(),
         };
         if !text.is_empty() {
@@ -117,11 +135,97 @@ pub(super) fn source_backed_retained_searchable_text(
     effective_type.to_owned()
 }
 
+fn content_tool_searchable_text(values: &[serde_json::Value]) -> String {
+    values
+        .iter()
+        .filter_map(|block| {
+            let is_tool = matches!(
+                block.get("type").and_then(serde_json::Value::as_str),
+                Some("tool" | "tool_use" | "toolCall" | "tool_call")
+            );
+            if !is_tool {
+                return None;
+            }
+            let tool = block
+                .get("name")
+                .or_else(|| block.get("tool"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|tool| !tool.is_empty());
+            let command = block
+                .pointer("/state/input/command")
+                .or_else(|| block.pointer("/input/command"))
+                .or_else(|| block.get("command"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|command| !command.is_empty());
+            match (tool, command) {
+                (Some(tool), Some(command)) => Some(format!("{tool}\n{command}")),
+                (Some(tool), None) => Some(format!("tool call: {tool}")),
+                (None, Some(command)) => Some(command.to_owned()),
+                (None, None) => None,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn strip_attachment_bytes(body: &mut serde_json::Value) {
+    match body {
+        serde_json::Value::Object(object) => {
+            if object
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("file"))
+            {
+                strip_file_attachment_fields(object);
+            }
+            if let Some(files) = object
+                .get_mut("files")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for file in files {
+                    if let Some(file) = file.as_object_mut() {
+                        strip_file_attachment_fields(file);
+                    }
+                }
+            }
+            for value in object.values_mut() {
+                strip_attachment_bytes(value);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                strip_attachment_bytes(value);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn strip_file_attachment_fields(object: &mut serde_json::Map<String, serde_json::Value>) {
+    object.remove("data");
+    for key in ["uri", "url"] {
+        if object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| {
+                value
+                    .trim_start()
+                    .as_bytes()
+                    .get(..5)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:"))
+            })
+        {
+            object.remove(key);
+        }
+    }
+}
+
 pub(super) fn decode_source_event_row(
     row: &Row<'_>,
     schema: &OpenCodeNativeSchema,
     dialect: &OpenCodeSqliteDialect,
     hydrated_payload: Option<(SqliteSourceValue, SqliteSourceValue)>,
+    session_parts: Option<&mut SessionPartPayload>,
 ) -> OpenCodeSourceBackedResult<SourceEventRow> {
     match row.get::<_, i64>(13)? {
         0 => {}
@@ -167,7 +271,7 @@ pub(super) fn decode_source_event_row(
     let order_b: i64 = row.get(5)?;
     let time_created: i64 = row.get(6)?;
     let time_updated: i64 = row.get(7)?;
-    let content_bytes = u64::try_from(row.get::<_, i64>(8)?).map_err(|_| {
+    let mut content_bytes = u64::try_from(row.get::<_, i64>(8)?).map_err(|_| {
         CaptureError::InvalidPayload("OpenCode-family content byte count is negative".to_owned())
     })?;
     let column_type: String = row.get(9)?;
@@ -178,10 +282,19 @@ pub(super) fn decode_source_event_row(
         )
         .into());
     }
-    let (source_data, parent_source_data) = hydrated_payload.unwrap_or((
+    let (mut source_data, parent_source_data) = hydrated_payload.unwrap_or((
         SqliteSourceValue::from_ref(row.get_ref(12)?),
         SqliteSourceValue::from_ref(row.get_ref(14)?),
     ));
+    let session_part_disposition = if let Some(parts) = session_parts {
+        content_bytes = content_bytes
+            .checked_add(parts.original_bytes)
+            .ok_or(OpenCodeSourceBackedError::CountOverflow)?;
+        source_data = parts.merge_into(source_data, column_type.as_str());
+        Some(parts.disposition)
+    } else {
+        None
+    };
     let (mut projection, has_explicit_event_time) = project_sqlite_json(
         &source_data,
         &parent_source_data,
@@ -190,7 +303,16 @@ pub(super) fn decode_source_event_row(
         dialect,
         oversized_text,
     );
-    let relationship_code = row.get::<_, i64>(15)?;
+    if let Some(disposition) = session_part_disposition {
+        projection = apply_session_part_rejection(projection, disposition, &column_type);
+    }
+    let mut relationship_code = row.get::<_, i64>(15)?;
+    if relationship_code == 0
+        && session_part_disposition
+            .is_some_and(|disposition| disposition & SESSION_PART_SESSION_MISMATCH != 0)
+    {
+        relationship_code = 3;
+    }
     if !has_explicit_event_time {
         if let Err(error) = provider_required_timestamp_millis(
             time_created,
@@ -226,6 +348,72 @@ pub(super) fn decode_source_event_row(
         source_data,
         parent_source_data,
     })
+}
+
+#[derive(Debug, Default)]
+pub(super) struct SessionPartPayload {
+    pub(super) content: Vec<serde_json::Value>,
+    pub(super) original_bytes: u64,
+    pub(super) hydrated_bytes: u64,
+    pub(super) disposition: i64,
+}
+
+impl SessionPartPayload {
+    pub(super) fn merge_into(
+        &mut self,
+        source_data: SqliteSourceValue,
+        column_type: &str,
+    ) -> SqliteSourceValue {
+        if self.disposition != 0 || !column_type.eq_ignore_ascii_case("assistant") {
+            return source_data;
+        }
+        let Some(bytes) = source_data.exact_text() else {
+            return source_data;
+        };
+        let Ok(raw) = std::str::from_utf8(bytes) else {
+            return source_data;
+        };
+        if super::super::json::json_has_duplicate_keys(raw) {
+            return source_data;
+        }
+        let Ok(mut body) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return source_data;
+        };
+        let Some(object) = body.as_object_mut() else {
+            return source_data;
+        };
+        let mut content = match object.remove("content") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(values)) => values,
+            Some(_) => {
+                self.disposition |= SESSION_PART_MALFORMED_JSON;
+                return source_data;
+            }
+        };
+        let mut merged = std::mem::take(&mut self.content);
+        merged.append(&mut content);
+        object.insert("content".to_owned(), serde_json::Value::Array(merged));
+        match serde_json::to_vec(&body) {
+            Ok(value) => SqliteSourceValue::Text(value),
+            Err(_) => source_data,
+        }
+    }
+}
+
+fn apply_session_part_rejection(
+    projection: OpenCodeJsonProjection,
+    disposition: i64,
+    column_type: &str,
+) -> OpenCodeJsonProjection {
+    if disposition & SESSION_PART_UNSUPPORTED_STORAGE != 0 {
+        OpenCodeJsonProjection::Rejected(OpenCodeNativeRejectionKind::UnsupportedStorageClass)
+    } else if disposition & SESSION_PART_OVERSIZED_TEXT != 0 {
+        OpenCodeJsonProjection::Rejected(OpenCodeNativeRejectionKind::OversizedRetainedContent)
+    } else if disposition & SESSION_PART_MALFORMED_JSON != 0 {
+        super::super::json::malformed_json_projection(column_type)
+    } else {
+        projection
+    }
 }
 
 fn apply_relationship_rejection(
@@ -351,19 +539,17 @@ pub(super) fn core_record(
         &event.message_identity,
         &event.native_identity,
     );
+    let identity_semantics = family.identity_semantics();
     let native_item_key = if family == OpenCodeNativeSchemaFamily::MessagePart {
         NativeItemKey::composite(
-            family.identity_semantics(),
+            identity_semantics,
             vec![
                 TypedKey::utf8(event.message_identity.clone())?,
                 TypedKey::utf8(event.native_identity.clone())?,
             ],
         )?
     } else {
-        NativeItemKey::native_id(
-            family.identity_semantics(),
-            TypedKey::utf8(native_record_identity)?,
-        )?
+        NativeItemKey::native_id(identity_semantics, TypedKey::utf8(native_record_identity)?)?
     };
     let event_id = derive_event_id(EventIdentityInput {
         source,
@@ -376,14 +562,20 @@ pub(super) fn core_record(
 
     let kind =
         source_backed_retained_event_kind(&retained.effective_type, &retained.role, &retained.body);
+    let mut structured_body = retained.body.clone();
+    strip_attachment_bytes(&mut structured_body);
     let searchable =
-        source_backed_retained_searchable_text(kind, &retained.effective_type, &retained.body);
+        source_backed_retained_searchable_text(kind, &retained.effective_type, &structured_body);
     let body = if searchable.is_empty() {
-        serde_json::to_string(&retained.body).map_err(|error| {
-            CaptureError::InvalidPayload(format!(
-                "OpenCode retained JSON could not be rendered exactly: {error}"
-            ))
-        })?
+        if retained.effective_type == "user" && structured_body.get("files").is_some() {
+            String::new()
+        } else {
+            serde_json::to_string(&structured_body).map_err(|error| {
+                CaptureError::InvalidPayload(format!(
+                    "OpenCode retained JSON could not be rendered exactly: {error}"
+                ))
+            })?
+        }
     } else {
         searchable
     };
@@ -408,7 +600,6 @@ pub(super) fn core_record(
     record.native_event_id = Some(native_event_id);
     record.occurred_at_unix_ms = Some(normalized_time);
     record.role = admit_optional_metadata_text(Some(retained.role.clone()));
-    record.content.structured_content = Some(retained.body.clone());
     let mut facts = Vec::new();
     if let Some(directory) = session.directory.clone() {
         if let Some(fact) =
@@ -424,9 +615,10 @@ pub(super) fn core_record(
             facts.push(fact);
         }
     }
-    collect_opencode_facts(&retained.body, &mut facts);
+    collect_opencode_facts(&structured_body, &mut facts);
     let (provider_call_id, invocation, result) =
-        opencode_activity(kind, &retained.body, normalized_time);
+        opencode_activity(kind, &structured_body, normalized_time);
+    record.content.structured_content = Some(structured_body);
     let retained_linked_activity = invocation.is_some() || result.is_some();
     if invocation.is_some() || result.is_some() || !facts.is_empty() {
         record.content.activity = Some(CoreActivity {
@@ -457,56 +649,51 @@ pub(super) fn core_record(
 fn collect_opencode_facts(value: &serde_json::Value, facts: &mut Vec<ProviderDeclaredFact>) {
     const MAX_EXPLICIT_FACTS: usize = 64;
     let maximum = facts.len().saturating_add(MAX_EXPLICIT_FACTS);
-    for (kind, pointers) in [
-        (
-            LiteralFactKind::File,
-            &[
-                "/path",
-                "/file",
-                "/file_path",
-                "/filePath",
-                "/state/input/path",
-                "/state/input/file",
-                "/state/input/file_path",
-                "/state/input/filePath",
-                "/input/path",
-                "/arguments/path",
-            ][..],
-        ),
-        (
-            LiteralFactKind::ToolWorkdir,
-            &[
-                "/cwd",
-                "/workdir",
-                "/state/input/cwd",
-                "/state/input/workdir",
-                "/input/cwd",
-                "/arguments/cwd",
-            ][..],
-        ),
-        (
-            LiteralFactKind::Command,
-            &[
-                "/command",
-                "/cmd",
-                "/state/input/command",
-                "/state/input/cmd",
-                "/input/command",
-                "/arguments/command",
-            ][..],
-        ),
-        (LiteralFactKind::Url, &["/url", "/uri"][..]),
-    ] {
-        for pointer in pointers {
-            let Some(value) = value.pointer(pointer) else {
-                continue;
-            };
+    fn visit(
+        value: &serde_json::Value,
+        key: Option<&str>,
+        facts: &mut Vec<ProviderDeclaredFact>,
+        maximum: usize,
+    ) {
+        if facts.len() >= maximum {
+            return;
+        }
+        let kind = match key.map(str::to_ascii_lowercase).as_deref() {
+            Some("path" | "file" | "file_path" | "filepath") => Some(LiteralFactKind::File),
+            Some("cwd" | "workdir" | "working_directory") => Some(LiteralFactKind::ToolWorkdir),
+            Some("command" | "cmd") => Some(LiteralFactKind::Command),
+            Some("url" | "uri") => Some(LiteralFactKind::Url),
+            _ => None,
+        };
+        if let Some(kind) = kind {
             collect_opencode_fact_values(kind, value, facts, maximum);
-            if facts.len() >= maximum {
-                return;
+        }
+        match value {
+            serde_json::Value::Object(object) => {
+                for (child_key, child) in object {
+                    if child_key.eq_ignore_ascii_case("files")
+                        && key.is_some_and(|key| key.eq_ignore_ascii_case("snapshot"))
+                    {
+                        collect_opencode_fact_values(LiteralFactKind::File, child, facts, maximum);
+                    }
+                    visit(child, Some(child_key), facts, maximum);
+                    if facts.len() >= maximum {
+                        return;
+                    }
+                }
             }
+            serde_json::Value::Array(values) => {
+                for child in values {
+                    visit(child, None, facts, maximum);
+                    if facts.len() >= maximum {
+                        return;
+                    }
+                }
+            }
+            _ => {}
         }
     }
+    visit(value, None, facts, maximum);
 }
 
 fn collect_opencode_fact_values(
@@ -520,8 +707,23 @@ fn collect_opencode_fact_values(
     }
     match value {
         serde_json::Value::String(value) => {
-            if let Some(fact) = admit_provider_declared_fact(kind, value.clone(), facts.len()) {
-                facts.push(fact);
+            if kind == LiteralFactKind::Url
+                && (value
+                    .get(..5)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+                    || value
+                        .get(..6)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("media:")))
+            {
+                return;
+            }
+            if !facts
+                .iter()
+                .any(|existing| existing.kind == kind && existing.value == *value)
+            {
+                if let Some(fact) = admit_provider_declared_fact(kind, value.clone(), facts.len()) {
+                    facts.push(fact);
+                }
             }
         }
         serde_json::Value::Array(values) => {
@@ -706,5 +908,60 @@ mod tests {
                 OpenCodeNativeRejectionKind::SessionRelationshipMismatch
             )
         ));
+    }
+
+    #[test]
+    fn assistant_tool_turn_keeps_prose_and_nested_facts() {
+        let body = serde_json::json!({
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "I will inspect the file"},
+                {"type": "tool", "tool": "shell", "state": {"input": {
+                    "command": "cat src/lib.rs",
+                    "workdir": "/repo",
+                    "path": "src/lib.rs"
+                }}}
+            ],
+            "snapshot": {"files": ["src/lib.rs"]}
+        });
+        assert_eq!(
+            source_backed_retained_event_kind("assistant", "assistant", &body),
+            OpenCodeNativeEventKind::Message
+        );
+        assert_eq!(
+            source_backed_retained_searchable_text(
+                OpenCodeNativeEventKind::Message,
+                "assistant",
+                &body
+            ),
+            "I will inspect the file"
+        );
+        let mut facts = Vec::new();
+        collect_opencode_facts(&body, &mut facts);
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|fact| fact.kind == LiteralFactKind::File && fact.value == "src/lib.rs")
+                .count(),
+            1
+        );
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|fact| {
+                    fact.kind == LiteralFactKind::Command && fact.value == "cat src/lib.rs"
+                })
+                .count(),
+            1
+        );
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|fact| {
+                    fact.kind == LiteralFactKind::ToolWorkdir && fact.value == "/repo"
+                })
+                .count(),
+            1
+        );
     }
 }
