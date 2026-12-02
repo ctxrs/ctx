@@ -48,12 +48,8 @@ impl ctx_cli_presentation::commands::index::IndexModePort for CliIndexMode {
             IndexModeArg::Manual => config::IndexingMode::Manual,
             IndexModeArg::Scheduled => config::IndexingMode::Scheduled,
         };
-        let update = crate::semantic::update_indexing_mode(
-            data_root,
-            &config,
-            requested,
-            interval_minutes,
-        )?;
+        let update =
+            crate::semantic::update_indexing_mode(data_root, &config, requested, interval_minutes)?;
         let applied = config::AppConfig::load(data_root)?;
         Ok(index_mode_report(
             data_root,

@@ -473,7 +473,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(*steps.borrow(), vec!["disable_supervisor", "shutdown_daemon"]);
+        assert_eq!(
+            *steps.borrow(),
+            vec!["disable_supervisor", "shutdown_daemon"]
+        );
     }
 
     #[test]

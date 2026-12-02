@@ -59,6 +59,11 @@ use config_reload::{
     DaemonConfigReloadState,
 };
 use lifecycle::*;
+#[cfg(test)]
+pub(super) use lifecycle::{
+    daemon_iteration_events_without_telemetry, daemon_test_job, install_daemon_test_job_hooks,
+    DaemonTestJobHookGuard, DaemonTestJobHooks,
+};
 pub(super) use source_watch::daemon_wait_duration;
 use source_watch::{
     daemon_scheduler_source_refresh, install_source_watch_ingress, source_route_ledger_now_ms,
@@ -126,100 +131,6 @@ pub(super) struct DaemonRuntime {
     pub(super) sidecar_drain: DaemonSidecarDrain,
     pub(super) consumer_retry_deferral: DaemonConsumerRetryDeferral,
     pub(super) config: AppConfig,
-}
-
-#[cfg(test)]
-#[derive(Clone)]
-pub(super) struct DaemonTestJobHooks {
-    pub(super) calls: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
-    pub(super) semantic_index: Option<Value>,
-}
-
-#[cfg(test)]
-thread_local! {
-    static DAEMON_TEST_JOB_HOOKS: std::cell::RefCell<Option<DaemonTestJobHooks>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(super) struct DaemonTestJobHookGuard;
-
-#[cfg(test)]
-impl Drop for DaemonTestJobHookGuard {
-    fn drop(&mut self) {
-        DAEMON_TEST_JOB_HOOKS.with(|hooks| {
-            *hooks.borrow_mut() = None;
-        });
-    }
-}
-
-#[cfg(test)]
-pub(super) fn install_daemon_test_job_hooks(hooks: DaemonTestJobHooks) -> DaemonTestJobHookGuard {
-    DAEMON_TEST_JOB_HOOKS.with(|slot| {
-        assert!(
-            slot.borrow().is_none(),
-            "daemon test job hook already installed"
-        );
-        *slot.borrow_mut() = Some(hooks);
-    });
-    DaemonTestJobHookGuard
-}
-
-#[cfg(test)]
-pub(super) fn daemon_test_job(job: &'static str) -> Option<Value> {
-    DAEMON_TEST_JOB_HOOKS.with(|slot| {
-        let hooks = slot.borrow();
-        let hooks = hooks.as_ref()?;
-        hooks.calls.borrow_mut().push(job);
-        match job {
-            "semantic_index" => hooks.semantic_index.clone(),
-            _ => None,
-        }
-    })
-}
-
-fn daemon_previous_status_needs_recovery(status: Option<&Value>) -> bool {
-    status
-        .and_then(|status| status.get("status"))
-        .and_then(Value::as_str)
-        .is_some_and(|status| matches!(status, "failed" | "running"))
-}
-
-fn daemon_iteration_events(
-    telemetry: Option<&mut DaemonTelemetry>,
-    iteration: &mut DaemonIteration,
-    duration: StdDuration,
-) -> Vec<PublicEventV1> {
-    match telemetry {
-        Some(telemetry) => telemetry.observe_cycle(iteration, duration),
-        None => std::mem::take(&mut iteration.provider_refresh_events),
-    }
-}
-
-#[cfg(test)]
-pub(super) fn daemon_iteration_events_without_telemetry(
-    iteration: &mut DaemonIteration,
-    duration: StdDuration,
-) -> Vec<PublicEventV1> {
-    daemon_iteration_events(None, iteration, duration)
-}
-
-fn daemon_run_facts(args: &DaemonRunArgs) -> DaemonRunFactsV1 {
-    let start_mode = match daemon_run_start_mode(args) {
-        DaemonStartModeArg::Auto => DaemonStartModeV1::Auto,
-        DaemonStartModeArg::Manual => DaemonStartModeV1::Manual,
-    };
-    let supervisor = match args.supervisor {
-        crate::DaemonSupervisor::User => DaemonSupervisorV1::User,
-        crate::DaemonSupervisor::CliAutostart => DaemonSupervisorV1::CliAutostart,
-    };
-    let trigger = args.trigger_command.map(|trigger| match trigger {
-        DaemonTriggerCommandArg::Setup => DaemonTriggerV1::Setup,
-        DaemonTriggerCommandArg::Import => DaemonTriggerV1::Import,
-        DaemonTriggerCommandArg::Search => DaemonTriggerV1::Search,
-        DaemonTriggerCommandArg::Semantic => DaemonTriggerV1::Semantic,
-    });
-    DaemonRunFactsV1::new(start_mode, supervisor, trigger)
 }
 
 pub fn run_daemon<I, N, D, AP, UO>(

@@ -303,10 +303,12 @@ mod tests {
 
     use super::*;
 
+    type ShutdownHook = Box<dyn Fn(&Path) + Send + Sync>;
+
     struct FailingSwitchHost {
         config_calls: AtomicUsize,
         hosted_uninstall: bool,
-        on_shutdown: Option<Box<dyn Fn(&Path) + Send + Sync>>,
+        on_shutdown: Option<ShutdownHook>,
     }
 
     impl FailingSwitchHost {
@@ -448,11 +450,9 @@ mod tests {
     }
 
     #[test]
-    fn failed_auto_to_scheduled_switch_rolls_back_mode_and_interval_and_disables_supervisor_first() {
-        use std::sync::{
-            atomic::AtomicBool,
-            Arc,
-        };
+    fn failed_auto_to_scheduled_switch_rolls_back_mode_and_interval_and_disables_supervisor_first()
+    {
+        use std::sync::{atomic::AtomicBool, Arc};
 
         let temp = tempfile::tempdir().unwrap();
         let data_root = temp.path().to_path_buf();

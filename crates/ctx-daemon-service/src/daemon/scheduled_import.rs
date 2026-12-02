@@ -481,7 +481,12 @@ mod tests {
             None
         );
         assert_eq!(
-            schedule.bound_wait(Duration::from_secs(3600), Some(INTERVAL), at_due, at_due_wall),
+            schedule.bound_wait(
+                Duration::from_secs(3600),
+                Some(INTERVAL),
+                at_due,
+                at_due_wall
+            ),
             BUSY_RETRY
         );
 
