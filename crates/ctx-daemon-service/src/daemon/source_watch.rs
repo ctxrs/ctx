@@ -60,6 +60,7 @@ pub(super) enum DaemonWaitReason {
     SafetyReconcile,
     RetryBackoff,
     ScheduledRefresh,
+    ScheduledImportDeferral,
     SharingDiscovery,
 }
 
@@ -81,10 +82,10 @@ impl DaemonWaitPlan {
         let (duration, reason) = if !did_work && scheduled_wait.is_zero() {
             // An overdue scheduled tick that was not admitted during an idle
             // cycle (for example, when no refresh service is active) must not
-            // spin at zero delay.
+            // spin at zero delay, and must not count as a failure retry.
             (
                 super::super::daemon_retry::DaemonRetryBackoff::BASE_DELAY,
-                DaemonWaitReason::RetryBackoff,
+                DaemonWaitReason::ScheduledImportDeferral,
             )
         } else {
             (scheduled_wait, DaemonWaitReason::ScheduledRefresh)
@@ -133,7 +134,9 @@ pub(super) fn classify_daemon_timeout_wakeup(
             || safety_due
             || matches!(
                 reason,
-                DaemonWaitReason::SafetyReconcile | DaemonWaitReason::SharingDiscovery
+                DaemonWaitReason::SafetyReconcile
+                    | DaemonWaitReason::ScheduledImportDeferral
+                    | DaemonWaitReason::SharingDiscovery
             ));
     DaemonTimeoutClassification {
         retry_due,
@@ -410,7 +413,15 @@ mod tests {
             idle_zero_clamped,
             DaemonWaitPlan {
                 duration: super::super::super::daemon_retry::DaemonRetryBackoff::BASE_DELAY,
-                reason: DaemonWaitReason::RetryBackoff,
+                reason: DaemonWaitReason::ScheduledImportDeferral,
+            }
+        );
+        assert_eq!(
+            classify_daemon_timeout_wakeup(true, idle_zero_clamped.reason, false, false, false),
+            DaemonTimeoutClassification {
+                retry_due: false,
+                daemon_refresh_due: false,
+                scheduled_refresh_due: true,
             }
         );
 
