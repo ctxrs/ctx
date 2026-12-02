@@ -321,16 +321,17 @@ pub(super) struct DaemonFileWatcher {
     counters: Arc<Mutex<WatchCounters>>,
     runtime: ctx_daemon_runtime::NativeFileWatcher,
     last_error: Option<String>,
+    external_degraded_error: Option<String>,
 }
 
-struct WakeupReceiptOwner {
+pub(super) struct WakeupReceiptOwner {
     owner_id: String,
     pid: u32,
     started_at_ms: i64,
 }
 
 impl WakeupReceiptOwner {
-    fn read(data_root: &Path) -> Option<Self> {
+    pub(super) fn read(data_root: &Path) -> Option<Self> {
         let value = read_pid_lock_json(&daemon_lock_path(data_root))?;
         let pid = u32::try_from(value.get("pid")?.as_u64()?).ok()?;
         if !pid_lock_uses_advisory_protocol(&value)
@@ -431,6 +432,7 @@ impl DaemonFileWatcher {
             counters,
             runtime,
             last_error: None,
+            external_degraded_error: None,
         };
         let (_, registration) = service.reconcile_roots(false);
         registration?;
@@ -486,7 +488,7 @@ impl DaemonFileWatcher {
         if let Err(error) = registration.as_ref() {
             self.last_error = Some(error.to_string());
         }
-        let receipt = self.write_receipt(if self.last_error.is_some() {
+        let receipt = self.write_receipt(if self.effective_error().is_some() {
             "degraded"
         } else {
             "active"
@@ -494,12 +496,22 @@ impl DaemonFileWatcher {
         (affected, registration.and(receipt))
     }
 
+    pub(super) fn set_external_degraded_error(&mut self, error: Option<String>) {
+        self.external_degraded_error = error;
+    }
+
+    fn effective_error(&self) -> Option<&str> {
+        self.last_error
+            .as_deref()
+            .or(self.external_degraded_error.as_deref())
+    }
+
     pub(super) fn worker_failed(&self) -> bool {
         self.runtime.worker_failed()
     }
 
     pub(super) fn is_degraded(&self) -> bool {
-        self.last_error.is_some() || self.runtime.worker_failed()
+        self.effective_error().is_some() || self.runtime.worker_failed()
     }
 
     fn next_watermark(&self) -> EventWatermark {
@@ -559,7 +571,7 @@ impl DaemonFileWatcher {
             "forced_rearms": runtime.forced_rearms,
             "registration_attempts": runtime.registration_attempts,
             "last_relevant_path": counters.last_relevant_path,
-            "last_error": self.last_error,
+            "last_error": self.effective_error(),
             "wakeup": wakeup,
         }));
         drop(counters);
@@ -582,18 +594,29 @@ impl Drop for DaemonFileWatcher {
     }
 }
 
-pub(super) fn write_degraded_wakeup_receipt(data_root: &Path, error: &anyhow::Error) -> Result<()> {
+pub(super) fn write_watcherless_wakeup_receipt(
+    data_root: &Path,
+    daemon_owner: Option<&WakeupReceiptOwner>,
+    wakeup: &DaemonWakeup,
+    catalog_routes: usize,
+    status: &str,
+    idle_strategy: &str,
+    last_error: Option<&str>,
+) -> Result<()> {
     let root = daemon_root_path(data_root);
     create_private_dir_all(&root)?;
     write_private_json_file(
         &root.join(WATCH_RECEIPT_FILE),
         &compact_json(json!({
             "schema_version": 1,
-            "status": "degraded",
+            "daemon_owner": daemon_owner.map(WakeupReceiptOwner::to_json),
+            "status": status,
             "backend": ctx_daemon_runtime::native_watch_backend(),
-            "idle_strategy": "blocking_safety_reconciliation",
+            "idle_strategy": idle_strategy,
             "watched_roots": 0,
-            "last_error": format!("{error:#}"),
+            "catalog_routes": catalog_routes,
+            "last_error": last_error,
+            "wakeup": wakeup.snapshot(),
         })),
     )
 }
