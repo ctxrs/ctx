@@ -175,6 +175,7 @@ impl CoveredQueuedRefreshBatch {
                 job,
                 did_work: did_work && !pending,
                 failed: false,
+                cancelled: false,
                 terminal_persistence_pending: pending,
                 scope: root.refresh_scope.clone(),
                 coverage_certificate: (!pending).then_some(coverage),

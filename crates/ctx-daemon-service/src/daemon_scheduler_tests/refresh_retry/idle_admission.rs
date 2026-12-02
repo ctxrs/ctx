@@ -221,3 +221,71 @@ fn no_work_timeout_wakeups_are_bounded_while_foreground_queries_block_admission(
         "the safety deadline must still be serviced"
     );
 }
+
+#[test]
+fn shutdown_cancelled_core_refresh_preserves_queue_retry_state_and_skips_failure_telemetry() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_root = temp.path().join("data");
+    ctx_history_platform::platform_security::establish_private_data_root(&data_root).unwrap();
+    publish_empty_core_generation(&data_root);
+    let route = route_identity(0xb9);
+    let observations = BTreeMap::from([(route.clone(), Some("b9".repeat(32)))]);
+    let wakeup = Arc::new(crate::daemon_wakeup::DaemonWakeup::default());
+    let wakeup_for_exec = Arc::clone(&wakeup);
+    let coordinator = CoreRefreshEngine::with_runtime_and_wakeup_for_test(
+        Arc::new(move |execution: SourceBackedRefreshExecution<'_>| {
+            wakeup_for_exec.signal_shutdown();
+            execution.report_progress("refreshing", 0, 1, None, None, None)?;
+            unreachable!("progress callback must cancel on shutdown")
+        }),
+        Arc::new(move |_, _| Ok(observations.clone())),
+        Arc::new(write_daemon_job_status),
+        Arc::clone(&wakeup),
+    );
+    coordinator.initialize_watch_route_authority(BTreeSet::from([route.clone()]));
+    coordinator.record_watch_routes([(route, EventWatermark::new(1, 1))], 0);
+    let mut runtime = DaemonRuntime::default();
+    runtime.config.daemon.mode = DaemonMode::SourceRefreshOnly;
+
+    let mut telemetry = crate::daemon::telemetry::DaemonTelemetry::new(
+        crate::analytics::DaemonRunFactsV1::new(
+            crate::analytics::DaemonStartModeV1::Manual,
+            crate::analytics::DaemonSupervisorV1::User,
+            None,
+        ),
+        Instant::now(),
+        0,
+    );
+
+    // Two consecutive cooperative shutdown cancellations must neither mark
+    // core-refresh.json failed, create/pause automatic_retry, nor emit Failure telemetry.
+    for attempt in 1..=2 {
+        let mut iteration = run_source_refresh_cycle(&data_root, &mut runtime, &coordinator);
+        assert!(!iteration.failed, "attempt {attempt} must not fail");
+        assert!(
+            iteration.cancelled_by_shutdown,
+            "attempt {attempt} must be flagged cancelled_by_shutdown"
+        );
+        assert!(!iteration.core_refresh_succeeded);
+        assert!(iteration.provider_refresh_events.is_empty());
+
+        let events = telemetry.observe_cycle(&mut iteration, Duration::from_millis(5));
+        for event in &events {
+            if let crate::analytics::PublicEventV1::RuntimeObservation(observation) = event {
+                let mut properties = serde_json::Map::new();
+                observation.kind.insert_properties(&mut properties);
+                assert_ne!(
+                    properties.get("result").and_then(Value::as_str),
+                    Some("failure"),
+                    "cooperative shutdown cancellation must not emit Failure telemetry: {properties:#?}"
+                );
+            }
+        }
+
+        let job = read_daemon_job_status(&daemon_core_refresh_job_path(&data_root))
+            .expect("core-refresh.json written");
+        assert_eq!(job["request_state"], "queued", "{job:#}");
+        assert!(job.get("last_error").is_none(), "{job:#}");
+        assert!(job.get("automatic_retry").is_none(), "{job:#}");
+    }
+}

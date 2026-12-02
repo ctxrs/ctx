@@ -11,6 +11,7 @@ exports_files([
     "BUILD.bazel",
     "Cargo.toml",
     "test_targets.bzl",
+    "tests/contracts/support/tempdir_cleanup.rs",
 ])
 
 filegroup(

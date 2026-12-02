@@ -284,10 +284,19 @@ mod native {
         let quiet_before = wait_for_stable_quiet_snapshot(&harness);
         let wakeup_before: Value = serde_json::from_slice(&quiet_before.wakeup.bytes).unwrap();
         assert_eq!(
+            counter(&wakeup_before, "scheduled_retry_wakeups"),
+            0,
+            "healthy startup must not trigger failure-retry wakeups: {wakeup_before:#}"
+        );
+        assert!(
+            counter(&wakeup_before, "timeout_wakeups")
+                <= counter(&wakeup_before, "work_cycles").saturating_add(1),
+            "healthy startup observed excessive timeout wakeups: {wakeup_before:#}"
+        );
+        assert_eq!(
             counter(&wakeup_before, "timeout_wakeups"),
-            counter(&wakeup_before, "scheduled_retry_wakeups")
-                .saturating_add(counter(&wakeup_before, "scheduled_refresh_wakeups")),
-            "startup observed an unclassified timeout wake: {wakeup_before:#}"
+            counter(&wakeup_before, "scheduled_refresh_wakeups"),
+            "startup timeout wakeups must be accounted for as scheduled refreshes: {wakeup_before:#}"
         );
         thread::sleep(PERSISTENCE_WINDOW_BEYOND_LEGACY_IDLE_EXIT);
         assert!(
@@ -472,10 +481,22 @@ mod native {
         let stopped_wakeup = read_json_file(&wakeup_path(harness.root()));
         assert_eq!(stopped_wakeup["status"], "stopped", "{stopped_wakeup:#}");
         assert_eq!(
+            counter(&stopped_wakeup, "scheduled_retry_wakeups"),
+            0,
+            "bounded qualification must not escalate route failures into global retry wakeups: {stopped_wakeup:#}"
+        );
+        let delta_timeouts = counter(&stopped_wakeup, "timeout_wakeups")
+            .saturating_sub(counter(&wakeup_before, "timeout_wakeups"));
+        let delta_work = counter(&stopped_wakeup, "work_cycles")
+            .saturating_sub(counter(&wakeup_before, "work_cycles"));
+        assert!(
+            delta_timeouts <= delta_work.saturating_add(2),
+            "bounded qualification observed excessive timeout wakeups relative to work cycles: before={wakeup_before:#}, after={stopped_wakeup:#}"
+        );
+        assert_eq!(
             counter(&stopped_wakeup, "timeout_wakeups"),
-            counter(&stopped_wakeup, "scheduled_retry_wakeups")
-                .saturating_add(counter(&stopped_wakeup, "scheduled_refresh_wakeups")),
-            "bounded qualification observed an unclassified timeout wake: {stopped_wakeup:#}"
+            counter(&stopped_wakeup, "scheduled_refresh_wakeups"),
+            "bounded qualification timeout wakeups must be accounted for as scheduled refreshes: {stopped_wakeup:#}"
         );
         assert!(
             counter(&stopped_wakeup, "filesystem_signals")
@@ -980,7 +1001,10 @@ mod native {
             let last = harness.daemon_status();
             if last["running"] == true
                 && last["core_refresh_endpoint"]["available"] == true
-                && previous_pid.is_none_or(|previous| live_pid(&last) != previous)
+                && json_u32(&last, "live_pid").is_some_and(|pid| {
+                    json_u32(&last["core_refresh_endpoint"], "owner_pid") == Some(pid)
+                        && previous_pid.is_none_or(|previous| pid != previous)
+                })
             {
                 return last;
             }

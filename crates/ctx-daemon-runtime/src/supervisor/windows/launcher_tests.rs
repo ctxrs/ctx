@@ -35,9 +35,7 @@ fn ending_windows_task_launcher_releases_its_powershell_process() -> Result<()> 
         "[IO.File]::WriteAllText('{}', [string]$PID); Start-Sleep -Seconds 30",
         powershell_single_quote(marker.to_str().unwrap())
     );
-    let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-    let (_, arguments) =
-        windows_task_action(&temp.path().join("windows-task.xml"), &root, &script)?;
+    let (_, arguments) = windows_task_action(&temp.path().join("windows-task.xml"), &script)?;
     let mut action = Command::new(launcher).raw_arg(arguments).spawn()?;
     let deadline = Instant::now() + Duration::from_secs(15);
     let pid = loop {

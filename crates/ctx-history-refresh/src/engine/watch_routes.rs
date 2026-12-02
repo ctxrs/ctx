@@ -336,6 +336,18 @@ impl CoreRefreshEngine {
         self.lock_state().dirty_routes.next_due_at_ms().is_some()
     }
 
+    /// True when at least one route has an active automatic retry pending
+    /// (confirming internal failure or retryable/resource dirty-route backoff),
+    /// excluding permanently paused/blocked routes.
+    pub fn has_pending_failed_route_retries(&self) -> bool {
+        let state = self.lock_state();
+        state.dirty_routes.has_pending_retry_failures()
+            || state
+                .automatic_retry_checkpoints
+                .values()
+                .any(|checkpoint| !checkpoint.is_paused())
+    }
+
     /// Advances only the retry deadline, preserving the state admission and
     /// failure finalization must carry across consecutive physical attempts.
     #[cfg(any(test, feature = "test-support"))]
