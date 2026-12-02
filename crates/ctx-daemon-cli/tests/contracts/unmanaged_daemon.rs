@@ -114,7 +114,7 @@ mod unix {
                 .is_some_and(|lifecycle| lifecycle["status"] == "running")
                 && endpoint
                     .as_ref()
-                    .is_some_and(|endpoint| endpoint["pid"] == Value::from(child.id()))
+                    .is_some_and(|endpoint| endpoint["pid"] == child.id())
             {
                 let lifecycle = lifecycle.expect("observed running lifecycle");
                 assert_eq!(
