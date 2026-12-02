@@ -375,3 +375,65 @@ fn zero_byte_database_with_wal_never_unlinks_or_modifies_provider_wal() {
     assert_eq!(fs::read(&wal).unwrap(), original_wal);
     assert_eq!(fs::metadata(&wal).unwrap().ino(), wal_meta_before.ino());
 }
+
+#[test]
+fn pinned_revision_revalidation_detects_main_db_and_sidecar_changes_when_wal_and_shm_start_absent()
+{
+    let temp = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let database = temp.path().join("provider.sqlite");
+    create_database(&database, "initial");
+    assert!(!temp.path().join("provider.sqlite-wal").exists());
+    assert!(!temp.path().join("provider.sqlite-shm").exists());
+
+    let authority = retain_parent_in_data_root(data.path(), temp.path());
+    let family =
+        SqliteSourceFamily::open(&authority, OsStr::new("provider.sqlite"), || {}).unwrap();
+    let evidence = family.capture_evidence().unwrap();
+    assert!(evidence.wal.is_none());
+    family.revalidate_revision_retained(&evidence).unwrap();
+
+    // 1. In-place main DB write while wal and shm remain absent before and after.
+    let writer = Connection::open(&database).unwrap();
+    writer
+        .execute("INSERT INTO messages (body) VALUES ('second')", [])
+        .unwrap();
+    drop(writer);
+    assert!(!temp.path().join("provider.sqlite-wal").exists());
+    assert!(!temp.path().join("provider.sqlite-shm").exists());
+    assert!(matches!(
+        family.revalidate_revision_retained(&evidence),
+        Err(SqliteSourceAccessError::SourceChanged)
+    ));
+
+    // 2. Atomic rename replacement of main DB while wal and shm remain absent before and after.
+    let family =
+        SqliteSourceFamily::open(&authority, OsStr::new("provider.sqlite"), || {}).unwrap();
+    let evidence = family.capture_evidence().unwrap();
+    family.revalidate_revision_retained(&evidence).unwrap();
+    fs::rename(&database, temp.path().join("retired.sqlite")).unwrap();
+    create_database(&database, "initial");
+    assert!(matches!(
+        family.revalidate_revision_retained(&evidence),
+        Err(SqliteSourceAccessError::SourceChanged)
+    ));
+
+    // 3. New -wal or -shm appearing when both were absent at open must fail revalidation.
+    let family =
+        SqliteSourceFamily::open(&authority, OsStr::new("provider.sqlite"), || {}).unwrap();
+    let evidence = family.capture_evidence().unwrap();
+    let wal = temp.path().join("provider.sqlite-wal");
+    fs::write(&wal, b"new-wal").unwrap();
+    assert!(matches!(
+        family.revalidate_revision_retained(&evidence),
+        Err(SqliteSourceAccessError::SourceChanged)
+    ));
+    fs::remove_file(&wal).unwrap();
+
+    let shm = temp.path().join("provider.sqlite-shm");
+    fs::write(&shm, b"new-shm").unwrap();
+    assert!(matches!(
+        family.revalidate_revision_retained(&evidence),
+        Err(SqliteSourceAccessError::SourceChanged)
+    ));
+}

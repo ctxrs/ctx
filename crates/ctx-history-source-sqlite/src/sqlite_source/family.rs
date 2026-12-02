@@ -295,6 +295,7 @@ impl SqliteSourceFamily {
             return Err(SqliteSourceAccessError::SourceChanged);
         }
         self.database.revalidate_retained(&expected.database)?;
+        revalidate_named_member_identity(&self.database.path, &expected.database.identity)?;
         if self.database.bounded_revision_token()? != expected.database_token {
             return Err(SqliteSourceAccessError::SourceChanged);
         }
@@ -310,7 +311,7 @@ impl SqliteSourceFamily {
                     return Err(SqliteSourceAccessError::SourceChanged);
                 }
             }
-            (None, None) => {}
+            (None, None) => revalidate_named_member_absent(&self.wal_path)?,
             _ => return Err(SqliteSourceAccessError::SourceChanged),
         }
         match (&self.shared_memory, &expected.shared_memory) {
@@ -326,12 +327,10 @@ impl SqliteSourceFamily {
                     return Err(SqliteSourceAccessError::SourceChanged);
                 }
             }
-            (None, None) => {}
+            (None, None) => revalidate_named_member_absent(&self.shared_memory_path)?,
             _ => return Err(SqliteSourceAccessError::SourceChanged),
         }
-        if std::fs::symlink_metadata(&self.journal_path).is_ok() {
-            return Err(SqliteSourceAccessError::SourceChanged);
-        }
+        revalidate_named_member_absent(&self.journal_path)?;
         if expected.has_wal()
             && (expected.committed_wal_view.is_none()
                 || self.committed_wal_view()? != expected.committed_wal_view)
@@ -452,6 +451,18 @@ fn revalidate_named_member_identity(
         Ok(())
     } else {
         Err(SqliteSourceAccessError::SourceChanged)
+    }
+}
+
+fn revalidate_named_member_absent(path: &Path) -> SqliteSourceAccessResult<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(SqliteSourceAccessError::SourceChanged),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(map_revalidation_io_error(
+            error,
+            "revalidating an absent SQLite sidecar member",
+            path,
+        )),
     }
 }
 
