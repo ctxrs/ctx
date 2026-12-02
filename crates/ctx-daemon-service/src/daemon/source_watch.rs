@@ -171,7 +171,11 @@ pub(super) fn should_write_active_watch_receipt(
     safety_due: bool,
     source_retry_due: bool,
     timeout_class: DaemonTimeoutClassification,
+    watcher_degraded: bool,
 ) -> bool {
+    if watcher_degraded {
+        return false;
+    }
     let source_watch_activity = wake.filesystem
         || wake.source_watch.reconcile.is_some()
         || wake.source_watch.rearm
@@ -436,7 +440,8 @@ mod tests {
             &idle_wake,
             false,
             false,
-            DaemonTimeoutClassification::default()
+            DaemonTimeoutClassification::default(),
+            false,
         ));
         let sharing_timeout = classify_daemon_timeout_wakeup(
             true,
@@ -449,7 +454,8 @@ mod tests {
             &idle_wake,
             false,
             false,
-            sharing_timeout
+            sharing_timeout,
+            false,
         ));
         let fs_wake = DaemonWake {
             filesystem: true,
@@ -459,7 +465,19 @@ mod tests {
             &fs_wake,
             false,
             false,
-            DaemonTimeoutClassification::default()
+            DaemonTimeoutClassification::default(),
+            false,
+        ));
+        assert!(!should_write_active_watch_receipt(
+            &fs_wake,
+            true,
+            true,
+            DaemonTimeoutClassification {
+                retry_due: false,
+                daemon_refresh_due: true,
+                scheduled_refresh_due: true,
+            },
+            true,
         ));
         let refresh_timeout = classify_daemon_timeout_wakeup(
             true,
@@ -472,7 +490,15 @@ mod tests {
             &idle_wake,
             false,
             false,
-            refresh_timeout
+            refresh_timeout,
+            false,
+        ));
+        assert!(!should_write_active_watch_receipt(
+            &idle_wake,
+            false,
+            false,
+            refresh_timeout,
+            true,
         ));
     }
 

@@ -103,6 +103,9 @@ pub(super) struct DaemonWatchRuntime {
     // (`auto` mode) so live transitions from `scheduled` activate it once while
     // a failed watcher in `auto` retries only on the safety cadence.
     watcher_policy_active: bool,
+    // Tracks whether watch/catalog reconciliation wrote a degraded receipt that
+    // must not be overwritten with `"active"` until reconciliation recovers.
+    degraded: bool,
     config: &'static dyn crate::DaemonConfigPort,
 }
 
@@ -118,8 +121,22 @@ impl DaemonWatchRuntime {
             catalog_refresh_pending: false,
             provider_root_refresh_pending: false,
             watcher_policy_active: false,
+            degraded: false,
             config,
         }
+    }
+
+    pub(super) fn is_degraded(&self) -> bool {
+        self.degraded
+            || self
+                .file_watcher
+                .as_ref()
+                .is_some_and(DaemonFileWatcher::is_degraded)
+    }
+
+    fn record_degraded_receipt(&mut self, data_root: &Path, error: &anyhow::Error) {
+        self.degraded = true;
+        let _ = write_degraded_wakeup_receipt(data_root, error);
     }
 
     pub(super) fn stop_watcher(&mut self) {
@@ -204,13 +221,14 @@ impl DaemonWatchRuntime {
             Ok(Some(published)) => match published.verified_index().try_manifest() {
                 Ok(manifest) => manifest.provider_root_config_digest() == desired_digest,
                 Err(error) => {
-                    let _ = write_degraded_wakeup_receipt(data_root, &error.into());
+                    let error: anyhow::Error = error.into();
+                    self.record_degraded_receipt(data_root, &error);
                     false
                 }
             },
             Ok(None) => false,
             Err(error) => {
-                let _ = write_degraded_wakeup_receipt(data_root, &error);
+                self.record_degraded_receipt(data_root, &error);
                 false
             }
         };
@@ -226,13 +244,17 @@ impl DaemonWatchRuntime {
                 }
                 Ok(false) => {}
                 Err(error) => {
-                    let _ = write_degraded_wakeup_receipt(data_root, &error);
+                    self.record_degraded_receipt(data_root, &error);
                 }
             }
         }
     }
 
-    fn schedule_pending_missing_routes(&self, data_root: &Path, refresh: &CoreRefreshEngine) {
+    fn schedule_pending_missing_routes(
+        &mut self,
+        data_root: &Path,
+        refresh: &CoreRefreshEngine,
+    ) -> bool {
         let watermark = self
             .file_watcher
             .as_ref()
@@ -241,8 +263,10 @@ impl DaemonWatchRuntime {
         let now_ms = source_route_ledger_now_ms();
         let result = refresh.schedule_pending_missing_route_rechecks(data_root, watermark, now_ms);
         if let Err(error) = result {
-            let _ = write_degraded_wakeup_receipt(data_root, &error);
+            self.record_degraded_receipt(data_root, &error);
+            return true;
         }
+        false
     }
 
     pub(super) fn reconcile_catalog_and_route_authority(
@@ -310,6 +334,7 @@ impl DaemonWatchRuntime {
         }
 
         let mut catalog_published = false;
+        let mut pass_degraded_error: Option<anyhow::Error> = None;
         if self.catalog_refresh_pending && trigger.attempts_pending_catalog() {
             match construct_catalog(data_root) {
                 Ok(catalog) => {
@@ -321,22 +346,23 @@ impl DaemonWatchRuntime {
                         match (previous_digest.as_deref(), current_digest.as_deref()) {
                             (Some(previous), Some(current)) => previous != current,
                             (None, Some(current)) => match pin_published_generation(data_root) {
-                                Ok(Some(published)) => match published
-                                    .verified_index()
-                                    .try_manifest()
-                                {
-                                    Ok(manifest) => {
-                                        manifest.provider_root_config_digest() != current
+                                Ok(Some(published)) => {
+                                    match published.verified_index().try_manifest() {
+                                        Ok(manifest) => {
+                                            manifest.provider_root_config_digest() != current
+                                        }
+                                        Err(error) => {
+                                            let error: anyhow::Error = error.into();
+                                            self.record_degraded_receipt(data_root, &error);
+                                            pass_degraded_error = Some(error);
+                                            true
+                                        }
                                     }
-                                    Err(error) => {
-                                        let _ =
-                                            write_degraded_wakeup_receipt(data_root, &error.into());
-                                        true
-                                    }
-                                },
+                                }
                                 Ok(None) => false,
                                 Err(error) => {
-                                    let _ = write_degraded_wakeup_receipt(data_root, &error);
+                                    self.record_degraded_receipt(data_root, &error);
+                                    pass_degraded_error = Some(error);
                                     true
                                 }
                             },
@@ -357,7 +383,8 @@ impl DaemonWatchRuntime {
                     catalog_published = true;
                 }
                 Err(error) => {
-                    let _ = write_degraded_wakeup_receipt(data_root, &error);
+                    self.record_degraded_receipt(data_root, &error);
+                    pass_degraded_error = Some(error);
                 }
             }
         }
@@ -377,7 +404,8 @@ impl DaemonWatchRuntime {
                     // a later safety pass must refresh both authorities before
                     // recreating the native backend.
                     self.catalog_refresh_pending = true;
-                    let _ = write_degraded_wakeup_receipt(data_root, &error);
+                    self.record_degraded_receipt(data_root, &error);
+                    pass_degraded_error = Some(error);
                 }
             }
         }
@@ -388,13 +416,22 @@ impl DaemonWatchRuntime {
             && (catalog_published || trigger.reconciles_roots())
             && (!recovering_uncertainty || catalog_published)
         {
-            if let Some(watcher) = self.file_watcher.as_mut() {
-                let (batch, receipt) = watcher.reconcile_roots(force_rearm);
+            let reconcile_result = self
+                .file_watcher
+                .as_mut()
+                .map(|watcher| watcher.reconcile_roots(force_rearm));
+            if let Some((batch, receipt)) = reconcile_result {
                 affected = batch;
                 match receipt {
-                    Ok(()) => roots_registered = true,
+                    Ok(()) => {
+                        roots_registered = true;
+                        if let Some(error) = pass_degraded_error.as_ref() {
+                            let _ = write_degraded_wakeup_receipt(data_root, error);
+                        }
+                    }
                     Err(error) => {
-                        let _ = write_degraded_wakeup_receipt(data_root, &error);
+                        self.record_degraded_receipt(data_root, &error);
+                        pass_degraded_error = Some(error);
                     }
                 }
             }
@@ -445,7 +482,8 @@ impl DaemonWatchRuntime {
                         Ok(true) => self.catalog_refresh_pending = false,
                         Ok(false) => {}
                         Err(error) => {
-                            let _ = write_degraded_wakeup_receipt(data_root, &error);
+                            self.record_degraded_receipt(data_root, &error);
+                            pass_degraded_error = Some(error);
                         }
                     }
                 } else if coordinator_needs_authority || watcher_recreated {
@@ -464,7 +502,10 @@ impl DaemonWatchRuntime {
                     source_refresh.install_watch_catalog(catalog);
                 }
                 if trigger.schedules_pending_missing_routes() {
-                    self.schedule_pending_missing_routes(data_root, source_refresh);
+                    if self.schedule_pending_missing_routes(data_root, source_refresh) {
+                        pass_degraded_error =
+                            Some(anyhow::anyhow!("pending missing route scheduling failed"));
+                    }
                     pending_missing_schedules = pending_missing_schedules.saturating_add(1);
                 }
             }
@@ -491,9 +532,22 @@ impl DaemonWatchRuntime {
             && pending_missing_schedules == 0
         {
             if let Some(source_refresh) = source_refresh {
-                self.schedule_pending_missing_routes(data_root, source_refresh);
+                if self.schedule_pending_missing_routes(data_root, source_refresh) {
+                    pass_degraded_error =
+                        Some(anyhow::anyhow!("pending missing route scheduling failed"));
+                }
                 pending_missing_schedules = pending_missing_schedules.saturating_add(1);
             }
+        }
+        if pass_degraded_error.is_none()
+            && !self.catalog_refresh_pending
+            && self
+                .file_watcher
+                .as_ref()
+                .is_none_or(|watcher| !watcher.is_degraded())
+            && (self.file_watcher.is_some() || !self.watcher_policy_active)
+        {
+            self.degraded = false;
         }
         self.enqueue_pending_provider_root_refresh(
             data_root,

@@ -498,6 +498,10 @@ impl DaemonFileWatcher {
         self.runtime.worker_failed()
     }
 
+    pub(super) fn is_degraded(&self) -> bool {
+        self.last_error.is_some() || self.runtime.worker_failed()
+    }
+
     fn next_watermark(&self) -> EventWatermark {
         let watermark = self.runtime.next_watermark();
         EventWatermark::new(watermark.epoch, watermark.sequence)
@@ -522,6 +526,11 @@ impl DaemonFileWatcher {
     }
 
     pub(super) fn write_receipt(&self, status: &str) -> Result<()> {
+        let status = if status == "active" && self.is_degraded() {
+            "degraded"
+        } else {
+            status
+        };
         let counters = self.lock_counters();
         let wakeup = self.wakeup.snapshot();
         let runtime = self.runtime.snapshot();

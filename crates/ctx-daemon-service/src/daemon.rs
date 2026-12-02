@@ -817,6 +817,7 @@ where
                     safety_due,
                     source_retry_due,
                     timeout_class,
+                    watch_runtime.is_degraded(),
                 );
                 if let Some(source_refresh) = source_refresh {
                     source_refresh.record_watch_routes_with_members(

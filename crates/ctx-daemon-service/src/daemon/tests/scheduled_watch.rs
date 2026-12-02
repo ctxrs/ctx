@@ -323,3 +323,89 @@ fn scheduled_safety_timeout_retries_failed_startup_catalog_then_stops_discoverin
     );
     Ok(())
 }
+
+#[test]
+fn degraded_watch_receipt_stays_degraded_across_wakes_and_catalog_errors() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let fixture = ProviderObservationFixture::new(temp.path())?;
+    let coordinator = CoreRefreshEngine::new();
+    let wakeup = Arc::new(DaemonWakeup::default());
+    let mut watch_runtime = DaemonWatchRuntime::new(wakeup, &crate::test_support::CONFIG);
+
+    watch_runtime.reconcile_catalog_and_route_authority_with(
+        &fixture.data_root,
+        Some(&coordinator),
+        WatchCatalogReconcileTrigger::Startup,
+        false,
+        |_| Err(anyhow!("injected startup catalog failure")),
+        DaemonFileWatcher::start,
+    );
+    assert!(watch_runtime.is_degraded());
+    assert_eq!(
+        super::super::super::daemon_wakeup::daemon_wakeup_report(&fixture.data_root)["status"],
+        "degraded"
+    );
+    let watcher = watch_runtime
+        .file_watcher
+        .as_ref()
+        .expect("watcher starts even without catalog");
+    assert!(watcher.is_degraded());
+    // Even a direct active-receipt write on a degraded watcher must preserve degraded status.
+    watcher.write_receipt("active")?;
+    assert_eq!(
+        super::super::super::daemon_wakeup::daemon_wakeup_report(&fixture.data_root)["status"],
+        "degraded"
+    );
+    assert!(
+        !super::super::source_watch::should_write_active_watch_receipt(
+            &super::super::super::daemon_wakeup::DaemonWake {
+                filesystem: true,
+                ..Default::default()
+            },
+            true,
+            false,
+            super::super::source_watch::DaemonTimeoutClassification {
+                retry_due: false,
+                daemon_refresh_due: true,
+                scheduled_refresh_due: true,
+            },
+            watch_runtime.is_degraded(),
+        )
+    );
+
+    // Recover cleanly on safety timeout.
+    watch_runtime.reconcile_catalog_and_route_authority_with(
+        &fixture.data_root,
+        Some(&coordinator),
+        WatchCatalogReconcileTrigger::SafetyTimeout,
+        false,
+        |_| Ok(fixture.catalog.clone()),
+        |_, _, _| panic!("existing watcher must be reused"),
+    );
+    assert!(!watch_runtime.is_degraded());
+    assert_eq!(
+        super::super::super::daemon_wakeup::daemon_wakeup_report(&fixture.data_root)["status"],
+        "active"
+    );
+
+    // A later catalog refresh failure while a live watcher has a stale catalog
+    // snapshot must not be overwritten by reconcile_roots writing "active".
+    watch_runtime.reconcile_catalog_and_route_authority_with(
+        &fixture.data_root,
+        Some(&coordinator),
+        WatchCatalogReconcileTrigger::CatalogControl(EventWatermark::new(2, 1)),
+        false,
+        |_| Err(anyhow!("injected catalog refresh failure")),
+        |_, _, _| panic!("existing watcher must be reused"),
+    );
+    assert!(watch_runtime.is_degraded());
+    let report = super::super::super::daemon_wakeup::daemon_wakeup_report(&fixture.data_root);
+    assert_eq!(report["status"], "degraded", "{report:#}");
+    assert!(
+        report["last_error"]
+            .as_str()
+            .is_some_and(|error| error.contains("injected catalog refresh failure")),
+        "{report:#}"
+    );
+    Ok(())
+}
