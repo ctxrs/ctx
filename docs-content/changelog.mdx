@@ -8,6 +8,30 @@ Entries below describe the behavior of their dated historical releases. A
 feature recorded here may no longer be part of the current product surface.
 See [Blame](/blame) and [Install](/getting-started/install) for current use.
 
+## 2.6.0
+
+Released: 2026-12-01
+
+### Added
+
+- Scheduled indexing mode (`ctx index mode scheduled [--interval-minutes <1..1440>]`) runs timer-driven background refreshes without filesystem watching, defaulting to a 10-minute interval and reporting the configured interval in `ctx index mode` and `ctx status`.
+- `ctx archive prune [--apply]` previews and reclaims verified superseded archive snapshots and interrupted staged prune payloads on archive-owned roots.
+- `ctx archive export --preview` supports `--limit <1..1000>` and `--after <core-session-digest>` pagination and reports exact serialized `member_bytes`, aggregate selection bytes, session and source digests, and `next_after` cursors.
+
+### Improved
+
+- Live Claude JSONL transcripts resume incrementally from the certified appended-byte frontier instead of re-reading entire files, and Claude `projects` directories are accepted directly as configured roots with safe relocated symlink handling.
+- Search semantic projection opens fast-field columns once per segment, semantic manifest checks compare source snapshots against a base segment set, and compressed first-record history probes reuse exact admission state.
+- Scoped SDK package release gate inputs keep SDK verification bounded to relevant package changes.
+
+### Fixed
+
+- Background daemon watcher recovery handles pathless watch overflow rescans, bounds watcher retry backoff across concurrent watch events, clears transient failure state after a subsequent refresh succeeds, disarms signal shutdown deadlines cleanly, rolls back failed mode switches, and restores persistent MCP daemon self-healing only for initialized history roots.
+- Live Hermes and OpenCode SQLite databases treat busy or locked states as retryable during capture and refresh, retain pinned snapshot locks across WAL checkpoints and 0-byte WAL header probes, and keep incremental demand on SQLite watch events.
+- Pi keeps session identities unique across duplicated session files, authenticates covered transcript copies, and classifies primary and subagent scopes.
+- Windows background logon tasks no longer open a visible terminal window, using an embedded signed task launcher in the release binary.
+- Preserved Codex quarantine diagnostics during discovery and hardened cross-platform relocated path and symlink validation.
+
 ## 2.5.0
 
 Released: 2026-11-21
