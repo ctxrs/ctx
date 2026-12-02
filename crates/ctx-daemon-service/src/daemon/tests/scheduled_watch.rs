@@ -591,3 +591,134 @@ fn scheduled_mode_degraded_receipt_preserves_owner_and_clears_on_recovery() -> R
     assert_eq!(recovered["wakeup"]["work_cycles"], 1);
     Ok(())
 }
+
+#[test]
+fn live_auto_to_scheduled_transition_preserves_catalog_degradation_and_clears_watcher_only_errors(
+) -> Result<()> {
+    // 1. Live watcher + unresolved catalog degradation -> switching to scheduled
+    // must keep status="degraded" (not clobber to "stopped") until catalog recovers.
+    {
+        let temp = tempfile::tempdir()?;
+        let fixture = ProviderObservationFixture::new(temp.path())?;
+        let coordinator = CoreRefreshEngine::new();
+        let wakeup = Arc::new(DaemonWakeup::default());
+        let mut watch_runtime = DaemonWatchRuntime::new(wakeup, &crate::test_support::CONFIG);
+
+        watch_runtime.sync_watcher_policy_with(
+            &fixture.data_root,
+            Some(&coordinator),
+            true,
+            |_| Err(anyhow!("injected auto catalog failure")),
+            DaemonFileWatcher::start,
+        );
+        assert!(watch_runtime.file_watcher.is_some());
+        assert!(watch_runtime.is_degraded());
+
+        watch_runtime.sync_watcher_policy_with(
+            &fixture.data_root,
+            Some(&coordinator),
+            false,
+            |_| panic!("auto->scheduled must not construct catalog"),
+            |_, _, _| panic!("auto->scheduled must not start watcher"),
+        );
+        assert!(watch_runtime.file_watcher.is_none());
+        assert!(watch_runtime.is_degraded());
+        let still_degraded =
+            super::super::super::daemon_wakeup::daemon_wakeup_report(&fixture.data_root);
+        assert_eq!(still_degraded["status"], "degraded", "{still_degraded:#}");
+        assert!(
+            still_degraded["last_error"]
+                .as_str()
+                .is_some_and(|err| err.contains("injected auto catalog failure")),
+            "{still_degraded:#}"
+        );
+
+        // Recovering catalog on scheduled safety pass clears degraded -> scheduled.
+        watch_runtime.reconcile_catalog_and_route_authority_with(
+            &fixture.data_root,
+            Some(&coordinator),
+            WatchCatalogReconcileTrigger::ScheduledSafetyTimeout,
+            false,
+            |_| Ok(fixture.catalog.clone()),
+            |_, _, _| panic!("scheduled mode must not start watcher"),
+        );
+        assert!(!watch_runtime.is_degraded());
+        let recovered =
+            super::super::super::daemon_wakeup::daemon_wakeup_report(&fixture.data_root);
+        assert_eq!(recovered["status"], "scheduled", "{recovered:#}");
+        assert!(recovered.get("last_error").is_none(), "{recovered:#}");
+    }
+
+    // 2. Watcherless watcher_start failure -> switching to scheduled clears
+    // degraded immediately to "scheduled" with no last_error.
+    {
+        let temp = tempfile::tempdir()?;
+        let fixture = ProviderObservationFixture::new(temp.path())?;
+        let coordinator = CoreRefreshEngine::new();
+        let wakeup = Arc::new(DaemonWakeup::default());
+        let mut watch_runtime = DaemonWatchRuntime::new(wakeup, &crate::test_support::CONFIG);
+
+        watch_runtime.sync_watcher_policy_with(
+            &fixture.data_root,
+            Some(&coordinator),
+            true,
+            |_| Ok(fixture.catalog.clone()),
+            |_, _, _| Err(anyhow!("injected watcher start failure")),
+        );
+        assert!(watch_runtime.file_watcher.is_none());
+        assert!(watch_runtime.is_degraded());
+        let degraded = super::super::super::daemon_wakeup::daemon_wakeup_report(&fixture.data_root);
+        assert_eq!(degraded["status"], "degraded", "{degraded:#}");
+
+        watch_runtime.sync_watcher_policy_with(
+            &fixture.data_root,
+            Some(&coordinator),
+            false,
+            |_| panic!("auto->scheduled must not construct catalog"),
+            |_, _, _| panic!("auto->scheduled must not start watcher"),
+        );
+        assert!(!watch_runtime.is_degraded());
+        let cleared = super::super::super::daemon_wakeup::daemon_wakeup_report(&fixture.data_root);
+        assert_eq!(cleared["status"], "scheduled", "{cleared:#}");
+        assert!(cleared.get("last_error").is_none(), "{cleared:#}");
+    }
+
+    // 3. Live watcher with cleared missing_routes error -> switching to scheduled
+    // writes "stopped" with no stale last_error.
+    {
+        let temp = tempfile::tempdir()?;
+        let fixture = ProviderObservationFixture::new(temp.path())?;
+        let coordinator = CoreRefreshEngine::new();
+        let wakeup = Arc::new(DaemonWakeup::default());
+        let mut watch_runtime = DaemonWatchRuntime::new(wakeup, &crate::test_support::CONFIG);
+
+        watch_runtime.sync_watcher_policy_with(
+            &fixture.data_root,
+            Some(&coordinator),
+            true,
+            |_| Ok(fixture.catalog.clone()),
+            DaemonFileWatcher::start,
+        );
+        assert!(watch_runtime.file_watcher.is_some());
+        watch_runtime.set_missing_routes_degraded_for_test(
+            &fixture.data_root,
+            "injected missing route degradation".to_owned(),
+        );
+        let degraded = super::super::super::daemon_wakeup::daemon_wakeup_report(&fixture.data_root);
+        assert_eq!(degraded["status"], "degraded", "{degraded:#}");
+
+        watch_runtime.sync_watcher_policy_with(
+            &fixture.data_root,
+            Some(&coordinator),
+            false,
+            |_| panic!("auto->scheduled must not construct catalog"),
+            |_, _, _| panic!("auto->scheduled must not start watcher"),
+        );
+        assert!(!watch_runtime.is_degraded());
+        let stopped = super::super::super::daemon_wakeup::daemon_wakeup_report(&fixture.data_root);
+        assert_eq!(stopped["status"], "stopped", "{stopped:#}");
+        assert!(stopped.get("last_error").is_none(), "{stopped:#}");
+    }
+
+    Ok(())
+}

@@ -229,6 +229,7 @@ impl DaemonWatchRuntime {
     }
 
     pub(super) fn stop_watcher(&mut self) {
+        self.sync_watcher_external_error();
         self.file_watcher.take();
         self.watcher_externally_degraded = false;
     }
@@ -261,10 +262,17 @@ impl DaemonWatchRuntime {
         W: FnMut(&Path, Arc<DaemonWakeup>, DaemonWatchCatalog) -> Result<DaemonFileWatcher>,
     {
         if !watcher_required {
+            let had_watcher_policy = self.watcher_policy_active
+                || self.file_watcher.is_some()
+                || self.degraded_errors.watcher_start.is_some()
+                || self.degraded_errors.missing_routes.is_some();
             self.watcher_policy_active = false;
             self.degraded_errors.watcher_start = None;
             self.degraded_errors.missing_routes = None;
             self.stop_watcher();
+            if had_watcher_policy {
+                self.sync_receipt(data_root);
+            }
             return;
         }
         if !self.watcher_policy_active {
@@ -285,6 +293,12 @@ impl DaemonWatchRuntime {
     #[cfg(test)]
     pub(super) fn provider_root_refresh_pending_for_test(&self) -> bool {
         self.provider_root_refresh_pending
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_missing_routes_degraded_for_test(&mut self, data_root: &Path, error: String) {
+        self.degraded_errors.missing_routes = Some(error);
+        self.sync_receipt(data_root);
     }
 
     pub(super) fn enqueue_pending_provider_root_refresh(

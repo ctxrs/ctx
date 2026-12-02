@@ -33,7 +33,7 @@ pub fn try_acquire_installation_quiescence(path: &Path) -> Result<Option<Install
     let lock = open_installation_quiescence_lock(path)?;
     match fs2::FileExt::try_lock_exclusive(&lock) {
         Ok(()) => Ok(Some(InstallationQuiescence { lock })),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) if crate::pid_lock_error_is_contended(&error) => Ok(None),
         Err(error) => Err(error).context("acquire ctx installation daemon quiescence"),
     }
 }
@@ -75,7 +75,7 @@ pub fn wait_for_installation_quiescence_with_wake(
     loop {
         match fs2::FileExt::try_lock_exclusive(&lock) {
             Ok(()) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(error) if crate::pid_lock_error_is_contended(&error) => {
                 let now = Instant::now();
                 if now >= deadline {
                     return Err(anyhow!(

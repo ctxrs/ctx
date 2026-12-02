@@ -34,7 +34,9 @@ impl InstallationDaemonLease {
         let lock = open_installation_daemon_quiescence_lock()?;
         match fs2::FileExt::try_lock_shared(&lock) {
             Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error) if ctx_daemon_runtime::pid_lock_error_is_contended(&error) => {
+                return Ok(None);
+            }
             Err(error) => {
                 return Err(error).context("acquire ctx installation daemon lease");
             }
