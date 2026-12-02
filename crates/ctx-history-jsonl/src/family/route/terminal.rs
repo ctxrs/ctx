@@ -163,7 +163,7 @@ impl<E: JsonlFamilyError> JsonlFamilyTerminalProof<E> {
         if !leaf.observation.admits_frozen_prefix_in(&current) {
             return Err(E::source_changed());
         }
-        if leaf.observation.differs_only_by_change_identity(&current) {
+        if current != leaf.observation && current.length() == leaf.observation.length() {
             Self::authenticate_append_only_dirty_hint(&proof, &opened)?;
         }
         Ok(proof)
@@ -755,7 +755,7 @@ impl<E: JsonlFamilyError> JsonlFamilyTerminalProof<E> {
                 if !admitted.admits_frozen_prefix_in(&current) {
                     return Err(E::source_changed());
                 }
-                if admitted.differs_only_by_change_identity(&current) {
+                if &current != admitted && current.length() == admitted.length() {
                     Self::authenticate_append_only_dirty_hint(self, &opened)
                 } else {
                     Ok(current)
