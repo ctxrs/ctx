@@ -656,14 +656,14 @@ fn nocase_collated_session_part_message_id_uses_binary_index_without_temp_sort()
          create table session_part (
              message_id text collate nocase not null,
              session_id text not null,
-             ordinal integer not null,
+             ordinal integer collate nocase not null,
              type text not null,
              call_id text,
              time_created integer not null,
              time_updated integer not null,
              data text not null
          );
-         create index session_part_binary_idx on session_part(message_id collate binary, ordinal);
+         create index session_part_binary_idx on session_part(message_id collate binary, ordinal collate binary);
          insert into session_v2 values ('ses-1', null, '/repo', 'build', 10, 10);
          insert into session_message values
            ('Msg-A', 'ses-1', 'assistant', 0, 10, 10, '{"content":[],"time":{"created":10}}');
@@ -1003,5 +1003,71 @@ fn v2_shell_rows_tool_only_assistants_and_stripped_data_uris_project_cleanly() {
             .map(|f| f.value.as_str())
             .collect::<Vec<_>>(),
         ["https://example.com/user-keep.png"]
+    );
+}
+
+#[test]
+fn session_part_merge_rejects_duplicate_keys_and_non_array_content_in_session_message() {
+    let temp = crate::test_support_paths::tempdir().unwrap();
+    let database = temp.path().join("merge-malformed-message.db");
+    let conn = Connection::open(&database).unwrap();
+    conn.execute_batch(
+        r#"create table session_v2 (
+             id text primary key,
+             parent_id text,
+             directory text,
+             agent text,
+             time_created integer not null,
+             time_updated integer not null
+         );
+         create table session_message (
+             id text primary key,
+             session_id text not null,
+             type text not null,
+             seq integer not null,
+             time_created integer not null,
+             time_updated integer not null,
+             data text not null
+         );
+         create table session_part (
+             message_id text not null,
+             session_id text not null,
+             ordinal integer not null,
+             type text not null,
+             call_id text,
+             time_created integer not null,
+             time_updated integer not null,
+             data text not null,
+             primary key (message_id, ordinal)
+         );
+         insert into session_v2 values ('ses-1', null, '/repo', 'build', 10, 30);
+         insert into session_message(rowid, id, session_id, type, seq, time_created, time_updated, data) values
+           (1, 'msg-dup-keys', 'ses-1', 'assistant', 0, 10, 10, '{"content":[],"time":{"created":10},"time":{"created":999}}'),
+           (2, 'msg-scalar-content', 'ses-1', 'assistant', 1, 20, 20, '{"content":"inline text","time":{"created":20}}'),
+           (3, 'msg-valid', 'ses-1', 'assistant', 2, 30, 30, '{"content":[],"time":{"created":30}}');
+         insert into session_part values
+           ('msg-dup-keys', 'ses-1', 0, 'text', null, 10, 10, '{"type":"text","text":"part for dup keys"}'),
+           ('msg-scalar-content', 'ses-1', 0, 'text', null, 20, 20, '{"type":"text","text":"part for scalar content"}'),
+           ('msg-valid', 'ses-1', 0, 'text', null, 30, 30, '{"type":"text","text":"valid assistant reply"}');"#,
+    )
+    .unwrap();
+    drop(conn);
+
+    let (_, records, rejections) = scan_full_and_bounded(&database);
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].content.meaningful_text(),
+        "valid assistant reply"
+    );
+    assert_eq!(rejections.len(), 2);
+    assert_eq!(
+        rejections
+            .iter()
+            .map(|r| (r.line_number, r.class))
+            .collect::<Vec<_>>(),
+        [
+            (1, SourceBackedRecordRejectionClass::MalformedRecord),
+            (2, SourceBackedRecordRejectionClass::MalformedRecord),
+        ]
     );
 }

@@ -370,19 +370,26 @@ impl SessionPartPayload {
         let Some(bytes) = source_data.exact_text() else {
             return source_data;
         };
-        let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        let Ok(raw) = std::str::from_utf8(bytes) else {
+            return source_data;
+        };
+        if super::super::json::json_has_duplicate_keys(raw) {
+            return source_data;
+        }
+        let Ok(mut body) = serde_json::from_str::<serde_json::Value>(raw) else {
             return source_data;
         };
         let Some(object) = body.as_object_mut() else {
             return source_data;
         };
-        let mut content = object
-            .remove("content")
-            .and_then(|value| match value {
-                serde_json::Value::Array(values) => Some(values),
-                _ => None,
-            })
-            .unwrap_or_default();
+        let mut content = match object.remove("content") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(values)) => values,
+            Some(_) => {
+                self.disposition |= SESSION_PART_MALFORMED_JSON;
+                return source_data;
+            }
+        };
         let mut merged = std::mem::take(&mut self.content);
         merged.append(&mut content);
         object.insert("content".to_owned(), serde_json::Value::Array(merged));

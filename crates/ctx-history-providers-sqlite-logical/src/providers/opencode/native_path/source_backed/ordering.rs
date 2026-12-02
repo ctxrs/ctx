@@ -520,7 +520,7 @@ fn hydrate_session_parts(
                 {bytes_expression}
            from session_part
           where message_id collate binary in ({message_placeholders})
-          order by message_id collate binary, ordinal"
+          order by message_id collate binary, ordinal collate binary"
     );
     if query_plan_with_nulls_uses_temp_sort(source, &parts_sql, message_ids.len())? {
         return Err(CaptureError::SystemInvariant(
