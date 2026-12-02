@@ -660,12 +660,16 @@ fn runtime_refresh_cancelled_aborts_before_execution_and_on_progress_callbacks()
             .unwrap();
 
         let run = engine.run_next(&data_root).expect("cancelled refresh run");
-        assert!(run.failed, "{:#}", run.job);
-        assert_eq!(run.job["request_state"], "failed", "{:#}", run.job);
+        assert!(!run.failed, "{:#}", run.job);
+        assert!(run.cancelled, "{:#}", run.job);
+        assert_eq!(run.job["request_state"], "queued", "{:#}", run.job);
         assert!(
-            run.job["last_error"]
-                .as_str()
-                .is_some_and(|detail| detail.contains("daemon shutdown requested")),
+            run.job.get("last_error").is_none(),
+            "cancel_before_start={cancel_before_start}: {:#}",
+            run.job
+        );
+        assert!(
+            run.job.get("automatic_retry").is_none(),
             "cancel_before_start={cancel_before_start}: {:#}",
             run.job
         );
@@ -674,5 +678,116 @@ fn runtime_refresh_cancelled_aborts_before_execution_and_on_progress_callbacks()
             usize::from(!cancel_before_start),
             "cancel_before_start={cancel_before_start}"
         );
+    }
+}
+
+#[test]
+fn consecutive_cooperative_shutdown_cancellations_do_not_pause_automatic_retry() {
+    struct CancellableRuntime {
+        cancelled: Arc<AtomicBool>,
+    }
+
+    impl RefreshRuntime for CancellableRuntime {
+        fn metadata(
+            &self,
+            _data_root: &Path,
+            operation: RefreshOperation,
+        ) -> RefreshRuntimeMetadata {
+            RefreshRuntimeMetadata {
+                operation,
+                ..RefreshRuntimeMetadata::default()
+            }
+        }
+
+        fn discovery_context(&self, data_root: &Path) -> Result<DiscoveryContext> {
+            Ok(DiscoveryContext::from_process(data_root.join("test-home")))
+        }
+
+        fn refresh_cancelled(&self) -> bool {
+            self.cancelled.load(Ordering::SeqCst)
+        }
+    }
+
+    struct ProgressCancellingExecutor {
+        cancelled: Arc<AtomicBool>,
+    }
+
+    impl SourceBackedRefreshExecutor for ProgressCancellingExecutor {
+        fn refresh(
+            &self,
+            execution: SourceBackedRefreshExecution<'_>,
+        ) -> Result<SourceBackedRefreshPublication> {
+            execution.report_progress("refreshing", 0, 1, None, None, None)?;
+            assert!(!self.cancelled.load(Ordering::SeqCst));
+            Ok(test_publication("should-not-publish"))
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_root = temp.path().join("data");
+    ctx_history_platform::platform_security::establish_private_data_root(&data_root).unwrap();
+    let route = SourceRouteIdentity::from_sha256("c".repeat(64)).unwrap();
+    let observation = "1".repeat(64);
+    let observations = BTreeMap::from([(route.clone(), Some(observation.clone()))]);
+    let journal = Arc::new(TestRefreshJournal::default());
+    let cancelled = Arc::new(AtomicBool::new(true));
+    let engine = super::super::CoreRefreshEngine::with_runtime_for_test(
+        Arc::clone(&journal) as Arc<dyn RefreshJournal>,
+        Arc::new(CancellableRuntime {
+            cancelled: Arc::clone(&cancelled),
+        }),
+        Arc::new(ProgressCancellingExecutor {
+            cancelled: Arc::clone(&cancelled),
+        }),
+        Arc::new(move |_, _, _, _| Ok(observations.clone())),
+    );
+    let request_id = Uuid::now_v7().to_string();
+    let admission = engine
+        .submit(
+            &data_root,
+            RefreshRequest::selected_import(
+                request_id.clone(),
+                RefreshSelection::All,
+                SourceBackedReconciliationDemand::Exhaustive,
+            ),
+        )
+        .unwrap();
+    let (_status, barrier) = admission.into_parts();
+    if let Some(barrier) = barrier {
+        barrier.release(&engine);
+    }
+    engine
+        .complete_pending_admission_for_test(
+            &data_root,
+            &request_id,
+            BTreeMap::from([(route, Some(observation))]),
+        )
+        .unwrap();
+
+    // Two consecutive cooperative stops during the same refresh must never
+    // create or pause an automatic_retry checkpoint or mark the job failed.
+    for attempt in 1..=2 {
+        let run = engine.run_next(&data_root).expect("cancelled refresh run");
+        assert!(!run.failed, "attempt {attempt}: {:#}", run.job);
+        assert!(run.cancelled, "attempt {attempt}: {:#}", run.job);
+        assert_eq!(
+            run.job["request_state"], "queued",
+            "attempt {attempt}: {:#}",
+            run.job
+        );
+        assert!(
+            run.job.get("last_error").is_none(),
+            "attempt {attempt}: {:#}",
+            run.job
+        );
+        assert!(
+            run.job.get("automatic_retry").is_none(),
+            "attempt {attempt} must not create/pause automatic_retry: {:#}",
+            run.job
+        );
+        let stored = journal.load(&data_root).unwrap().expect("durable job");
+        assert_eq!(stored["request_state"], "queued", "{stored:#}");
+        assert!(stored.get("last_error").is_none(), "{stored:#}");
+        assert!(stored.get("automatic_retry").is_none(), "{stored:#}");
     }
 }

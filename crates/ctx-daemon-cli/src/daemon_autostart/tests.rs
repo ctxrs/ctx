@@ -683,3 +683,76 @@ fn replacement_daemon_receives_only_its_handoff_bypass_token() {
             && value.as_deref() == Some(std::ffi::OsStr::new("handoff-token"))
     }));
 }
+
+#[test]
+fn installation_quiescence_retries_wake_periodically_while_waiting() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let lock_path = temp.path().join("installation-daemons.lock");
+    let registrations = temp.path().join("acks");
+    let attempt_id = "ua_01890f3e-2c80-7000-8000-000000000099";
+    let live_lease = open_installation_daemon_quiescence_lock_at(&lock_path)?;
+    fs2::FileExt::lock_shared(&live_lease)?;
+    write_installation_registration(
+        &registrations,
+        "delayed-root",
+        "acknowledged",
+        Some(attempt_id),
+        process::id(),
+    )?;
+
+    let wake_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let lease_holder = Arc::new(std::sync::Mutex::new(Some(live_lease)));
+    let wake_calls_cb = Arc::clone(&wake_calls);
+    let lease_holder_cb = Arc::clone(&lease_holder);
+    installation::wait_for_installation_daemon_quiescence_with_wake_at(
+        &lock_path,
+        &registrations,
+        attempt_id,
+        StdDuration::from_secs(5),
+        StdDuration::from_millis(60),
+        move || {
+            let count = wake_calls_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if count >= 2 {
+                // Release the shared lease only after a periodic retry wake,
+                // proving a missed first wake does not stall until timeout.
+                lease_holder_cb.lock().unwrap().take();
+            }
+        },
+    )?;
+    assert!(
+        wake_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "quiescence poll must periodically retry waking registered daemons"
+    );
+    Ok(())
+}
+
+#[test]
+fn cooperative_stop_does_not_send_extra_ipc_after_deadline() -> Result<()> {
+    struct CountingStop {
+        calls: usize,
+    }
+    impl handoff::CooperativeStopPort for CountingStop {
+        fn request_stop(&mut self) {
+            self.calls += 1;
+        }
+    }
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("data");
+    let _lock = DaemonLock::acquire(&root)?
+        .ok_or_else(|| anyhow!("test daemon could not acquire its process lock"))?;
+    let mut stop = CountingStop { calls: 0 };
+    let deadline = Instant::now() + StdDuration::from_millis(15);
+    let stopped = handoff::wait_for_cooperative_stop(
+        &root,
+        deadline,
+        StdDuration::from_millis(40),
+        &mut stop,
+    );
+    assert!(!stopped);
+    assert_eq!(
+        stop.calls, 0,
+        "cooperative stop must not issue another IPC call once the sleep passes deadline"
+    );
+    Ok(())
+}

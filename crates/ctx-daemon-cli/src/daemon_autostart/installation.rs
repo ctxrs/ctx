@@ -34,7 +34,9 @@ impl InstallationDaemonLease {
         let lock = open_installation_daemon_quiescence_lock()?;
         match fs2::FileExt::try_lock_shared(&lock) {
             Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error) if ctx_daemon_runtime::pid_lock_error_is_contended(&error) => {
+                return Ok(None);
+            }
             Err(error) => {
                 return Err(error).context("acquire ctx installation daemon lease");
             }
@@ -151,6 +153,8 @@ pub(super) fn open_installation_daemon_quiescence_lock_at(path: &Path) -> Result
     ctx_daemon_runtime::open_installation_quiescence_lock(path)
 }
 
+const DAEMON_INSTALLATION_WAKE_INTERVAL: StdDuration = StdDuration::from_millis(250);
+
 pub(super) fn wait_for_installation_daemon_quiescence_for(
     executable: &Path,
     attempt_id: &str,
@@ -158,27 +162,69 @@ pub(super) fn wait_for_installation_daemon_quiescence_for(
     let (lock_path, registration_root) =
         ctx_upgrade_engine::installation_daemon_coordination_paths_for(executable)?;
     create_installation_daemon_coordination_parent(&lock_path)?;
-    wait_for_installation_daemon_quiescence_at(
+    wait_for_installation_daemon_quiescence_with_wake_at(
         &lock_path,
         &registration_root,
         attempt_id,
         DAEMON_INSTALLATION_QUIESCE_TIMEOUT,
+        DAEMON_INSTALLATION_WAKE_INTERVAL,
+        || wake_registered_installation_daemons(&registration_root),
     )
 }
 
+fn wake_registered_installation_daemons(registration_root: &Path) {
+    let Ok(roots) = registered_installation_daemon_roots_from(registration_root) else {
+        return;
+    };
+    for root in roots {
+        if daemon_lock_is_active(&root) {
+            let _ = ctx_daemon_service::daemon_source_refresh_request(
+                &root,
+                compact_json(json!({
+                    "schema_version": 1,
+                    "op": "lifecycle_wakeup",
+                })),
+                DAEMON_HEALTH_TIMEOUT,
+                DAEMON_HEALTH_RESPONSE_MAX_BYTES,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn wait_for_installation_daemon_quiescence_at(
     lock_path: &Path,
     registration_root: &Path,
     attempt_id: &str,
     timeout: StdDuration,
 ) -> Result<()> {
-    ctx_daemon_runtime::wait_for_installation_quiescence(
+    wait_for_installation_daemon_quiescence_with_wake_at(
+        lock_path,
+        registration_root,
+        attempt_id,
+        timeout,
+        DAEMON_INSTALLATION_WAKE_INTERVAL,
+        || wake_registered_installation_daemons(registration_root),
+    )
+}
+
+pub(super) fn wait_for_installation_daemon_quiescence_with_wake_at(
+    lock_path: &Path,
+    registration_root: &Path,
+    attempt_id: &str,
+    timeout: StdDuration,
+    wake_interval: StdDuration,
+    wake: impl FnMut(),
+) -> Result<()> {
+    ctx_daemon_runtime::wait_for_installation_quiescence_with_wake(
         lock_path,
         registration_root,
         attempt_id,
         timeout,
         DAEMON_UPGRADE_POLL_INTERVAL,
+        wake_interval,
         3_600,
+        wake,
     )
 }
 

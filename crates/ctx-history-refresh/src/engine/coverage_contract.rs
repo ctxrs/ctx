@@ -3,6 +3,7 @@ pub struct SourceBackedRefreshRun {
     pub job: Value,
     pub did_work: bool,
     pub failed: bool,
+    pub cancelled: bool,
     pub terminal_persistence_pending: bool,
     pub scope: SourceBackedRefreshScope,
     pub(super) coverage_certificate: Option<SourceBackedRefreshCoverageCertificate>,

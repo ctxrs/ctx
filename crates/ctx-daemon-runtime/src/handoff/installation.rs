@@ -33,7 +33,7 @@ pub fn try_acquire_installation_quiescence(path: &Path) -> Result<Option<Install
     let lock = open_installation_quiescence_lock(path)?;
     match fs2::FileExt::try_lock_exclusive(&lock) {
         Ok(()) => Ok(Some(InstallationQuiescence { lock })),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) if crate::pid_lock_error_is_contended(&error) => Ok(None),
         Err(error) => Err(error).context("acquire ctx installation daemon quiescence"),
     }
 }
@@ -46,18 +46,53 @@ pub fn wait_for_installation_quiescence(
     poll_interval: Duration,
     loop_interval_cap: u64,
 ) -> Result<()> {
+    wait_for_installation_quiescence_with_wake(
+        lock_path,
+        registration_root,
+        attempt_id,
+        timeout,
+        poll_interval,
+        timeout,
+        loop_interval_cap,
+        || {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn wait_for_installation_quiescence_with_wake(
+    lock_path: &Path,
+    registration_root: &Path,
+    attempt_id: &str,
+    timeout: Duration,
+    poll_interval: Duration,
+    wake_interval: Duration,
+    loop_interval_cap: u64,
+    mut wake: impl FnMut(),
+) -> Result<()> {
     let lock = open_installation_quiescence_lock(lock_path)?;
     let deadline = Instant::now() + timeout;
+    let mut last_wake: Option<Instant> = None;
     loop {
         match fs2::FileExt::try_lock_exclusive(&lock) {
             Ok(()) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
+            Err(error) if crate::pid_lock_error_is_contended(&error) => {
+                let now = Instant::now();
+                if now >= deadline {
                     return Err(anyhow!(
                         "timed out waiting for all ctx daemons to acknowledge installation quiescence"
                     ));
                 }
-                std::thread::sleep(poll_interval);
+                if last_wake
+                    .is_none_or(|previous| now.saturating_duration_since(previous) >= wake_interval)
+                {
+                    wake();
+                    last_wake = Some(Instant::now());
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    continue;
+                }
+                std::thread::sleep(poll_interval.min(remaining));
             }
             Err(error) => {
                 return Err(error).context("acquire ctx installation daemon quiescence");

@@ -78,7 +78,7 @@ mod unix {
             .arg("--data-root")
             .arg(root)
             .args(["daemon", "run", "--loop-interval-seconds", "600"])
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         DaemonGuard {
             root: root.to_path_buf(),
@@ -106,9 +106,15 @@ mod unix {
             let lifecycle = fs::read(guard.root.join("daemon/status.json"))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            let endpoint = fs::read(guard.root.join("daemon/source-refresh-endpoint.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
             if lifecycle
                 .as_ref()
                 .is_some_and(|lifecycle| lifecycle["status"] == "running")
+                && endpoint
+                    .as_ref()
+                    .is_some_and(|endpoint| endpoint["pid"] == Value::from(child.id()))
             {
                 let lifecycle = lifecycle.expect("observed running lifecycle");
                 assert_eq!(
@@ -121,18 +127,25 @@ mod unix {
             }
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for unmanaged read-only daemon readiness for {}; lifecycle={lifecycle:#?}",
+                "timed out waiting for unmanaged read-only daemon readiness for {}; lifecycle={lifecycle:#?}; endpoint={endpoint:#?}",
                 guard.root.display()
             );
             std::thread::sleep(Duration::from_millis(25));
         }
     }
 
-    fn wait_for_stopped(guard: &mut DaemonGuard) {
+    fn wait_for_stopped(guard: &mut DaemonGuard, phase: &str) {
         let mut child = guard.child.take().expect("running daemon child");
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if let Some(exit) = child.try_wait().expect("observe stopped daemon child") {
+                let mut stdout = String::new();
+                child
+                    .stdout
+                    .as_mut()
+                    .expect("piped daemon stdout")
+                    .read_to_string(&mut stdout)
+                    .expect("read daemon stdout");
                 let mut stderr = String::new();
                 child
                     .stderr
@@ -142,7 +155,7 @@ mod unix {
                     .expect("read daemon stderr");
                 assert!(
                     exit.success(),
-                    "unmanaged daemon for {} failed during prepare-uninstall ({exit}): {stderr}",
+                    "unmanaged daemon for {} failed during {phase} ({exit}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
                     guard.root.display()
                 );
                 return;
@@ -151,7 +164,7 @@ mod unix {
                 let _ = child.kill();
                 let _ = child.wait();
                 panic!(
-                    "unmanaged daemon for {} did not stop during prepare-uninstall",
+                    "unmanaged daemon for {} did not stop during {phase}",
                     guard.root.display()
                 );
             }
@@ -263,8 +276,8 @@ mod unix {
             );
         }
 
-        wait_for_stopped(&mut first);
-        wait_for_stopped(&mut second);
+        wait_for_stopped(&mut first, "prepare-uninstall");
+        wait_for_stopped(&mut second, "prepare-uninstall");
 
         let bin_entries = fs::read_dir(&bin_dir)
             .unwrap()
@@ -364,8 +377,8 @@ mod unix {
                 serde_json::from_str::<Value>(&ready).unwrap(),
                 json!({"schema_version": 1, "status": "ready"})
             );
-            wait_for_stopped(&mut first);
-            wait_for_stopped(&mut second);
+            wait_for_stopped(&mut first, "external-replace");
+            wait_for_stopped(&mut second, "external-replace");
             let concurrent = external_command().output().unwrap();
             assert!(!concurrent.status.success());
             assert!(concurrent.stdout.is_empty());

@@ -367,6 +367,20 @@ impl CoreRefreshEngine {
         admission_fence: AdmissionFence,
         writer: StatusWriter,
     ) -> Self {
+        Self::with_runtime_and_wakeup_for_test(
+            executor,
+            admission_fence,
+            writer,
+            Arc::new(crate::daemon_wakeup::DaemonWakeup::default()),
+        )
+    }
+
+    pub(crate) fn with_runtime_and_wakeup_for_test(
+        executor: Arc<dyn SourceBackedRefreshExecutor>,
+        admission_fence: AdmissionFence,
+        writer: StatusWriter,
+        wakeup: Arc<crate::daemon_wakeup::DaemonWakeup>,
+    ) -> Self {
         let adapted = Arc::new(
             move |_discovery: &ctx_history_capture::DiscoveryContext,
                   _journal: &dyn ctx_history_refresh::RefreshJournal,
@@ -377,7 +391,10 @@ impl CoreRefreshEngine {
         );
         Self(ctx_history_refresh::RefreshEngine::with_runtime_for_test(
             Arc::new(StatusWriterRefreshJournal { writer }),
-            Arc::new(CliTestRefreshRuntime::new(&crate::test_support::CONFIG)),
+            Arc::new(CliTestRefreshRuntime::with_wakeup(
+                &crate::test_support::CONFIG,
+                wakeup,
+            )),
             executor,
             adapted,
         ))
