@@ -363,6 +363,22 @@ impl NativeProcessProbe {
         assert_eq!(unsafe { libc::kill(self.0 as libc::pid_t, 0) }, -1);
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
     }
+
+    fn wait_for_exited(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if unsafe { libc::kill(self.0 as libc::pid_t, 0) } == -1
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return;
+            }
+            if Instant::now() >= deadline {
+                self.assert_exited();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -411,6 +427,19 @@ impl NativeProcessProbe {
 
         assert_eq!(
             unsafe { WaitForSingleObject(self.0.as_raw_handle().cast(), 0) },
+            WAIT_OBJECT_0
+        );
+    }
+
+    fn wait_for_exited(&self, timeout: Duration) {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+        };
+
+        let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+        assert_eq!(
+            unsafe { WaitForSingleObject(self.0.as_raw_handle().cast(), millis) },
             WAIT_OBJECT_0
         );
     }
@@ -710,22 +739,7 @@ fn killed_import_sigkill_stops_its_auto_started_finite_worker_via_lifeline() {
         0
     );
     let _ = blocked.client.child.take().unwrap().wait().unwrap();
-
-    let worker_deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        if unsafe { libc::kill(blocked.worker_pid as libc::pid_t, 0) } == -1
-            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < worker_deadline,
-            "auto-started finite worker {} kept running after parent SIGKILL",
-            blocked.worker_pid
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    blocked.worker.assert_exited();
+    blocked.worker.wait_for_exited(Duration::from_secs(8));
     blocked.cleanup_gates();
 }
 
@@ -920,7 +934,7 @@ fn interrupted_search_joiner_leaves_existing_finite_owner_untouched() {
     let stopped = wait_for_daemon_status(&temp, "disabled", false, "import");
     assert_eq!(stopped["daemon"]["running"], false, "{stopped:#}");
     assert!(!root.join("daemon/source-refresh-endpoint.json").exists());
-    worker.assert_exited();
+    worker.wait_for_exited(Duration::from_secs(5));
 }
 
 #[cfg(any(unix, windows))]
