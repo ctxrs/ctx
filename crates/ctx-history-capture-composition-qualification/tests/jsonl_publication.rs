@@ -11,6 +11,8 @@ mod copilot;
 mod gemini_retrieval_exclusion;
 #[path = "jsonl_publication/jsonl_shared_publication.rs"]
 mod jsonl_shared_publication;
+#[path = "jsonl_publication/live_append_isolation.rs"]
+mod live_append_isolation;
 #[path = "jsonl_publication/mux_publication.rs"]
 mod mux_publication;
 #[path = "jsonl_publication/openclaw_sqlite.rs"]

@@ -47,6 +47,7 @@ ctx_rust_test(
         "//crates/ctx-history-core:lib",
         "//crates/ctx-history-index:lib",
         "//crates/ctx-history-openclaw-schema:test_support_lib",
+        "//crates/ctx-history-provider-codex:test_support_lib",
         "//crates/ctx-history-provider-gemini:test_support_lib",
         "//crates/ctx-history-provider-native-jsonl:test_support_lib",
         "//crates/ctx-history-provider-openclaw-sqlite:test_support_lib",

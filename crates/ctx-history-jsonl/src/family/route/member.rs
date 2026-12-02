@@ -167,6 +167,11 @@ impl JsonlFamilyPendingLeaf {
         }
     }
 
+    pub fn with_frozen_prefix_sha256(mut self, sha256: [u8; 32]) -> Self {
+        self.frozen_prefix_sha256 = Some(sha256);
+        self
+    }
+
     pub fn source_path(&self) -> &Path {
         &self.source_path
     }

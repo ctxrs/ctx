@@ -1,6 +1,6 @@
 use super::*;
 use crate::provider::source_backed::family::jsonl::{
-    observe_opened_file, JsonlFamilyOpenedMember, JsonlFileObservation,
+    observe_opened_file_frozen_opening, JsonlFamilyOpenedMember, JsonlFileObservation,
 };
 use ctx_history_jsonl::JsonlFamilyError;
 
@@ -79,9 +79,9 @@ fn open_codex_explicit_source_plan_v0(
     path: &Path,
 ) -> CodexSourceBackedResultV0<(CodexCatalogSource, SourceKey, String)> {
     let opened = Arc::new(open_provider_source_file(path)?);
-    let frozen_observation = opened_codex_file_observation(path, opened.file())?;
+    let frozen_observation = opened_codex_file_observation_allow_append(path, opened.file())?;
     let frozen_prefix_sha256 = opened_file_prefix_sha256(opened.file(), frozen_observation.len)?;
-    let after = opened_codex_file_observation(path, opened.file())?;
+    let after = opened_codex_file_observation_allow_append(path, opened.file())?;
     if !frozen_observation.admits_append_only_growth(&after) {
         return Err(CodexSourceBackedErrorV0::Capture(
             CaptureError::SourceChangedDuringCapture,
@@ -188,7 +188,8 @@ pub(super) fn bind_codex_partial_member_v0(
     }
     ctx_history_source_io::provider_path_identity(member.source_path())
         .map_err(CaptureError::from)?;
-    let observation = opened_codex_file_observation(member.source_path(), member.opened().file())?;
+    let observation =
+        opened_codex_file_observation_allow_append(member.source_path(), member.opened().file())?;
     let native_session_id =
         match crate::provider::codex::catalog::codex_canonical_session_id_from_path(
             member.source_path(),
@@ -204,7 +205,8 @@ pub(super) fn bind_codex_partial_member_v0(
         .ok_or_else(|| CodexSourceBackedErrorV0::MissingNativeSessionId {
             path: member.source_path().to_path_buf(),
         })?;
-    let after = opened_codex_file_observation(member.source_path(), member.opened().file())?;
+    let after =
+        opened_codex_file_observation_allow_append(member.source_path(), member.opened().file())?;
     if !observation.admits_append_only_growth(&after) {
         return Err(CodexSourceBackedErrorV0::Capture(
             CaptureError::SourceChangedDuringCapture,
@@ -300,7 +302,7 @@ fn discover_codex_session_tree_metadata_inventory_v0(
         }
     }
     for authority in &authorities {
-        authority.revalidate()?;
+        authority.revalidate_same_object()?;
     }
 
     let mut sources = bind_source_keys(catalog_sources)?;
@@ -320,7 +322,6 @@ fn discover_codex_metadata_inventory_root_v0(
     let authority = ProviderSourceRoot::open(session_root)?;
     let mut leaves = Vec::new();
     let mut pending = vec![(PathBuf::new(), 0_usize)];
-    let mut directory_observations = Vec::new();
     let mut visited_directories = 0_usize;
     let mut visited_entries = 0_usize;
     while let Some((relative_directory, depth)) = pending.pop() {
@@ -340,7 +341,7 @@ fn discover_codex_metadata_inventory_root_v0(
             ));
         }
         let directory = authority.open_directory(&relative_directory)?;
-        let names = directory.entries(
+        let names = directory.entries_snapshot(
             PROVIDER_JSONL_INVENTORY_MAX_METADATA_ENTRIES
                 .saturating_sub(visited_entries)
                 .saturating_add(1),
@@ -408,15 +409,16 @@ fn discover_codex_metadata_inventory_root_v0(
                 OpenedProviderSourcePath::File(opened) if selected => {
                     ctx_history_source_io::provider_path_identity(&source_path)
                         .map_err(CaptureError::from)?;
-                    let observation = opened_codex_file_observation(&source_path, opened.file())?;
-                    let jsonl_observation = observe_opened_file(&source_path, &opened)?;
-                    let after = opened_codex_file_observation(&source_path, opened.file())?;
-                    if !observation.admits_append_only_growth(&after) {
+                    let jsonl_observation =
+                        observe_opened_file_frozen_opening(&source_path, &opened)?;
+                    let observation =
+                        opened_codex_file_observation_allow_append(&source_path, opened.file())?;
+                    if observation.len < jsonl_observation.length() {
                         return Err(CodexSourceBackedErrorV0::Capture(
                             CaptureError::SourceChangedDuringCapture,
                         ));
                     }
-                    opened.revalidate_leaf()?;
+                    opened.revalidate_same_object()?;
                     leaves.push(CodexMetadataInventoryLeafV0 {
                         source_path,
                         relative_path,
@@ -431,28 +433,11 @@ fn discover_codex_metadata_inventory_root_v0(
                 OpenedProviderSourcePath::File(_) => {}
             }
         }
-        directory.revalidate()?;
-        directory_observations.push((
-            relative_directory.clone(),
-            directory.authority_fingerprint(),
-        ));
+        directory.revalidate_same_object()?;
         child_directories.reverse();
         pending.extend(child_directories);
     }
-    // Reopen every visited directory after the complete walk and compare its
-    // exact metadata stamp. This bounded second pass catches a nested source
-    // that reappears after its directory was enumerated without retaining up
-    // to 32,768 directory descriptors for the duration of discovery.
-    for (relative_directory, expected) in directory_observations {
-        let current = authority.open_directory(&relative_directory)?;
-        if current.authority_fingerprint() != expected {
-            return Err(CodexSourceBackedErrorV0::Capture(
-                CaptureError::SourceChangedDuringCapture,
-            ));
-        }
-        current.revalidate()?;
-    }
-    authority.revalidate()?;
+    authority.revalidate_same_object()?;
     Ok((authority, leaves))
 }
 
@@ -466,7 +451,8 @@ fn catalog_source_from_path_hint(
             Some(native_session_id) => native_session_id,
             None => {
                 let opened = leaf.authority.open_file(&leaf.relative_path)?;
-                let admitted = opened_codex_file_observation(&leaf.source_path, opened.file())?;
+                let admitted =
+                    opened_codex_file_observation_allow_append(&leaf.source_path, opened.file())?;
                 if !leaf.observation.admits_append_only_growth(&admitted) {
                     return Err(CodexSourceBackedErrorV0::Capture(
                         CaptureError::SourceChangedDuringCapture,
@@ -489,7 +475,7 @@ fn catalog_source_from_path_hint(
                         }
                         error => error,
                     });
-                opened.revalidate_leaf()?;
+                opened.revalidate_same_object()?;
                 native_session_id?
                     .or_else(|| codex_uncompressed_native_session_id_path_hint(&leaf.source_path))
                     .ok_or_else(|| CodexSourceBackedErrorV0::MissingNativeSessionId {
@@ -533,7 +519,7 @@ pub(super) fn codex_terminal_native_session_id_hint(
     authority_path: &Path,
 ) -> CodexSourceBackedResultV0<Option<String>> {
     let opened = authority.open_file(authority_path)?;
-    let observation = opened_codex_file_observation(path, opened.file())?;
+    let observation = opened_codex_file_observation_allow_append(path, opened.file())?;
     let native_session_id = match crate::provider::codex::catalog::probe_codex_native_session_id(
         path,
         &opened,
@@ -546,7 +532,7 @@ pub(super) fn codex_terminal_native_session_id_hint(
         Err(CaptureError::InvalidPayload(_)) => None,
         Err(error) => return Err(error.into()),
     };
-    opened.revalidate_leaf()?;
+    opened.revalidate_same_object()?;
     Ok(native_session_id.or_else(|| codex_uncompressed_native_session_id_path_hint(path)))
 }
 

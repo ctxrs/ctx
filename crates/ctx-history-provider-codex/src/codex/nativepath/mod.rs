@@ -14,7 +14,7 @@ pub use prompt_history::{
     CodexPromptHistoryJsonlFamilyAdapterV0, CodexPromptHistoryProjector,
     CodexPromptHistorySourceBackedInputV0,
 };
-pub(crate) use reader::{opened_codex_file_observation, CodexNativeScanner};
+pub(crate) use reader::{opened_codex_file_observation_allow_append, CodexNativeScanner};
 pub(crate) use rows::CodexSessionRow;
 pub(crate) use source::{discover_codex_catalog_sources, CodexFileObservation};
 pub use source_backed::{

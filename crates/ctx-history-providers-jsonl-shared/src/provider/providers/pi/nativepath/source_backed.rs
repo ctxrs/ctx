@@ -31,10 +31,10 @@ use crate::{
     common::io::{OpenedProviderSourceFile, ProviderSourceRoot},
     provider::source_backed::{
         family::jsonl::{
-            JsonlFamilyAdapter, JsonlFamilyAppendMode, JsonlFamilyInventory, JsonlFamilyLeaf,
-            JsonlFamilyMembershipObservation, JsonlFamilyProjectionMode, JsonlFamilyProjector,
-            JsonlFamilyWorkerContext, JsonlFileObservation, JsonlMutableFirstRecord,
-            JsonlRecordRef,
+            JsonlFamilyAdapter, JsonlFamilyAppendMode, JsonlFamilyInventory,
+            JsonlFamilyInventoryMode, JsonlFamilyLeaf, JsonlFamilyMembershipObservation,
+            JsonlFamilyProjectionMode, JsonlFamilyProjector, JsonlFamilyWorkerContext,
+            JsonlFileObservation, JsonlMutableFirstRecord, JsonlRecordRef,
         },
         FallbackEventIdentityState,
     },
@@ -176,6 +176,10 @@ impl<R: JsonlProviderRuntime> JsonlFamilyAdapter for PiJsonlAdapter<R> {
         JsonlFamilyAppendMode::CertifiedSuffix
     }
 
+    fn inventory_mode(&self) -> JsonlFamilyInventoryMode {
+        JsonlFamilyInventoryMode::FrozenOpeningAllowAdditions
+    }
+
     fn discover(&self, root: &Path) -> Result<JsonlFamilyInventory> {
         discovery::discover(self, root)
     }
@@ -185,7 +189,7 @@ impl<R: JsonlProviderRuntime> JsonlFamilyAdapter for PiJsonlAdapter<R> {
         root: &Path,
         opening: &JsonlFamilyInventory,
     ) -> Result<JsonlFamilyMembershipObservation<CaptureError>> {
-        discovery::observe_terminal_membership(root, opening)
+        discovery::observe_terminal_membership(self, root, opening)
     }
 
     fn projector(

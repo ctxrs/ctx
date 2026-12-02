@@ -9,13 +9,13 @@ use crate::provider::source_backed::{ProviderBaseEventLookup, ProviderRuntimeBin
 use crate::{
     provider::source_backed::{
         family::jsonl::{
-            observe_opened_file, observe_opened_file_allow_append, probe_records_until,
-            JsonlFamilyAdapter, JsonlFamilyAppendMode, JsonlFamilyExecutionIo,
-            JsonlFamilyInventory, JsonlFamilyInventoryMode, JsonlFamilyLeaf,
-            JsonlFamilyMembershipObservation, JsonlFamilyOpenedMember, JsonlFamilyProjectionMode,
-            JsonlFamilyRejectedLeaf, JsonlFamilyRootMissingMode, JsonlFamilySemanticExecutor,
-            JsonlFamilySemanticPage, JsonlFamilySemanticPreflight, JsonlFamilySemanticSummary,
-            JsonlFamilyWorkerContext, JsonlFileObservation, JsonlRecordFraming,
+            observe_opened_file_allow_append, probe_records_until, JsonlFamilyAdapter,
+            JsonlFamilyAppendMode, JsonlFamilyExecutionIo, JsonlFamilyInventory,
+            JsonlFamilyInventoryMode, JsonlFamilyLeaf, JsonlFamilyMembershipObservation,
+            JsonlFamilyOpenedMember, JsonlFamilyProjectionMode, JsonlFamilyRejectedLeaf,
+            JsonlFamilyRootMissingMode, JsonlFamilySemanticExecutor, JsonlFamilySemanticPage,
+            JsonlFamilySemanticPreflight, JsonlFamilySemanticSummary, JsonlFamilyWorkerContext,
+            JsonlFileObservation, JsonlRecordFraming,
         },
         SourceBackedRouteErrorKind,
     },
@@ -32,7 +32,7 @@ fn observe_generation_source_capability_v0(
 ) -> Result<JsonlFileObservation> {
     let opened = reopen_codex_source_capability(source)?;
     revalidate_codex_catalog_source_capability(source, &opened)?;
-    let admitted = observe_opened_file(&source.source_path, &opened)?;
+    let admitted = observe_opened_file_allow_append(&source.source_path, &opened)?;
     let current = observe_opened_file_allow_append(&source.source_path, &opened)?;
     if !admitted.admits_frozen_prefix_in(&current) {
         return Err(CaptureError::SourceChangedDuringCapture);
@@ -729,7 +729,8 @@ impl<B: ProviderRuntimeBinding> JsonlFamilyAdapter for CodexSessionJsonlFamilyAd
     ) -> Result<JsonlFamilyMembershipObservation> {
         self.run_pending_stage_observer()?;
         if self.generation.is_session_tree() {
-            let mut observation = JsonlFamilyMembershipObservation::observe_authorities(opening)?;
+            let mut observation =
+                JsonlFamilyMembershipObservation::observe_frozen_authorities(opening)?;
             let rejected_paths = opening
                 .quarantined_leaves()
                 .map(JsonlFamilyRejectedLeaf::source_path)

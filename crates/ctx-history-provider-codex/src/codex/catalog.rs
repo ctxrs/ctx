@@ -13,7 +13,9 @@ use crate::common::io::{
 use crate::{CaptureError, Result, CODEX_SESSION_SOURCE_FORMAT};
 use ctx_history_capture_model::time::{parse_rfc3339_utc, system_time_ms};
 
-use crate::provider::codex::nativepath::{opened_codex_file_observation, CodexFileObservation};
+use crate::provider::codex::nativepath::{
+    opened_codex_file_observation_allow_append, CodexFileObservation,
+};
 use crate::provider::codex::session_meta::{
     select_codex_session_meta_owner, CodexSessionMetaIdentity,
     MAX_CODEX_SESSION_META_PREFIX_RECORDS,
@@ -66,8 +68,8 @@ pub(crate) fn catalog_codex_explicit_session_opened(
     path: &Path,
     opened: &OpenedProviderSourceFile,
 ) -> Result<CatalogSession> {
-    let observation = opened_codex_file_observation(path, opened.file())?;
-    opened.revalidate()?;
+    let observation = opened_codex_file_observation_allow_append(path, opened.file())?;
+    opened.revalidate_same_object()?;
     catalog_codex_session_opened(
         path,
         opened,

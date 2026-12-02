@@ -32,7 +32,8 @@ use crate::{
         PROVIDER_JSONL_INVENTORY_MAX_METADATA_ENTRIES, PROVIDER_JSONL_INVENTORY_MAX_PATH_BYTES,
     },
     provider::codex::{
-        catalog::catalog_codex_explicit_session_opened, nativepath::opened_codex_file_observation,
+        catalog::catalog_codex_explicit_session_opened,
+        nativepath::opened_codex_file_observation_allow_append,
     },
     CaptureError, CODEX_SESSION_SOURCE_FORMAT,
 };

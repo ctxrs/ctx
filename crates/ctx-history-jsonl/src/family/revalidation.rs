@@ -258,6 +258,19 @@ pub fn observe_opened_file<E: JsonlFamilyError>(
     Ok(observation)
 }
 
+/// Observes the opening metadata for a retained append-only file while
+/// requiring its named route to keep identifying the same ordinary object.
+/// Unlike `observe_opened_file`, concurrent append growth and sibling root
+/// additions are admitted; callers still authenticate the frozen prefix bytes.
+pub fn observe_opened_file_frozen_opening<E: JsonlFamilyError>(
+    source_path: &Path,
+    opened: &OpenedProviderSourceFile<E>,
+) -> JsonlResult<JsonlFileObservation, E> {
+    let observation = observe_metadata::<E>(source_path, opened.file(), opened.metadata())?;
+    opened.revalidate_same_object()?;
+    Ok(observation)
+}
+
 /// Observes current metadata for a retained append-only file while requiring
 /// its named route to keep identifying the same ordinary object. Callers must
 /// separately prove the exact bytes in their frozen publication prefix.
