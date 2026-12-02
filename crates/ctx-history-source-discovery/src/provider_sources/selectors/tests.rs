@@ -470,17 +470,22 @@ fn xml_reader_rejects_duplicate_attributes_after_many_unique_names() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn source_path_error_maps_filesystem_loop_to_symlink_unsupported() {
-    let loop_io = SourceIoError::Io(std::io::Error::from_raw_os_error(libc::ELOOP));
+    #[cfg(unix)]
+    let raw_code = libc::ELOOP;
+    #[cfg(windows)]
+    let raw_code = 1921; // ERROR_CANT_RESOLVE_FILENAME
+
+    let loop_io = SourceIoError::Io(std::io::Error::from_raw_os_error(raw_code));
     assert_eq!(
         source_path_error(loop_io),
         SourcePathError::Unsupported(SYMLINK_PROVIDER_SOURCE_REASON)
     );
     let loop_system_io = SourceIoError::SystemIo {
         operation: "provider source open",
-        source: std::io::Error::from_raw_os_error(libc::ELOOP),
+        source: std::io::Error::from_raw_os_error(raw_code),
     };
     assert_eq!(
         source_path_error(loop_system_io),

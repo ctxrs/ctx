@@ -746,11 +746,18 @@ fn revalidate_opened_path(opened: &OpenedProviderSourcePath) -> ctx_history_sour
 }
 
 fn is_filesystem_loop_error(error: &std::io::Error) -> bool {
+    // `ErrorKind::FilesystemLoop` remains unstable (`io_error_more`, #86442) on
+    // Rust 1.97.1, so match the platform OS error codes directly.
     #[cfg(unix)]
     {
         error.raw_os_error() == Some(libc::ELOOP)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        const ERROR_CANT_RESOLVE_FILENAME: i32 = 1921;
+        error.raw_os_error() == Some(ERROR_CANT_RESOLVE_FILENAME)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = error;
         false
