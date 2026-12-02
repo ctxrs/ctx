@@ -149,7 +149,13 @@ fn local_codex_logical_sessions(
 
     for (snapshot, members) in snapshots {
         let archive = root.join("archives").join(&snapshot);
-        let manifest = crate::io::read_manifest(&archive)?;
+        let manifest = match crate::io::read_manifest(&archive) {
+            Err(crate::ArchiveError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A portable index can still be read without its owned files.
+                continue;
+            }
+            result => result?,
+        };
         if manifest.snapshot_id()? != snapshot {
             return Err(invalid(
                 "owned archive manifest differs from committed snapshot",
@@ -159,7 +165,8 @@ fn local_codex_logical_sessions(
             namespace: "personal".to_owned(),
             identity: manifest.identity,
         };
-        crate::io::visit_members(&archive, |member| {
+        let mut verified_aliases = BTreeMap::new();
+        let visit = crate::io::visit_members(&archive, |member| {
             let Some(certificates) = members.get(&member.path) else {
                 return Ok(());
             };
@@ -187,7 +194,7 @@ fn local_codex_logical_sessions(
                     continue;
                 };
                 if let Some(portable) = codex_logical_session_id(&member.source, native_id)? {
-                    resolved.insert(
+                    verified_aliases.insert(
                         source.identity().digest(),
                         (
                             crate::mapped_session(&binding, portable)?,
@@ -197,7 +204,15 @@ fn local_codex_logical_sessions(
                 }
             }
             Ok(())
-        })?;
+        });
+        match visit {
+            Err(crate::ArchiveError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            }
+            result => {
+                result?;
+                resolved.append(&mut verified_aliases);
+            }
+        }
     }
     Ok(resolved)
 }
