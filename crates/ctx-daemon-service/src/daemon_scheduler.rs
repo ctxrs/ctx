@@ -27,6 +27,15 @@ fn immediate_follow_up(mut iteration: DaemonIteration) -> DaemonIteration {
     iteration
 }
 
+fn core_refresh_completed(failed: bool, job: &Value) -> bool {
+    !failed && job.get("status").and_then(Value::as_str) == Some("completed")
+}
+
+fn core_refresh_has_pending_automatic_retry(job: &Value) -> bool {
+    job.get("automatic_retry")
+        .is_some_and(|retry| !retry.is_null())
+}
+
 fn core_refresh_cancelled_by_shutdown(
     failed: bool,
     terminal_persistence_pending: bool,
@@ -50,7 +59,7 @@ fn core_refresh_iteration(
     iteration.cancelled_by_shutdown =
         core_refresh_cancelled_by_shutdown(failed, terminal_persistence_pending, job);
     iteration.core_refresh_succeeded =
-        !failed && job.get("status").and_then(Value::as_str) == Some("completed");
+        core_refresh_completed(failed, job) && !core_refresh_has_pending_automatic_retry(job);
     iteration
 }
 
@@ -485,7 +494,7 @@ where
     let failed = run.failed || terminal_persistence_pending;
     let iteration =
         core_refresh_iteration(run.did_work, failed, terminal_persistence_pending, &job);
-    if iteration.core_refresh_succeeded {
+    if core_refresh_completed(failed, &job) {
         if let Some(generation) = job.get("published_generation").and_then(Value::as_str) {
             runtime
                 .sidecar_drain
@@ -529,8 +538,7 @@ where
     notify_core_generation_published(data_root, &job, generation_published);
     let failed = daemon_job_failed(&job);
     let iteration = core_refresh_iteration(did_work, failed, false, &job);
-    let published_generation = iteration
-        .core_refresh_succeeded
+    let published_generation = core_refresh_completed(failed, &job)
         .then(|| {
             job.get("published_generation")
                 .and_then(Value::as_str)
