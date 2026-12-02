@@ -203,15 +203,13 @@ const CLINE_ROUTES: &[StaticRouteExpansion] = &[
 /// directory exists beneath `root`, `root` is treated as a Claude home even
 /// when `root` itself is named `projects`.
 fn claude_root_is_direct_projects_dir(root: &Path) -> bool {
-    let projects_child = root.join("projects");
-    let child_indicates_home = match std::fs::metadata(&projects_child) {
-        Ok(metadata) => metadata.is_dir(),
-        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-    };
-    if child_indicates_home {
+    if root.file_name() != Some(std::ffi::OsStr::new("projects")) {
         return false;
     }
-    root.file_name() == Some(std::ffi::OsStr::new("projects"))
+    match std::fs::metadata(root.join("projects")) {
+        Ok(metadata) => !metadata.is_dir(),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Returns the physical `claude_projects_jsonl_tree` path selected by a
