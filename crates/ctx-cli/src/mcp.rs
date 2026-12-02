@@ -158,12 +158,13 @@ fn serve_stdio(data_root: PathBuf, graph_db: Option<PathBuf>) -> Result<()> {
 }
 
 fn mcp_startup_daemon_config(data_root: &Path) -> Option<ctx_app_config::AppConfig> {
-    if !ctx_app_config::AppConfig::config_path(data_root).exists()
-        && !data_root.join("daemon").exists()
-    {
+    // Only roots that already hold history state self-heal. A bare config.toml
+    // (for example from `ctx status --usage disable`) does not opt a graph or
+    // Sift user into the history daemon.
+    if !data_root.join("daemon").exists() && !data_root.join("search").exists() {
         return None;
     }
-    let daemon_config = ctx_app_config::AppConfig::load(data_root).ok()?;
+    let daemon_config = ctx_app_config::AppConfig::load_read_only(data_root).ok()?;
     daemon_config
         .automatic_indexing_enabled()
         .then_some(daemon_config)
@@ -426,8 +427,12 @@ mod tests {
         assert!(super::mcp_startup_daemon_config(&fresh_root).is_none());
         assert!(!fresh_root.exists());
 
+        let config_only_root = temp.path().join("config-only");
+        ctx_app_config::set_daemon_enabled(&config_only_root, true).unwrap();
+        assert!(super::mcp_startup_daemon_config(&config_only_root).is_none());
+
         let malformed_root = temp.path().join("malformed");
-        std::fs::create_dir_all(&malformed_root).unwrap();
+        std::fs::create_dir_all(malformed_root.join("search")).unwrap();
         std::fs::write(
             ctx_app_config::AppConfig::config_path(&malformed_root),
             "[malformed\n",
@@ -436,10 +441,12 @@ mod tests {
         assert!(super::mcp_startup_daemon_config(&malformed_root).is_none());
 
         let disabled_root = temp.path().join("disabled");
+        std::fs::create_dir_all(disabled_root.join("search")).unwrap();
         ctx_app_config::set_daemon_enabled(&disabled_root, false).unwrap();
         assert!(super::mcp_startup_daemon_config(&disabled_root).is_none());
 
         let enabled_root = temp.path().join("enabled");
+        std::fs::create_dir_all(enabled_root.join("search")).unwrap();
         ctx_app_config::set_daemon_enabled(&enabled_root, true).unwrap();
         assert!(super::mcp_startup_daemon_config(&enabled_root).is_some());
 
