@@ -1173,6 +1173,7 @@ fn run_daemon_scheduler_cycle_with_activity(
             semantic_enabled,
             query_activity,
             source_refresh,
+            wakeup: None,
         },
         super::super::daemon_scheduler::DaemonSchedulerPorts {
             generation_published: &crate::test_support::GENERATION_PUBLISHED,

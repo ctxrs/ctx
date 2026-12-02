@@ -16,7 +16,8 @@
     "overrides": {
       "sharp": "0.35.5",
       "undici": "7.30.1",
-      "nanoid": "3.3.18"
+      "nanoid": "3.3.18",
+      "ws": "8.23.1"
     }
   },
   "devDependencies": {

@@ -184,9 +184,20 @@ impl DaemonDiagnosticSnapshot {
             "work_cycles_per_second".to_owned(),
             json!(cycles_per_second),
         );
+        let daemon_started_at_ms = (daemon_state == "running")
+            .then(|| self.owner.as_ref().map(|owner| owner.started_at_ms))
+            .flatten();
+        let semantic_runtime_active = (daemon_state == "running")
+            .then(|| self.daemon["semantic_runtime_active"].as_bool())
+            .flatten();
         json!({
             "elapsed_ms": elapsed.and_then(|duration| u64::try_from(duration.as_millis()).ok()),
-            "daemon": {"state": daemon_state, "heartbeat_age_ms": heartbeat_age_ms},
+            "daemon": {
+                "state": daemon_state,
+                "heartbeat_age_ms": heartbeat_age_ms,
+                "started_at_ms": daemon_started_at_ms,
+                "semantic_runtime_active": semantic_runtime_active,
+            },
             "refresh": self.refresh,
             "observed": {
                 "cpu": self.cpu_since(first, continuity),

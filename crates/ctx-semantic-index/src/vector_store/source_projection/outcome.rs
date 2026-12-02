@@ -1,3 +1,10 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceBackedSemanticProgress {
+    pub sequence: u64,
+    pub sources_completed: u64,
+    pub sources_total: u64,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SourceBackedSemanticOutcome {
     /// Exact number of complete Core records decoded from changed-source pages.
@@ -15,6 +22,8 @@ pub struct SourceBackedSemanticOutcome {
     pub(crate) ready: bool,
     pub(crate) work_remaining: bool,
     pub(crate) semantic_progress_sequence: Option<u64>,
+    pub(crate) sources_completed: Option<u64>,
+    pub(crate) sources_total: Option<u64>,
     pub(crate) full_rebuild_boundary: bool,
 }
 
@@ -72,6 +81,14 @@ impl SourceBackedSemanticOutcome {
     pub fn semantic_progress_sequence(&self) -> Option<u64> {
         self.semantic_progress_sequence
     }
+
+    pub fn sources_completed(&self) -> Option<u64> {
+        self.sources_completed
+    }
+
+    pub fn sources_total(&self) -> Option<u64> {
+        self.sources_total
+    }
 }
 
 pub(super) fn merge_outcome(
@@ -101,5 +118,11 @@ pub(super) fn merge_outcome(
     total.semantic_progress_sequence = total
         .semantic_progress_sequence
         .max(next.semantic_progress_sequence);
+    if next.sources_completed.is_some() {
+        total.sources_completed = next.sources_completed;
+    }
+    if next.sources_total.is_some() {
+        total.sources_total = next.sources_total;
+    }
     total.full_rebuild_boundary |= next.full_rebuild_boundary;
 }

@@ -170,6 +170,12 @@ pub fn render_semantic_status(context: &crate::ui::RenderContext, report: &Value
         };
         values.push(Field::new("Content", content));
     }
+    let progress_display = (enabled && status == "pending")
+        .then(|| semantic_traversal_progress_display(report))
+        .flatten();
+    if let Some(progress) = progress_display.as_deref() {
+        values.push(Field::new("Progress", progress));
+    }
     if let Some(reason) = reason {
         values.push(Field::new("Reason", reason));
     }
@@ -230,6 +236,26 @@ pub fn render_semantic_disabled(context: &crate::ui::RenderContext, report: &Val
         fields(context, &[Field::new("Status", status)]),
     ));
     document
+}
+
+fn semantic_traversal_progress_display(report: &Value) -> Option<String> {
+    let catch_up = report.pointer("/catch_up")?;
+    let projection_gen = report
+        .pointer("/projection/core_generation_id")
+        .and_then(Value::as_str);
+    if projection_gen.is_some()
+        && catch_up.get("core_generation_id").and_then(Value::as_str) != projection_gen
+    {
+        return None;
+    }
+    let done = catch_up.get("sources_completed").and_then(Value::as_u64)?;
+    let total = catch_up
+        .get("sources_total")
+        .and_then(Value::as_u64)
+        .filter(|total| *total > 0)?;
+    let done = done.min(total);
+    let pct = ((u128::from(done) * 100) / u128::from(total)).min(100);
+    Some(format!("{done} / {total} sources ({pct}%)"))
 }
 
 fn bool_at(report: &Value, pointer: &str) -> bool {
@@ -533,5 +559,33 @@ mod tests {
         );
         assert!(rendered.contains("opt-out is saved"), "{rendered}");
         assert!(rendered.contains("Status  disabling"), "{rendered}");
+    }
+
+    #[test]
+    fn pending_semantic_status_renders_exact_source_traversal_progress() {
+        let rendered = render_semantic_status(
+            &context(),
+            &json!({
+                "enabled": true,
+                "status": "pending",
+                "reason": "generation_not_acknowledged",
+                "indexing": {"mode": "auto"},
+                "daemon": {"status": "running"},
+                "executor": {"kind": "builtin"},
+                "projection": {"core_generation_id": "gen-1"},
+                "catch_up": {
+                    "core_generation_id": "gen-1",
+                    "status": "budget_exhausted",
+                    "sources_completed": 1287,
+                    "sources_total": 4000,
+                },
+            }),
+        )
+        .render_plain();
+
+        assert!(
+            rendered.contains("Progress             1287 / 4000 sources (32%)"),
+            "{rendered}"
+        );
     }
 }

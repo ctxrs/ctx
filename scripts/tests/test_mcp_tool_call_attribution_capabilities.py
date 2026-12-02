@@ -461,6 +461,23 @@ class EvidenceReachabilityTests(unittest.TestCase):
             validate_evidence_url_reachable(self.URL, opener=opener)
         self.assertEqual(calls, ["HEAD"])
 
+    def test_head_transient_503_retries_and_succeeds(self) -> None:
+        calls: list[str] = []
+        sleeps: list[float] = []
+
+        def opener(request: object, timeout: int) -> FakeResponse:
+            self.assertEqual(timeout, 15)
+            calls.append(request.get_method())
+            if len(calls) < 3:
+                raise HTTPError(self.URL, 503, "service unavailable", {}, None)
+            return FakeResponse(200)
+
+        validate_evidence_url_reachable(
+            self.URL, opener=opener, sleep=sleeps.append
+        )
+        self.assertEqual(calls, ["HEAD", "HEAD", "HEAD"])
+        self.assertEqual(sleeps, [1.0, 2.0])
+
 
 if __name__ == "__main__":
     unittest.main()
