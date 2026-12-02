@@ -21,7 +21,7 @@ use crate::MAX_PROVIDER_JSONL_LINE_BYTES;
 use crate::{
     common::io::OpenedProviderSourceFile,
     provider::source_backed::family::jsonl::{
-        jsonl_single_file_inventory, JsonlFamilyAdapter, JsonlFamilyAppendMode,
+        jsonl_single_file_frozen_inventory, JsonlFamilyAdapter, JsonlFamilyAppendMode,
         JsonlFamilyInventory, JsonlFamilyInventoryMode, JsonlFamilyLeaf, JsonlFamilyProjector,
         JsonlFamilyRootMissingMode, JsonlFamilyWorkerContext, JsonlOversizedRecordPolicy,
         JsonlRecordRef,
@@ -150,7 +150,7 @@ impl<B: ProviderRuntimeBinding> JsonlFamilyAdapter for CodexPromptHistoryJsonlFa
                 "Codex prompt-history JSONL route path changed".to_owned(),
             ));
         }
-        jsonl_single_file_inventory(self.provider(), root, self.source.clone(), PATH_KIND)
+        jsonl_single_file_frozen_inventory(self.provider(), root, self.source.clone(), PATH_KIND)
     }
 
     fn projector(

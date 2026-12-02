@@ -22,9 +22,10 @@ pub(crate) type JsonlFamilyWorkerContext =
 pub(crate) use ctx_history_provider_runtime::FallbackEventIdentityMode;
 pub(crate) use ctx_history_provider_runtime::{
     bounded_checkpoint_fits, decode_bounded_checkpoint, encode_bounded_checkpoint,
-    jsonl_selected_content_fits, jsonl_single_file_inventory, new_prefix_hasher,
-    observe_opened_file, observe_opened_file_allow_append, prefix_digest, probe_first_record,
-    probe_records_until, provider_jsonl_family_driver as jsonl_family_driver, read_bounded_record,
+    jsonl_selected_content_fits, jsonl_single_file_frozen_inventory, jsonl_single_file_inventory,
+    new_prefix_hasher, observe_opened_file, observe_opened_file_allow_append,
+    observe_opened_file_frozen_opening, prefix_digest, probe_first_record, probe_records_until,
+    provider_jsonl_family_driver as jsonl_family_driver, read_bounded_record,
     read_bounded_record_complete_and_prefix_sha256,
     read_bounded_record_full_complete_and_prefix_sha256, read_bounded_record_unhashed,
     JsonlAppendOccurrenceState, JsonlCheckpoint, JsonlFamilyAdapter, JsonlFamilyAppendMode,

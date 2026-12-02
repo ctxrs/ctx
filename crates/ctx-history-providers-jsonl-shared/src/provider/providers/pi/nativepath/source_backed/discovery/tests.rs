@@ -78,14 +78,14 @@ fn omp_edit_journal_changes_jsonl_is_skipped_without_failing_import() {
     assert_eq!(artifacts_inventory.accepted_len(), 0);
     assert_eq!(artifacts_inventory.quarantined_leaves().count(), 0);
     let artifacts_membership =
-        observe_terminal_membership(&artifacts_dir, &artifacts_inventory).unwrap();
+        observe_terminal_membership(&adapter, &artifacts_dir, &artifacts_inventory).unwrap();
     assert_eq!(artifacts_membership.unbound_routes().count(), 0);
 
     // An explicitly targeted changes.jsonl file is still validated and rejected.
     let explicit = discover(&adapter, &journal).unwrap();
     assert_eq!(explicit.accepted_len(), 0);
     assert_eq!(explicit.quarantined_leaves().count(), 1);
-    let explicit_membership = observe_terminal_membership(&journal, &explicit).unwrap();
+    let explicit_membership = observe_terminal_membership(&adapter, &journal, &explicit).unwrap();
     let explicit_routes: Vec<PathBuf> = explicit_membership
         .unbound_routes()
         .map(|(path, _, _)| path.to_path_buf())
@@ -164,15 +164,19 @@ fn terminal_membership_ignores_omp_changes_jsonl_churn_and_preserves_all_leaf_cl
         fs::canonicalize(&pending).unwrap(),
     ]);
     #[cfg(unix)]
-    expected_unbound.insert(std::path::absolute(&linked).unwrap());
+    expected_unbound.insert(
+        fs::canonicalize(linked.parent().unwrap())
+            .unwrap()
+            .join(linked.file_name().unwrap()),
+    );
 
-    let initial_membership = observe_terminal_membership(&sessions, &opening).unwrap();
+    let initial_membership = observe_terminal_membership(&adapter, &sessions, &opening).unwrap();
     assert_eq!(unbound_paths(&initial_membership), expected_unbound);
 
     // Creating, modifying, and removing changes.jsonl must be invisible to terminal membership.
     let journal = artifacts_dir.join("changes.jsonl");
     fs::write(&journal, "{\"type\":\"call\",\"tool\":\"bash\"}\n").unwrap();
-    let after_create = observe_terminal_membership(&sessions, &opening).unwrap();
+    let after_create = observe_terminal_membership(&adapter, &sessions, &opening).unwrap();
     assert_eq!(unbound_paths(&after_create), expected_unbound);
 
     fs::write(
@@ -180,23 +184,42 @@ fn terminal_membership_ignores_omp_changes_jsonl_churn_and_preserves_all_leaf_cl
         "{\"type\":\"call\",\"tool\":\"bash\"}\n{\"type\":\"call\",\"tool\":\"edit\"}\n",
     )
     .unwrap();
-    let after_modify = observe_terminal_membership(&sessions, &opening).unwrap();
+    let after_modify = observe_terminal_membership(&adapter, &sessions, &opening).unwrap();
     assert_eq!(unbound_paths(&after_modify), expected_unbound);
 
     fs::remove_file(&journal).unwrap();
-    let after_delete = observe_terminal_membership(&sessions, &opening).unwrap();
+    let after_delete = observe_terminal_membership(&adapter, &sessions, &opening).unwrap();
     assert_eq!(unbound_paths(&after_delete), expected_unbound);
 
-    // Adding a real new session JSONL file IS detected as an unbound route.
+    // Adding an independent new session binds its source hint under frozen
+    // opening mode (no longer unbound), while a new alias for an already
+    // claimed session fails closed.
     let added = project.join("second.jsonl");
     fs::write(
         &added,
         "{\"type\":\"session\",\"version\":3,\"id\":\"second\",\"timestamp\":\"2026-11-16T00:01:00.000Z\"}\n",
     )
     .unwrap();
-    expected_unbound.insert(fs::canonicalize(&added).unwrap());
-    let after_add = observe_terminal_membership(&sessions, &opening).unwrap();
+    let after_add = observe_terminal_membership(&adapter, &sessions, &opening).unwrap();
     assert_eq!(unbound_paths(&after_add), expected_unbound);
+
+    let alias = project.join("alias.jsonl");
+    fs::write(
+        &alias,
+        r#"{"type":"session","version":3,"id":"01a01e7d-c7ed-7000-a578-c944045672fe","timestamp":"2026-11-16T00:02:00.000Z"}"#,
+    )
+    .unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&alias)
+        .unwrap()
+        .write_all(b"\n")
+        .unwrap();
+    let alias_error = observe_terminal_membership(&adapter, &sessions, &opening).unwrap_err();
+    assert!(
+        alias_error.is_source_changed(),
+        "unexpected alias error: {alias_error}"
+    );
 }
 
 const REPEATED_SESSION_ID: &str = "01a01e7d-0000-7000-8000-000000000001";
@@ -264,7 +287,7 @@ fn copied_subagent_transcripts_admit_the_most_complete_copy() {
         admitted,
         vec![fs::canonicalize(&longest).unwrap().as_path()]
     );
-    observe_terminal_membership(&sessions, &inventory).unwrap();
+    observe_terminal_membership(&adapter, &sessions, &inventory).unwrap();
 }
 
 #[test]
@@ -294,7 +317,7 @@ fn covered_copy_mutation_is_rejected_at_terminal_membership() {
         .unwrap()
         .write_all(b"partial mutation")
         .unwrap();
-    let error = observe_terminal_membership(&sessions, &inventory).unwrap_err();
+    let error = observe_terminal_membership(&adapter, &sessions, &inventory).unwrap_err();
     assert!(
         error.is_source_changed(),
         "unexpected terminal error: {error}"
@@ -324,7 +347,7 @@ fn deleting_admitted_copy_leaves_the_remaining_route_unbound() {
         fs::canonicalize(&admitted).unwrap()
     );
     fs::remove_file(&admitted).unwrap();
-    let membership = observe_terminal_membership(&sessions, &inventory).unwrap();
+    let membership = observe_terminal_membership(&adapter, &sessions, &inventory).unwrap();
     let unbound: Vec<_> = membership
         .unbound_routes()
         .map(|(path, _, _)| path.to_path_buf())
@@ -387,5 +410,71 @@ fn divergent_repeated_identity_quarantines_its_members_and_keeps_peers() {
         assert!(leaf
             .source()
             .is_some_and(|source| source.exact_descriptor_eq(&repeated)));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_and_symlinked_leaves_under_symlinked_root_stay_within_authority() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let real_parent = temp.path().join("real-root");
+    let sessions = real_parent.join("sessions");
+    let project = sessions.join("-tmp-proj");
+    fs::create_dir_all(&project).unwrap();
+
+    let linked_parent = temp.path().join("linked-root");
+    std::os::unix::fs::symlink(&real_parent, &linked_parent).unwrap();
+    let aliased_sessions = linked_parent.join("sessions");
+
+    let peer = project.join("peer.jsonl");
+    fs::write(
+        &peer,
+        concat!(
+            r#"{"type":"session","version":3,"id":"01a01e7d-0000-7000-8000-0000000000a1","timestamp":"2026-11-16T00:00:00.000Z","cwd":"/tmp/proj"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let outside = temp.path().join("outside.jsonl");
+    fs::write(&outside, "{}\n").unwrap();
+    let symlink_leaf = project.join("symlink-leaf.jsonl");
+    std::os::unix::fs::symlink(&outside, &symlink_leaf).unwrap();
+
+    let unreadable = project.join("unreadable.jsonl");
+    fs::write(&unreadable, "{}\n").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    let can_read_chmod000 = fs::File::open(&unreadable).is_ok();
+    if can_read_chmod000 {
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_file(&unreadable);
+    }
+
+    let adapter = PiJsonlAdapter::<()>::default();
+    let opening = discover(&adapter, &aliased_sessions).unwrap();
+    assert_eq!(opening.accepted_len(), 1);
+    let expected_quarantined = if can_read_chmod000 { 1 } else { 2 };
+    assert_eq!(opening.quarantined_leaves().count(), expected_quarantined);
+
+    let canonical_project = fs::canonicalize(&project).unwrap();
+    let expected_symlink_path = canonical_project.join("symlink-leaf.jsonl");
+    assert!(
+        opening
+            .quarantined_leaves()
+            .any(|leaf| leaf.source_path() == expected_symlink_path),
+        "symlink leaf must stay under canonical authority without resolving its target"
+    );
+
+    let membership = observe_terminal_membership(&adapter, &aliased_sessions, &opening).unwrap();
+    let unbound: BTreeSet<PathBuf> = membership
+        .unbound_routes()
+        .map(|(path, _, _)| path.to_path_buf())
+        .collect();
+    assert!(unbound.contains(&expected_symlink_path));
+    if !can_read_chmod000 {
+        assert!(unbound.contains(&canonical_project.join("unreadable.jsonl")));
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
     }
 }

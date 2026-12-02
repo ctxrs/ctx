@@ -66,6 +66,9 @@ pub trait JsonlFamilyError:
     fn is_source_unavailable(&self) -> bool {
         false
     }
+    fn is_permission_denied(&self) -> bool {
+        false
+    }
     fn is_resource_unavailable(&self) -> bool;
     fn is_internal(&self) -> bool;
     fn is_ignorable_membership_entry(&self) -> bool;
@@ -134,6 +137,14 @@ impl JsonlFamilyError for SourceIoError {
         )
     }
 
+    fn is_permission_denied(&self) -> bool {
+        matches!(
+            self,
+            Self::Io(source) | Self::SystemIo { source, .. }
+                if source.kind() == std::io::ErrorKind::PermissionDenied
+        )
+    }
+
     fn is_resource_unavailable(&self) -> bool {
         matches!(self, Self::Io(_) | Self::SystemIo { .. })
             && !self.is_not_found()
@@ -189,7 +200,8 @@ pub use revalidation::{
     track_jsonl_prefix_hash_bytes, JsonlPrefixHashBytesGuard,
 };
 pub use revalidation::{
-    observe_opened_file, observe_opened_file_allow_append, observe_opened_file_leaf,
+    observe_opened_file, observe_opened_file_allow_append, observe_opened_file_frozen_opening,
+    observe_opened_file_leaf, opened_file_frozen_prefix_sha256,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use route::{
@@ -207,7 +219,7 @@ pub use route::{
     JsonlFamilySemanticSummary, JsonlFamilyTerminalProof, JsonlFamilyWorkerContext,
     JSONL_FAMILY_MAX_LEAF_TERMINAL_DEPENDENCIES, JSONL_FAMILY_MAX_LEAF_TERMINAL_PRESENT_BYTES,
 };
-pub use single_file::jsonl_single_file_inventory;
+pub use single_file::{jsonl_single_file_frozen_inventory, jsonl_single_file_inventory};
 const PAGE_MAX_RECORDS: usize = 64;
 const PAGE_MAX_BYTES: usize = 8 * 1024 * 1024;
 

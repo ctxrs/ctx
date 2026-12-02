@@ -26,6 +26,10 @@ name = "index"
 path = "tests/index.rs"
 
 [[test]]
+name = "live_append"
+path = "tests/live_append.rs"
+
+[[test]]
 name = "native_blame"
 path = "tests/native_blame.rs"
 

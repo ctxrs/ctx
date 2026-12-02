@@ -3,7 +3,7 @@ use super::*;
 mod open;
 
 impl<E: JsonlFamilyError> JsonlReader<E> {
-    fn open_with_framing(
+    pub(super) fn open_with_framing(
         identity: JsonlSourceIdentity,
         source_file: Arc<OpenedProviderSourceFile<E>>,
         previous: Option<&JsonlCheckpoint>,
@@ -33,7 +33,8 @@ impl<E: JsonlFamilyError> JsonlReader<E> {
         let reopened = observe_metadata::<E>(identity.source_path(), &file, &file.metadata()?)?;
         if reopened != current_observation
             && !(((frozen_observation.is_some()
-                && reopened.length() > current_observation.length())
+                && (reopened.length() > current_observation.length()
+                    || (!direct_append && reopened.length() == current_observation.length())))
                 || (mutable_first_record.is_some()
                     && reopened.length() >= current_observation.length()))
                 && current_observation.admits_frozen_prefix_in(&reopened))
@@ -43,7 +44,7 @@ impl<E: JsonlFamilyError> JsonlReader<E> {
         let observation = match frozen_observation {
             Some(frozen) if frozen.admits_frozen_prefix_in(&current_observation) => frozen.clone(),
             Some(_) => return Err(E::source_changed()),
-            None => current_observation,
+            None => current_observation.clone(),
         };
         let admitted_length = logical_eof.unwrap_or(observation.length());
         if admitted_length > observation.length() || (whole_record && logical_eof.is_some()) {
@@ -74,6 +75,8 @@ impl<E: JsonlFamilyError> JsonlReader<E> {
             if same_file
                 && previous_observation.supports_exact_revalidation()
                 && previous_observation == &observation
+                && current_observation == observation
+                && reopened == observation
                 && same_boundary_mode
                 && same_admitted_length
             {
@@ -88,7 +91,10 @@ impl<E: JsonlFamilyError> JsonlReader<E> {
                 unchanged_checkpoint = Some(previous.clone());
             } else if same_boundary_mode
                 && same_admitted_length
-                && previous_observation.differs_only_by_change_identity(&observation)
+                && (previous_observation.differs_only_by_change_identity(&observation)
+                    || (same_file
+                        && previous_observation == &observation
+                        && (current_observation != observation || reopened != observation)))
             {
                 if let Some(admitted_eof_sha256) = previous.admitted_eof_sha256() {
                     super::authenticate_frozen_prefix_sha256(
@@ -840,7 +846,10 @@ impl<E: JsonlFamilyError> JsonlReader<E> {
                 return Err(E::source_changed());
             }
         }
-        let checkpoint = self.checkpoint(terminal);
+        let checkpoint = self
+            .unchanged_checkpoint
+            .clone()
+            .unwrap_or_else(|| self.checkpoint(terminal));
         let current = observe_metadata::<E>(
             self.identity.source_path(),
             self.source_file.file(),
@@ -858,7 +867,11 @@ impl<E: JsonlFamilyError> JsonlReader<E> {
                 self.source_file.revalidate()?;
             }
         } else {
-            if self.observation.differs_only_by_change_identity(&current) {
+            if self.observation.differs_only_by_change_identity(&current)
+                || (self.append_log
+                    && self.observation.admits_frozen_prefix_in(&current)
+                    && current.length() == self.observation.length())
+            {
                 if let Some(admitted_eof_sha256) = checkpoint.admitted_eof_sha256() {
                     super::authenticate_frozen_prefix_sha256(
                         self.identity.source_path(),
@@ -899,9 +912,7 @@ impl<E: JsonlFamilyError> JsonlReader<E> {
                 )?;
             }
         }
-        self.outcome = Some(JsonlScanOutcome::new(
-            self.unchanged_checkpoint.clone().unwrap_or(checkpoint),
-        ));
+        self.outcome = Some(JsonlScanOutcome::new(checkpoint));
         self.finished = true;
         Ok(())
     }

@@ -27,6 +27,7 @@ pub(super) fn membership<B: ProviderRuntimeBinding>(
         let Some((_, _, key)) =
             classify_claude_path(&claude_projects_root(authority.named_path()), &path)?
         else {
+            membership.ignore_non_candidate_route(&path);
             continue;
         };
         let source = source_key(adapter.source_root_lineage, &key)?;

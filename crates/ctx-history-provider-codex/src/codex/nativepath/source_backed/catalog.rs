@@ -1,30 +1,58 @@
 use super::*;
 use crate::provider::source_backed::family::jsonl::{
-    observe_opened_file, JsonlFamilyOpenedMember, JsonlFileObservation,
+    observe_opened_file_frozen_opening, JsonlFamilyOpenedMember, JsonlFileObservation,
 };
 use ctx_history_jsonl::JsonlFamilyError;
+use std::collections::BTreeSet;
 
 #[cfg(any(test, feature = "test-support"))]
-std::thread_local! {
-    static AFTER_CODEX_METADATA_INVENTORY_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
+struct AfterCodexMetadataInventoryHook {
+    root: PathBuf,
+    hook: Box<dyn FnOnce() + Send>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn install_after_codex_metadata_inventory_hook(hook: impl FnOnce() + 'static) {
-    AFTER_CODEX_METADATA_INVENTORY_HOOK.with(|slot| {
-        assert!(
-            slot.borrow().is_none(),
-            "Codex metadata-inventory hook is already installed"
-        );
-        *slot.borrow_mut() = Some(Box::new(hook));
+static AFTER_CODEX_METADATA_INVENTORY_HOOKS: std::sync::Mutex<
+    Vec<AfterCodexMetadataInventoryHook>,
+> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn install_after_codex_metadata_inventory_hook(
+    root: PathBuf,
+    hook: impl FnOnce() + Send + 'static,
+) {
+    let normalized = absolute_lexical_path(&root).unwrap_or(root);
+    let mut hooks = AFTER_CODEX_METADATA_INVENTORY_HOOKS
+        .lock()
+        .expect("Codex metadata-inventory hook lock was poisoned");
+    assert!(
+        hooks.iter().all(|pending| pending.root != normalized),
+        "Codex metadata-inventory hook is already installed for {normalized:?}"
+    );
+    hooks.push(AfterCodexMetadataInventoryHook {
+        root: normalized,
+        hook: Box::new(hook),
     });
 }
 
 #[cfg(any(test, feature = "test-support"))]
-fn run_after_codex_metadata_inventory_hook() {
-    let hook = AFTER_CODEX_METADATA_INVENTORY_HOOK.with(|slot| slot.borrow_mut().take());
-    if let Some(hook) = hook {
+fn run_after_codex_metadata_inventory_hooks(roots: &[PathBuf]) {
+    let pending: Vec<_> = {
+        let mut hooks = AFTER_CODEX_METADATA_INVENTORY_HOOKS
+            .lock()
+            .expect("Codex metadata-inventory hook lock was poisoned");
+        let mut matched = Vec::new();
+        let mut index = 0;
+        while index < hooks.len() {
+            if roots.iter().any(|root| root == &hooks[index].root) {
+                matched.push(hooks.remove(index).hook);
+            } else {
+                index += 1;
+            }
+        }
+        matched
+    };
+    for hook in pending {
         hook();
     }
 }
@@ -79,9 +107,9 @@ fn open_codex_explicit_source_plan_v0(
     path: &Path,
 ) -> CodexSourceBackedResultV0<(CodexCatalogSource, SourceKey, String)> {
     let opened = Arc::new(open_provider_source_file(path)?);
-    let frozen_observation = opened_codex_file_observation(path, opened.file())?;
+    let frozen_observation = opened_codex_file_observation_allow_append(path, opened.file())?;
     let frozen_prefix_sha256 = opened_file_prefix_sha256(opened.file(), frozen_observation.len)?;
-    let after = opened_codex_file_observation(path, opened.file())?;
+    let after = opened_codex_file_observation_allow_append(path, opened.file())?;
     if !frozen_observation.admits_append_only_growth(&after) {
         return Err(CodexSourceBackedErrorV0::Capture(
             CaptureError::SourceChangedDuringCapture,
@@ -188,7 +216,8 @@ pub(super) fn bind_codex_partial_member_v0(
     }
     ctx_history_source_io::provider_path_identity(member.source_path())
         .map_err(CaptureError::from)?;
-    let observation = opened_codex_file_observation(member.source_path(), member.opened().file())?;
+    let observation =
+        opened_codex_file_observation_allow_append(member.source_path(), member.opened().file())?;
     let native_session_id =
         match crate::provider::codex::catalog::codex_canonical_session_id_from_path(
             member.source_path(),
@@ -204,7 +233,8 @@ pub(super) fn bind_codex_partial_member_v0(
         .ok_or_else(|| CodexSourceBackedErrorV0::MissingNativeSessionId {
             path: member.source_path().to_path_buf(),
         })?;
-    let after = opened_codex_file_observation(member.source_path(), member.opened().file())?;
+    let after =
+        opened_codex_file_observation_allow_append(member.source_path(), member.opened().file())?;
     if !observation.admits_append_only_growth(&after) {
         return Err(CodexSourceBackedErrorV0::Capture(
             CaptureError::SourceChangedDuringCapture,
@@ -250,6 +280,7 @@ pub(super) struct CodexRejectedCatalogLeafV0 {
 pub(crate) struct CodexDeferredSessionTreeInventoryV0 {
     pub(super) sources: Vec<CodexSessionPlanV0>,
     pub(super) rejected_leaves: Vec<CodexRejectedCatalogLeafV0>,
+    pub(super) coalesced_paths: BTreeSet<PathBuf>,
 }
 
 fn discover_codex_session_tree_metadata_inventory_v0(
@@ -273,7 +304,7 @@ fn discover_codex_session_tree_metadata_inventory_v0(
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    run_after_codex_metadata_inventory_hook();
+    run_after_codex_metadata_inventory_hooks(&normalized_roots);
 
     let mut catalog_sources = Vec::with_capacity(leaves.len());
     for leaf in leaves {
@@ -300,16 +331,17 @@ fn discover_codex_session_tree_metadata_inventory_v0(
         }
     }
     for authority in &authorities {
-        authority.revalidate()?;
+        authority.revalidate_same_object()?;
     }
 
     let mut sources = bind_source_keys(catalog_sources)?;
     sort_bound_sources(&mut sources);
-    coalesce_codex_session_representations(&mut sources);
+    let coalesced_paths = coalesce_codex_session_representations(&mut sources);
     rejected_leaves.sort_by(|left, right| left.source_path.cmp(&right.source_path));
     Ok(CodexDeferredSessionTreeInventoryV0 {
         sources,
         rejected_leaves,
+        coalesced_paths,
     })
 }
 
@@ -320,7 +352,6 @@ fn discover_codex_metadata_inventory_root_v0(
     let authority = ProviderSourceRoot::open(session_root)?;
     let mut leaves = Vec::new();
     let mut pending = vec![(PathBuf::new(), 0_usize)];
-    let mut directory_observations = Vec::new();
     let mut visited_directories = 0_usize;
     let mut visited_entries = 0_usize;
     while let Some((relative_directory, depth)) = pending.pop() {
@@ -340,7 +371,7 @@ fn discover_codex_metadata_inventory_root_v0(
             ));
         }
         let directory = authority.open_directory(&relative_directory)?;
-        let names = directory.entries(
+        let names = directory.entries_snapshot(
             PROVIDER_JSONL_INVENTORY_MAX_METADATA_ENTRIES
                 .saturating_sub(visited_entries)
                 .saturating_add(1),
@@ -370,6 +401,14 @@ fn discover_codex_metadata_inventory_root_v0(
                 crate::provider::codex::catalog::is_codex_session_rollout_path(&source_path);
             let opened = match directory.open_child(&name) {
                 Ok(opened) => opened,
+                Err(error) if !selected && error.is_not_found() => {
+                    continue;
+                }
+                Err(error) if selected && error.is_not_found() => {
+                    return Err(CodexSourceBackedErrorV0::Capture(
+                        CaptureError::SourceChangedDuringCapture,
+                    ));
+                }
                 Err(error)
                     if selected
                         && (error.is_ignorable_membership_entry()
@@ -408,15 +447,16 @@ fn discover_codex_metadata_inventory_root_v0(
                 OpenedProviderSourcePath::File(opened) if selected => {
                     ctx_history_source_io::provider_path_identity(&source_path)
                         .map_err(CaptureError::from)?;
-                    let observation = opened_codex_file_observation(&source_path, opened.file())?;
-                    let jsonl_observation = observe_opened_file(&source_path, &opened)?;
-                    let after = opened_codex_file_observation(&source_path, opened.file())?;
-                    if !observation.admits_append_only_growth(&after) {
+                    let jsonl_observation =
+                        observe_opened_file_frozen_opening(&source_path, &opened)?;
+                    let observation =
+                        opened_codex_file_observation_allow_append(&source_path, opened.file())?;
+                    if observation.len < jsonl_observation.length() {
                         return Err(CodexSourceBackedErrorV0::Capture(
                             CaptureError::SourceChangedDuringCapture,
                         ));
                     }
-                    opened.revalidate_leaf()?;
+                    opened.revalidate_same_object()?;
                     leaves.push(CodexMetadataInventoryLeafV0 {
                         source_path,
                         relative_path,
@@ -431,28 +471,11 @@ fn discover_codex_metadata_inventory_root_v0(
                 OpenedProviderSourcePath::File(_) => {}
             }
         }
-        directory.revalidate()?;
-        directory_observations.push((
-            relative_directory.clone(),
-            directory.authority_fingerprint(),
-        ));
+        directory.revalidate_same_object()?;
         child_directories.reverse();
         pending.extend(child_directories);
     }
-    // Reopen every visited directory after the complete walk and compare its
-    // exact metadata stamp. This bounded second pass catches a nested source
-    // that reappears after its directory was enumerated without retaining up
-    // to 32,768 directory descriptors for the duration of discovery.
-    for (relative_directory, expected) in directory_observations {
-        let current = authority.open_directory(&relative_directory)?;
-        if current.authority_fingerprint() != expected {
-            return Err(CodexSourceBackedErrorV0::Capture(
-                CaptureError::SourceChangedDuringCapture,
-            ));
-        }
-        current.revalidate()?;
-    }
-    authority.revalidate()?;
+    authority.revalidate_same_object()?;
     Ok((authority, leaves))
 }
 
@@ -466,7 +489,8 @@ fn catalog_source_from_path_hint(
             Some(native_session_id) => native_session_id,
             None => {
                 let opened = leaf.authority.open_file(&leaf.relative_path)?;
-                let admitted = opened_codex_file_observation(&leaf.source_path, opened.file())?;
+                let admitted =
+                    opened_codex_file_observation_allow_append(&leaf.source_path, opened.file())?;
                 if !leaf.observation.admits_append_only_growth(&admitted) {
                     return Err(CodexSourceBackedErrorV0::Capture(
                         CaptureError::SourceChangedDuringCapture,
@@ -489,7 +513,7 @@ fn catalog_source_from_path_hint(
                         }
                         error => error,
                     });
-                opened.revalidate_leaf()?;
+                opened.revalidate_same_object()?;
                 native_session_id?
                     .or_else(|| codex_uncompressed_native_session_id_path_hint(&leaf.source_path))
                     .ok_or_else(|| CodexSourceBackedErrorV0::MissingNativeSessionId {
@@ -532,22 +556,50 @@ pub(super) fn codex_terminal_native_session_id_hint(
     authority: &ProviderSourceRoot,
     authority_path: &Path,
 ) -> CodexSourceBackedResultV0<Option<String>> {
-    let opened = authority.open_file(authority_path)?;
-    let observation = opened_codex_file_observation(path, opened.file())?;
+    let opened = match authority.open_file(authority_path) {
+        Ok(opened) => opened,
+        Err(error) if error.is_not_found() => {
+            return Err(CodexSourceBackedErrorV0::Capture(
+                CaptureError::SourceChangedDuringCapture,
+            ));
+        }
+        Err(error) if error.is_ignorable_membership_entry() || codex_leaf_unavailable(&error) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let observation = opened_codex_file_observation_allow_append(path, opened.file())?;
+    if observation.len == 0 {
+        opened.revalidate_same_object()?;
+        return Ok(None);
+    }
     let native_session_id = match crate::provider::codex::catalog::probe_codex_native_session_id(
         path,
         &opened,
         observation.len,
     ) {
-        Ok(native_session_id) => native_session_id,
+        Ok(Some(native_session_id)) => Some(native_session_id),
+        Ok(None) => {
+            if !crate::provider::codex::catalog::is_codex_compressed_session_rollout_path(path)
+                && crate::provider::codex::catalog::codex_raw_jsonl_has_complete_first_record(
+                    &opened,
+                    observation.len,
+                )?
+            {
+                codex_uncompressed_native_session_id_path_hint(path)
+            } else {
+                None
+            }
+        }
         // Opening discovery already binds malformed ownership as a
-        // rejected leaf. A terminal hint must abstain for that same path
-        // rather than promote one quarantined file into a route failure.
+        // rejected leaf; for a newly appearing mid-write `.jsonl.zst`, return
+        // `None` so staged deletions fail closed instead of dropping a
+        // resurrected session.
         Err(CaptureError::InvalidPayload(_)) => None,
         Err(error) => return Err(error.into()),
     };
-    opened.revalidate_leaf()?;
-    Ok(native_session_id.or_else(|| codex_uncompressed_native_session_id_path_hint(path)))
+    opened.revalidate_same_object()?;
+    Ok(native_session_id)
 }
 
 fn normalized_session_roots(session_roots: &[PathBuf]) -> CodexSourceBackedResultV0<Vec<PathBuf>> {
@@ -588,8 +640,17 @@ fn sort_bound_sources(sources: &mut [(CodexCatalogSource, SourceKey, String)]) {
 
 fn coalesce_codex_session_representations(
     sources: &mut Vec<(CodexCatalogSource, SourceKey, String)>,
-) {
-    sources.dedup_by(|right, left| left.1.exact_descriptor_eq(&right.1));
+) -> BTreeSet<PathBuf> {
+    let mut coalesced = BTreeSet::new();
+    sources.dedup_by(|right, left| {
+        if left.1.exact_descriptor_eq(&right.1) {
+            coalesced.insert(right.0.source_path.clone());
+            true
+        } else {
+            false
+        }
+    });
+    coalesced
 }
 
 fn codex_representation_rank(source: &CodexCatalogSource) -> u8 {

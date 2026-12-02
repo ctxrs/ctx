@@ -121,7 +121,7 @@ where
                 path: root,
                 parent: None,
             }) {
-                file.revalidate().map_err(E::from)?;
+                revalidate_tree_file(&file, frozen).map_err(E::from)?;
                 return Ok(0);
             }
             let file = BoundedTreeSourceFile {
@@ -193,6 +193,17 @@ where
         });
         let opened = match directory.open_child(&name) {
             Ok(opened) => opened,
+            // Under frozen opening snapshots, an unselected transient file
+            // (such as a `.tmp` or lock file) that disappears between
+            // enumeration and open does not invalidate healthy peers. A
+            // disappearing selected candidate maps to `SourceChanged` so the
+            // route fails closed and retries cleanly.
+            Err(error) if frozen && is_not_found_error(&error) => {
+                if is_selected {
+                    return Err(SourceIoError::SourceChangedDuringCapture.into());
+                }
+                return Ok(());
+            }
             Err(error) if is_selected => {
                 selected_file_error(&child_path, error.into())?;
                 return Ok(());
@@ -255,22 +266,45 @@ where
     // `ReadDir` order is not portable. Keep small directories in memory, then
     // spill only native filenames into fixed runs so wide fanout stays bounded
     // without changing the byte-stable provider visitation order.
-    traversal_stats(|stats| stats.directory_read_passes += 1);
-    let mut names = BoundedTreeNames::new(native_bounded_tree_run_order());
-    let mut collect = |name| -> std::result::Result<(), E> {
-        traversal_stats(|stats| stats.directory_entries_read += 1);
-        names
-            .push(name)
-            .map_err(|error| E::from(SourceIoError::Io(error)))?;
-        Ok(())
-    };
-    if frozen {
-        directory
-            .visit_entries_snapshot(PROVIDER_JSONL_INVENTORY_MAX_METADATA_ENTRIES, &mut collect)?;
+    let names = if frozen {
+        directory.visit_entries_snapshot_with_retry(
+            PROVIDER_JSONL_INVENTORY_MAX_METADATA_ENTRIES,
+            || {
+                traversal_stats(|stats| stats.directory_read_passes += 1);
+                BoundedTreeNames::new(native_bounded_tree_run_order())
+            },
+            |names, name| -> std::result::Result<(), E> {
+                traversal_stats(|stats| stats.directory_entries_read += 1);
+                names
+                    .push(name)
+                    .map_err(|error| E::from(SourceIoError::Io(error)))?;
+                Ok(())
+            },
+        )?
     } else {
-        directory.visit_entries(PROVIDER_JSONL_INVENTORY_MAX_METADATA_ENTRIES, &mut collect)?;
-    }
+        traversal_stats(|stats| stats.directory_read_passes += 1);
+        let mut names = BoundedTreeNames::new(native_bounded_tree_run_order());
+        directory.visit_entries(
+            PROVIDER_JSONL_INVENTORY_MAX_METADATA_ENTRIES,
+            |name| -> std::result::Result<(), E> {
+                traversal_stats(|stats| stats.directory_entries_read += 1);
+                names
+                    .push(name)
+                    .map_err(|error| E::from(SourceIoError::Io(error)))?;
+                Ok(())
+            },
+        )?;
+        names
+    };
     names.visit(visit)
+}
+
+fn is_not_found_error(error: &SourceIoError) -> bool {
+    matches!(
+        error,
+        SourceIoError::Io(source) | SourceIoError::SystemIo { source, .. }
+            if source.kind() == io::ErrorKind::NotFound
+    )
 }
 
 fn revalidate_tree_file(file: &OpenedProviderSourceFile, frozen: bool) -> crate::Result<()> {

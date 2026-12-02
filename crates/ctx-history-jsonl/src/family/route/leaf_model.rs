@@ -171,6 +171,49 @@ impl<E: JsonlFamilyError> JsonlFamilyLeaf<E> {
         })
     }
 
+    /// Like `observe_after_identity_probe`, but freezes the admitted opening
+    /// observation for bounded prefix scanning so concurrent append-only growth
+    /// defers its suffix to the next refresh instead of failing capture.
+    pub fn observe_frozen_after_identity_probe(
+        source: SourceKey,
+        source_path: PathBuf,
+        authority: Arc<ProviderSourceRoot<E>>,
+        authority_path: PathBuf,
+        binding: TypedKey,
+        mut identity_probe: JsonlProbe,
+        identity_probe_rejected_records: u64,
+    ) -> JsonlResult<Self, E> {
+        let opened = authority.open_file(&authority_path)?;
+        let observation = observe_opened_file_allow_append(&source_path, &opened)?;
+        if observation != identity_probe.observation {
+            revalidate_frozen_prefix(
+                &source_path,
+                &opened,
+                &identity_probe.observation,
+                identity_probe.complete_prefix_end,
+                super::super::prefix_digest(&identity_probe.prefix_hasher),
+                identity_probe.mutable_first_record,
+            )?;
+            identity_probe.observation = observation.clone();
+        }
+        drop(opened);
+        Ok(Self {
+            source,
+            source_path,
+            authority_path,
+            authority,
+            observation,
+            logical_eof: None,
+            binding,
+            terminal_dependencies: JsonlFamilyLeafTerminalDependencies::default(),
+            identity_probe: Some(identity_probe),
+            replayed_identity_probe: None,
+            identity_probe_rejected_records,
+            whole_record: false,
+            freeze_observation_at_scan: true,
+        })
+    }
+
     /// Authenticates the identity prefix while replaying it through ordinary
     /// projection. This preserves metadata-only header records and their
     /// physical/rejection accounting without discarding admission authority.
@@ -241,6 +284,10 @@ impl<E: JsonlFamilyError> JsonlFamilyLeaf<E> {
 
     pub fn observation(&self) -> &JsonlFileObservation {
         &self.observation
+    }
+
+    pub fn identity_probe(&self) -> Option<&JsonlProbe> {
+        self.identity_probe.as_ref()
     }
 
     /// Sets a provider-authoritative committed boundary while retaining the

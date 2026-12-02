@@ -157,6 +157,34 @@ pub fn observe_opened_ordinary_file_v2(
     })
 }
 
+/// Observes an already-opened ordinary file for append-only frozen-prefix
+/// admission without failing when the file grows concurrently during the call.
+///
+/// When strong platform identity is available, a single `fstat` snapshot binds
+/// the ordinary object and its opening length; callers separately authenticate
+/// the frozen prefix bytes and re-check same-object route binding. When only
+/// the portable content-fingerprint fallback is available, this falls back to
+/// exact fencing.
+pub fn observe_opened_ordinary_file_v2_allow_append(
+    path: &Path,
+    file: &File,
+) -> Result<OrdinaryFileObservationV2> {
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(crate::SourceIoError::SourceChangedDuringCapture);
+    }
+    let platform = retained_ordinary_file_v2_identity(path, file, &metadata)?;
+    if let Some((stable_token, change_token)) = platform {
+        return Ok(OrdinaryFileObservationV2 {
+            len: metadata.len(),
+            modified_at: metadata.modified().unwrap_or(UNIX_EPOCH),
+            stable_token: Some(stable_token),
+            change_token: combine_ordinary_file_v2_token(Some(change_token), None),
+        });
+    }
+    observe_opened_ordinary_file_v2(path, file)
+}
+
 /// SHA-256 of exactly `len` bytes from the start of an already-opened file.
 pub fn opened_file_prefix_sha256(file: &File, len: u64) -> Result<[u8; 32]> {
     let mut hasher = Sha256::new();
@@ -244,6 +272,17 @@ pub fn observe_ordinary_file(path: impl AsRef<Path>) -> Result<OrdinaryFileObser
     observe_ordinary_file_inner(path.as_ref(), || {})
 }
 
+/// Observes an ordinary provider file while permitting append-only growth on
+/// the same underlying object. Used for non-authoritative telemetry/progress
+/// accounting where live writers may grow files concurrently.
+pub fn observe_ordinary_file_allow_append(
+    path: impl AsRef<Path>,
+) -> Result<OrdinaryFileObservation> {
+    let path = path.as_ref();
+    let opened = open_provider_source_file(path)?;
+    observe_opened_ordinary_file_allow_append(path, &opened)
+}
+
 fn observe_ordinary_file_inner(
     path: &Path,
     before_open: impl FnOnce(),
@@ -259,6 +298,20 @@ pub fn observe_opened_ordinary_file(
 ) -> Result<OrdinaryFileObservation> {
     let token = opened.ordinary_file_token();
     opened.revalidate_leaf()?;
+
+    Ok(OrdinaryFileObservation {
+        len: opened.len(),
+        modified_at: opened.modified().unwrap_or(UNIX_EPOCH),
+        token,
+    })
+}
+
+pub fn observe_opened_ordinary_file_allow_append(
+    _path: &Path,
+    opened: &OpenedProviderSourceFile,
+) -> Result<OrdinaryFileObservation> {
+    let token = opened.ordinary_file_token();
+    opened.revalidate_same_object_leaf()?;
 
     Ok(OrdinaryFileObservation {
         len: opened.len(),

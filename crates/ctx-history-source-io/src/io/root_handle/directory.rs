@@ -1,10 +1,25 @@
 use super::*;
 
+const MAX_ENTRIES_SNAPSHOT_ATTEMPTS: usize = 32;
+
 #[allow(
     dead_code,
     reason = "provider adapters migrate to this shared authority API in follow-up slices"
 )]
 impl ProviderSourceDirectory {
+    fn current_stamp(&self) -> Result<platform::ObjectStamp> {
+        let metadata = provider_source_io_result(
+            self.display_path(),
+            "provider source retained-directory metadata query",
+            self.directory.metadata(),
+        )?;
+        provider_source_io_result(
+            self.display_path(),
+            "provider source retained-directory identity query",
+            platform::object_stamp(&self.directory, &metadata),
+        )
+    }
+
     /// Reads one bounded name snapshot. Later independent additions may be
     /// deferred by inventory owners, but mutation during enumeration is fatal.
     pub fn visit_entries_snapshot<E>(
@@ -16,32 +31,54 @@ impl ProviderSourceDirectory {
         E: From<SourceIoError>,
     {
         self.revalidate_same_object().map_err(E::from)?;
-        let stamp = || -> Result<_> {
-            let metadata = provider_source_io_result(
-                self.display_path(),
-                "provider source retained-directory metadata query",
-                self.directory.metadata(),
-            )?;
-            provider_source_io_result(
-                self.display_path(),
-                "provider source retained-directory identity query",
-                platform::object_stamp(&self.directory, &metadata),
-            )
-        };
-        let before = stamp().map_err(E::from)?;
+        let before = self.current_stamp().map_err(E::from)?;
         self.visit_entries(maximum_entries, visit)?;
-        if before != stamp().map_err(E::from)? {
+        if before != self.current_stamp().map_err(E::from)? {
             return Err(E::from(changed_path(self.display_path())));
         }
         self.revalidate_same_object().map_err(E::from)
     }
 
+    /// Reads one bounded name snapshot with bounded retries when sibling
+    /// creation or rename churn perturbs directory metadata during `getdents`.
+    /// Each retry rebuilds `state` from scratch via `reset`.
+    pub(crate) fn visit_entries_snapshot_with_retry<T, E>(
+        &self,
+        maximum_entries: usize,
+        mut reset: impl FnMut() -> T,
+        mut visit: impl FnMut(&mut T, OsString) -> std::result::Result<(), E>,
+    ) -> std::result::Result<T, E>
+    where
+        E: From<SourceIoError>,
+    {
+        for attempt in 0..MAX_ENTRIES_SNAPSHOT_ATTEMPTS {
+            self.revalidate_same_object().map_err(E::from)?;
+            let before = self.current_stamp().map_err(E::from)?;
+            let mut state = reset();
+            self.visit_entries(maximum_entries, |name| visit(&mut state, name))?;
+            let after = self.current_stamp().map_err(E::from)?;
+            self.revalidate_same_object().map_err(E::from)?;
+            if before == after {
+                return Ok(state);
+            }
+            if attempt + 1 < MAX_ENTRIES_SNAPSHOT_ATTEMPTS {
+                if attempt < 4 {
+                    std::thread::yield_now();
+                } else {
+                    let micros = 250_u64 << (attempt - 4).min(4);
+                    std::thread::sleep(std::time::Duration::from_micros(micros));
+                }
+            }
+        }
+        Err(E::from(changed_path(self.display_path())))
+    }
+
     pub fn entries_snapshot(&self, maximum_entries: usize) -> Result<Vec<OsString>> {
-        let mut entries = Vec::new();
-        self.visit_entries_snapshot(maximum_entries, |name| {
-            entries.push(name);
-            Ok::<_, SourceIoError>(())
-        })?;
+        let mut entries =
+            self.visit_entries_snapshot_with_retry(maximum_entries, Vec::new, |entries, name| {
+                entries.push(name);
+                Ok::<_, SourceIoError>(())
+            })?;
         entries.sort();
         Ok(entries)
     }
@@ -50,17 +87,11 @@ impl ProviderSourceDirectory {
     /// admitted object without treating child additions as replacement.
     pub fn revalidate_same_object(&self) -> Result<()> {
         self.root.revalidate_same_object()?;
-        let metadata = provider_source_io_result(
-            self.display_path(),
-            "provider source retained-directory metadata query",
-            self.directory.metadata(),
-        )?;
-        let current = provider_source_io_result(
-            self.display_path(),
-            "provider source retained-directory identity query",
-            platform::object_stamp(&self.directory, &metadata),
-        )?;
-        let reopened = self.root.open_directory(&self.relative_path)?;
+        let current = self.current_stamp()?;
+        let reopened = self
+            .root
+            .open_directory(&self.relative_path)
+            .map_err(|error| map_changed_source_io_error(self.display_path(), error))?;
         if !platform::same_object(&current, &self.opened)
             || !platform::same_object(&reopened.opened, &self.opened)
         {

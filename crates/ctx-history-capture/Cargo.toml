@@ -22,4 +22,11 @@ ctx-history-source-io = { path = "../ctx-history-source-io" }
 ctx-history-source-discovery = { path = "../ctx-history-source-discovery" }
 
 [dev-dependencies]
+ctx-history-capture-composition = { path = "../ctx-history-capture-composition", features = ["test-support"] }
+ctx-history-index = { path = "../ctx-history-index" }
+ctx-history-provider-codex = { path = "../ctx-history-provider-codex", features = ["test-support"] }
+ctx-history-provider-runtime = { path = "../ctx-history-provider-runtime", features = ["test-support"] }
+ctx-history-source-io = { path = "../ctx-history-source-io", features = ["test-support"] }
+serde_json.workspace = true
 tempfile.workspace = true
+zstd.workspace = true

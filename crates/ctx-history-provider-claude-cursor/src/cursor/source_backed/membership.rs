@@ -39,6 +39,7 @@ pub(super) fn observe(
         .collect::<Vec<_>>();
     for path in unbound {
         let Some(native_id) = native_session_id(&path) else {
+            membership.ignore_non_candidate_route(&path);
             continue;
         };
         let source = source_key_scoped(native_id, scope)?;

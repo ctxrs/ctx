@@ -1525,11 +1525,15 @@ dependencies = [
  "ctx-history-capture-composition",
  "ctx-history-capture-model",
  "ctx-history-core",
+ "ctx-history-index",
  "ctx-history-provider-claude-cursor",
+ "ctx-history-provider-codex",
  "ctx-history-provider-runtime",
  "ctx-history-source-discovery",
  "ctx-history-source-io",
+ "serde_json",
  "tempfile",
+ "zstd",
 ]
 
 [[package]]

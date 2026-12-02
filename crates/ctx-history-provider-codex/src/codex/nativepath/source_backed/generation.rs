@@ -81,6 +81,7 @@ pub(super) struct CodexPreparedRouteV0 {
     pub(super) missing: bool,
     pub(super) sources: Vec<CodexSessionPlanV0>,
     pub(super) rejected_leaves: Vec<super::catalog::CodexRejectedCatalogLeafV0>,
+    pub(super) coalesced_paths: std::collections::BTreeSet<PathBuf>,
 }
 
 struct CodexPreparedGenerationV0 {
@@ -226,7 +227,9 @@ impl CodexGenerationNormalizationCoordinatorV0 {
         let mut physical_owners = HashMap::<(PathBuf, String), usize>::new();
         let mut descriptor_bindings = HashMap::<[u8; 32], (SourceKey, String)>::new();
         for (participant_id, participant) in participants {
-            let (missing, discovered, rejected_leaves) = match &participant.authority {
+            let (missing, discovered, rejected_leaves, mut coalesced_paths) = match &participant
+                .authority
+            {
                 CodexGenerationParticipantAuthorityV0::SessionTree {
                     roots,
                     source_root_lineage,
@@ -244,7 +247,12 @@ impl CodexGenerationNormalizationCoordinatorV0 {
                     for rejected in &mut inventory.rejected_leaves {
                         rejected.source_root_lineage = *source_root_lineage;
                     }
-                    (false, inventory.sources, inventory.rejected_leaves)
+                    (
+                        false,
+                        inventory.sources,
+                        inventory.rejected_leaves,
+                        inventory.coalesced_paths,
+                    )
                 }
                 CodexGenerationParticipantAuthorityV0::ExplicitSession { input } => {
                     let mut plan = observe_codex_explicit_session_source_backed_v0(input)?;
@@ -262,7 +270,12 @@ impl CodexGenerationNormalizationCoordinatorV0 {
                             )?;
                         }
                     }
-                    (plan.is_none(), plan.into_iter().collect(), Vec::new())
+                    (
+                        plan.is_none(),
+                        plan.into_iter().collect(),
+                        Vec::new(),
+                        std::collections::BTreeSet::new(),
+                    )
                 }
             };
 
@@ -287,6 +300,7 @@ impl CodexGenerationNormalizationCoordinatorV0 {
                 // still refer to one physical source and must not duplicate
                 // records in the generation.
                 if physical_owners.contains_key(&physical) {
+                    coalesced_paths.insert(plan.0.source_path.clone());
                     continue;
                 }
 
@@ -297,6 +311,7 @@ impl CodexGenerationNormalizationCoordinatorV0 {
                 // distinct descriptor and remains independent.
                 if let Some(existing_owner) = established_owners.get(&descriptor).copied() {
                     physical_owners.insert(physical, existing_owner);
+                    coalesced_paths.insert(plan.0.source_path.clone());
                     continue;
                 }
                 established_owners.insert(descriptor, participant_id);
@@ -314,6 +329,7 @@ impl CodexGenerationNormalizationCoordinatorV0 {
                     missing,
                     sources,
                     rejected_leaves,
+                    coalesced_paths,
                 },
             );
         }

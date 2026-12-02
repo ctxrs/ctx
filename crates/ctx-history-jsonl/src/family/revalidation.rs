@@ -258,6 +258,19 @@ pub fn observe_opened_file<E: JsonlFamilyError>(
     Ok(observation)
 }
 
+/// Observes the opening metadata for a retained append-only file while
+/// requiring its named route to keep identifying the same ordinary object.
+/// Unlike `observe_opened_file`, concurrent append growth and sibling root
+/// additions are admitted; callers still authenticate the frozen prefix bytes.
+pub fn observe_opened_file_frozen_opening<E: JsonlFamilyError>(
+    source_path: &Path,
+    opened: &OpenedProviderSourceFile<E>,
+) -> JsonlResult<JsonlFileObservation, E> {
+    let observation = observe_metadata::<E>(source_path, opened.file(), opened.metadata())?;
+    opened.revalidate_same_object()?;
+    Ok(observation)
+}
+
 /// Observes current metadata for a retained append-only file while requiring
 /// its named route to keep identifying the same ordinary object. Callers must
 /// separately prove the exact bytes in their frozen publication prefix.
@@ -287,6 +300,25 @@ pub fn observe_opened_file_leaf<E: JsonlFamilyError>(
     observation_tests::after_observation();
     opened.revalidate_leaf_with_same_object_root()?;
     Ok(observation)
+}
+
+/// Hashes `length` bytes from the start of an already-opened ordinary file,
+/// applying optional mutable-first-record canonical masking.
+pub fn opened_file_frozen_prefix_sha256<E: JsonlFamilyError>(
+    source_path: &Path,
+    opened: &OpenedProviderSourceFile<E>,
+    length: u64,
+    mutable_first_record: Option<JsonlMutableFirstRecord>,
+) -> JsonlResult<[u8; 32], E> {
+    let mut reopened = opened.reopen_same_object()?;
+    let hasher = hash_prefix::<E, Sha256>(
+        source_path,
+        &mut reopened,
+        length,
+        Sha256::default(),
+        mutable_first_record,
+    )?;
+    Ok(hasher.finish_digest())
 }
 
 pub fn revalidate_frozen_prefix<E: JsonlFamilyError>(

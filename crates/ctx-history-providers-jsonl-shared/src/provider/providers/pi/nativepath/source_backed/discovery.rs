@@ -4,12 +4,13 @@ use super::*;
 use crate::provider::source_backed::family::jsonl::JsonlFamilyTerminalProof;
 use ctx_history_capture_runtime::{SourceBackedRouteError, SourceBackedRouteErrorKind};
 use ctx_history_jsonl::{
-    observe_opened_file_allow_append, probe_records_until_with_mutable_first_record,
-    JsonlFamilyError, JsonlFamilyPendingLeaf, JsonlFamilyRejectedLeaf, JsonlProbeOutcome,
+    observe_opened_file_allow_append, opened_file_frozen_prefix_sha256,
+    probe_records_until_with_mutable_first_record, JsonlFamilyError, JsonlFamilyPendingLeaf,
+    JsonlFamilyRejectedLeaf, JsonlProbeOutcome,
 };
-use ctx_history_source_io::visit_bounded_tree_files_isolating_selected;
+use ctx_history_source_io::visit_bounded_tree_files_frozen;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     fs,
     io::{self, Read},
 };
@@ -46,7 +47,7 @@ pub(super) fn discover<R>(
     let authority = Arc::new(ProviderSourceRoot::open(&authority_path)?);
     let mut paths = BTreeSet::new();
     let mut rejected = Vec::new();
-    visit_bounded_tree_files_isolating_selected(
+    visit_bounded_tree_files_frozen(
         root,
         &mut |candidate| {
             let path = candidate.path();
@@ -171,16 +172,54 @@ pub(super) fn discover<R>(
                         (binding, source, binding_key, probe)
                     }
                     JsonlProbeOutcome::Incomplete => {
-                        // This can follow complete OMP title records. Keep
-                        // the shared pending/retention lifecycle, rather
-                        // than diagnosing a still-written header as invalid.
-                        pending.push(JsonlFamilyPendingLeaf::bind_observed(
+                        // This can follow a complete 256-byte OMP title slot.
+                        // Mask the mutable title slot in the frozen prefix
+                        // hash and propagate it onto the pending proof so a
+                        // concurrent title update does not fail `SourceChanged`.
+                        let after = observe_opened_file_allow_append(&path, &opened)?;
+                        if !observation.admits_frozen_prefix_in(&after) {
+                            return Err(CaptureError::SourceChangedDuringCapture);
+                        }
+                        let mutable_first_record =
+                            if observation.length() >= JsonlMutableFirstRecord::WIRE_BYTES as u64 {
+                                let prefix = opened.read_exact_range_allow_append(
+                                    0,
+                                    JsonlMutableFirstRecord::WIRE_BYTES,
+                                    JsonlMutableFirstRecord::WIRE_BYTES,
+                                )?;
+                                let wire: [u8; JsonlMutableFirstRecord::WIRE_BYTES] =
+                                    prefix.try_into().map_err(|_| {
+                                        CaptureError::SystemInvariant(
+                                            "OMP title slot wire length mismatch",
+                                        )
+                                    })?;
+                                is_omp_title_slot_wire(&wire)
+                                    .then_some(JsonlMutableFirstRecord::OmpTitleSlotV1)
+                            } else {
+                                None
+                            };
+                        let frozen_prefix_sha256 = opened_file_frozen_prefix_sha256(
+                            &path,
+                            &opened,
+                            observation.length(),
+                            mutable_first_record,
+                        )?;
+                        let after_hash = observe_opened_file_allow_append(&path, &opened)?;
+                        if !observation.admits_frozen_prefix_in(&after_hash) {
+                            return Err(CaptureError::SourceChangedDuringCapture);
+                        }
+                        let mut pending_leaf = JsonlFamilyPendingLeaf::bind_observed(
                             path,
                             relative_path,
                             observation,
                             TypedKey::utf8("pi-incomplete-session-header").map_err(contract)?,
                             None,
-                        ));
+                        )
+                        .with_frozen_prefix_sha256(frozen_prefix_sha256);
+                        if let Some(policy) = mutable_first_record {
+                            pending_leaf = pending_leaf.with_mutable_first_record(policy);
+                        }
+                        pending.push(pending_leaf);
                         continue;
                     }
                     JsonlProbeOutcome::Missing => {
@@ -197,7 +236,7 @@ pub(super) fn discover<R>(
                 let leading_rejections =
                     pi_leading_rejection_drafts(&source, &path, leading_rejection_details)?;
                 CachedBinding {
-                    observation,
+                    observation: identity_probe.observation().clone(),
                     source,
                     binding,
                     binding_key,
@@ -266,7 +305,7 @@ pub(super) fn discover<R>(
                 continue;
             }
         }
-        let leaf = JsonlFamilyLeaf::observe_after_identity_probe(
+        let leaf = JsonlFamilyLeaf::observe_frozen_after_identity_probe(
             cached.source.clone(),
             path.clone(),
             Arc::clone(&authority),
@@ -275,8 +314,15 @@ pub(super) fn discover<R>(
             cached.identity_probe.clone(),
             cached.binding.leading_rejected_records,
         );
+        let mut cached = cached;
         match leaf {
-            Ok(leaf) => leaves.push(leaf),
+            Ok(leaf) => {
+                cached.observation = leaf.observation().clone();
+                if let Some(probe) = leaf.identity_probe() {
+                    cached.identity_probe = probe.clone();
+                }
+                leaves.push(leaf);
+            }
             Err(error) => {
                 rejected.push(reject_unreadable_file(
                     &authority,
@@ -493,6 +539,17 @@ fn is_omp_title_slot_wire(bytes: &[u8; JsonlMutableFirstRecord::WIRE_BYTES]) -> 
         && JsonlMutableFirstRecord::OmpTitleSlotV1.validates_record(record)
 }
 
+/// Resolves directory symlinks above a refused or unreadable leaf without
+/// following the leaf entry itself, keeping paths aligned with
+/// `authority.named_path()` when `root` crosses a directory symlink.
+fn canonicalize_parent_preserving_leaf(path: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    match (absolute.parent(), absolute.file_name()) {
+        (Some(parent), Some(file_name)) => Ok(fs::canonicalize(parent)?.join(file_name)),
+        _ => Ok(absolute),
+    }
+}
+
 fn reject_unreadable_file(
     authority: &ProviderSourceRoot,
     path: &Path,
@@ -514,7 +571,7 @@ fn reject_unreadable_file(
         return Err(error);
     }
     // Do not canonicalize a refused symlink or traverse its target.
-    let path = std::path::absolute(path)?;
+    let path = canonicalize_parent_preserving_leaf(path)?;
     let relative_path = relative_to_authority(authority, &path)?;
     rejected_file(
         path,
@@ -552,7 +609,8 @@ fn rejected_file(
     Ok(leaf.with_logical_source_error(source, failure))
 }
 
-pub(super) fn observe_terminal_membership(
+pub(super) fn observe_terminal_membership<R>(
+    adapter: &PiJsonlAdapter<R>,
     root: &Path,
     opening: &JsonlFamilyInventory,
 ) -> Result<JsonlFamilyMembershipObservation<CaptureError>> {
@@ -564,7 +622,7 @@ pub(super) fn observe_terminal_membership(
     }
     let mut selected = BTreeSet::new();
     let mut isolated = Vec::new();
-    visit_bounded_tree_files_isolating_selected(
+    visit_bounded_tree_files_frozen(
         root,
         &mut |candidate| {
             let path = candidate.path();
@@ -584,12 +642,100 @@ pub(super) fn observe_terminal_membership(
             if fs::symlink_metadata(path)?.is_dir() {
                 return Err(error);
             }
-            isolated.push(std::path::absolute(path)?);
+            isolated.push(canonicalize_parent_preserving_leaf(path)?);
             Ok(())
         },
     )?;
     selected.extend(isolated);
-    JsonlFamilyMembershipObservation::observe_selected_paths(opening, selected)
+    let mut membership =
+        JsonlFamilyMembershipObservation::observe_selected_paths(opening, selected)?;
+    let pending_paths = opening
+        .pending_leaves()
+        .map(|leaf| leaf.source_path().to_path_buf())
+        .collect::<BTreeSet<_>>();
+    for path in &pending_paths {
+        membership.clear_provisional_source_hint(path);
+    }
+    let mut claimed = opening
+        .members()
+        .iter()
+        .filter(|member| !pending_paths.contains(member.source_path()))
+        .filter_map(|member| member.source())
+        .map(SourceKey::exact_descriptor_digest)
+        .collect::<HashSet<_>>();
+    let skip_paths = opening
+        .quarantined_leaves()
+        .map(|leaf| leaf.source_path().to_path_buf())
+        .chain(
+            opening
+                .exact_dependencies()
+                .iter()
+                .map(|proof| match proof {
+                    JsonlFamilyTerminalProof::AppendOnlySameObjectV1 { source_path, .. }
+                    | JsonlFamilyTerminalProof::FrozenPrefix { source_path, .. }
+                    | JsonlFamilyTerminalProof::ExactFile { source_path, .. } => {
+                        source_path.clone()
+                    }
+                })
+                .filter(|path| !pending_paths.contains(path)),
+        )
+        .collect::<BTreeSet<_>>();
+    let candidates = membership
+        .unbound_routes()
+        .filter(|(path, _, _)| !skip_paths.contains(*path))
+        .map(|(path, authority, authority_path)| {
+            (path.to_path_buf(), authority, authority_path.to_path_buf())
+        })
+        .collect::<Vec<_>>();
+    for (path, authority, authority_path) in candidates {
+        let opened = match authority.open_file(&authority_path) {
+            Ok(file) => Arc::new(file),
+            Err(error) if error.is_not_found() => {
+                return Err(CaptureError::SourceChangedDuringCapture);
+            }
+            Err(error)
+                if error.is_ignorable_membership_entry()
+                    || error.is_source_unavailable()
+                    || matches!(&error, CaptureError::Io(source) if source.kind() == io::ErrorKind::PermissionDenied) =>
+            {
+                if pending_paths.contains(&path) {
+                    membership.mark_unidentified_route(&path);
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let probed = probe_records_until_with_mutable_first_record(
+            &path,
+            &opened,
+            MAX_HEADER_PROBE_RECORDS,
+            Some(JsonlMutableFirstRecord::OmpTitleSlotV1),
+            |record| {
+                let Some(binding) = parse_header_binding(record, adapter.source_anchor_scope)?
+                else {
+                    return Ok(None);
+                };
+                source_key_scoped(&binding.native_session_id, adapter.source_anchor_scope).map(Some)
+            },
+        );
+        match probed {
+            Ok(JsonlProbeOutcome::Matched(source, _)) => {
+                if claimed.contains(&source.exact_descriptor_digest()) {
+                    return Err(CaptureError::SourceChangedDuringCapture);
+                }
+                claimed.insert(source.exact_descriptor_digest());
+                membership.bind_source_hint(path, source);
+            }
+            Ok(JsonlProbeOutcome::Incomplete | JsonlProbeOutcome::Missing)
+            | Err(CaptureError::InvalidPayload(_)) => {
+                if pending_paths.contains(&path) {
+                    membership.mark_unidentified_route(&path);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(membership)
 }
 
 fn is_omp_edit_journal(root: &Path, path: &Path) -> bool {

@@ -974,5 +974,182 @@ fn direct_append_completed_tail_retains_terminal_nul_framing() {
     );
     assert_eq!(prefix_reads.bytes(), 0);
 }
+
+fn overwrite_in_place_same_length_with_bumped_mtime(path: &Path, bytes: &[u8]) {
+    let before = fs::metadata(path).unwrap().modified().unwrap();
+    let mut file = OpenOptions::new().write(true).open(path).unwrap();
+    file.write_all(bytes).unwrap();
+    file.flush().unwrap();
+    file.set_modified(before + std::time::Duration::from_secs(2))
+        .unwrap();
+}
+
+#[test]
+fn frozen_unchanged_reader_rejects_in_place_same_length_overwrite_and_accepts_live_append_on_finish(
+) {
+    // Bug 1a (unfinished tail, bind_admitted_eof == false): same-length overwrite with bumped mtime
+    // must fail closed instead of taking unauthenticated Unchanged skip_scan.
+    {
+        let temp = crate::test_support_paths::tempdir().unwrap();
+        let source_path = temp.path().join("unfinished.jsonl");
+        let original = b"{\"message\":\"first\"}\n{\"message\":\"partial";
+        let altered = b"{\"message\":\"first\"}\n{\"message\":\"ALTERED";
+        assert_eq!(original.len(), altered.len());
+        fs::write(&source_path, original).unwrap();
+
+        let identity = semantic_identity(&source_path, "frozen-overwrite-unfinished-v1");
+        let cold_file = Arc::new(open_provider_source_file(&source_path).unwrap());
+        let mut cold = JsonlReader::open(identity.clone(), cold_file, None, None).unwrap();
+        assert_eq!(drain(&mut cold).unwrap().len(), 1);
+        let checkpoint = cold.outcome().unwrap().checkpoint().clone();
+        let frozen = checkpoint.source_observation().clone();
+        assert!(checkpoint.complete_prefix_end() < checkpoint.admitted_length());
+        let without_eof = JsonlCheckpoint::new(
+            identity.clone(),
+            frozen.clone(),
+            checkpoint.complete_prefix_end(),
+            *checkpoint.complete_prefix_sha256(),
+            checkpoint.next_physical_ordinal(),
+            checkpoint.terminal(),
+        );
+        assert!(without_eof.admitted_eof_sha256().is_none());
+
+        overwrite_in_place_same_length_with_bumped_mtime(&source_path, altered);
+        for candidate in [&checkpoint, &without_eof] {
+            let opened = Arc::new(open_provider_source_file(&source_path).unwrap());
+            let err = match JsonlReader::<CaptureError>::open_with_framing(
+                identity.clone(),
+                opened,
+                Some(candidate),
+                None,
+                JsonlReaderFramingOptions {
+                    physical_encoding: JsonlPhysicalEncoding::RawJsonl,
+                    record_framing: JsonlRecordFraming::ordinary(),
+                    whole_record: false,
+                    bind_admitted_eof: false,
+                    logical_eof: None,
+                    deferred_append_eof_sha256: None,
+                    frozen_observation: Some(&frozen),
+                    direct_append: false,
+                    route_resources: None,
+                },
+            ) {
+                Ok(_) => {
+                    panic!("in-place same-length overwrite of unfinished tail must fail closed")
+                }
+                Err(err) => err,
+            };
+            assert!(matches!(err, CaptureError::SourceChangedDuringCapture));
+        }
+    }
+
+    // Bug 1a (complete file): same-length overwrite of committed bytes with bumped mtime
+    // must fail closed via SHA-256 authentication.
+    {
+        let temp = crate::test_support_paths::tempdir().unwrap();
+        let source_path = temp.path().join("complete.jsonl");
+        let original = b"{\"message\":\"first\"}\n";
+        let altered = b"{\"message\":\"OTHER\"}\n";
+        assert_eq!(original.len(), altered.len());
+        fs::write(&source_path, original).unwrap();
+
+        let identity = semantic_identity(&source_path, "frozen-overwrite-complete-v1");
+        let cold_file = Arc::new(open_provider_source_file(&source_path).unwrap());
+        let mut cold = JsonlReader::open(identity.clone(), cold_file, None, None).unwrap();
+        assert_eq!(drain(&mut cold).unwrap().len(), 1);
+        let checkpoint = cold.outcome().unwrap().checkpoint().clone();
+        let frozen = checkpoint.source_observation().clone();
+
+        overwrite_in_place_same_length_with_bumped_mtime(&source_path, altered);
+        let opened = Arc::new(open_provider_source_file(&source_path).unwrap());
+        let err = match JsonlReader::<CaptureError>::open_with_framing(
+            identity,
+            opened,
+            Some(&checkpoint),
+            None,
+            JsonlReaderFramingOptions {
+                physical_encoding: JsonlPhysicalEncoding::RawJsonl,
+                record_framing: JsonlRecordFraming::ordinary(),
+                whole_record: false,
+                bind_admitted_eof: false,
+                logical_eof: None,
+                deferred_append_eof_sha256: None,
+                frozen_observation: Some(&frozen),
+                direct_append: false,
+                route_resources: None,
+            },
+        ) {
+            Ok(_) => panic!("in-place same-length overwrite of complete file must fail closed"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, CaptureError::SourceChangedDuringCapture));
+    }
+
+    // Bug 1b (skip_scan == true + live append / mtime-before-size race / in-place overwrite before finish):
+    for scenario in [
+        "live_append",
+        "mtime_race_intact",
+        "mtime_same_length_overwrite",
+    ] {
+        let temp = crate::test_support_paths::tempdir().unwrap();
+        let source_path = temp.path().join(format!("{scenario}.jsonl"));
+        let original = b"{\"message\":\"first\"}\n";
+        let altered = b"{\"message\":\"OTHER\"}\n";
+        fs::write(&source_path, original).unwrap();
+
+        let identity = semantic_identity(&source_path, "skip-scan-finish-v1");
+        let cold_file = Arc::new(open_provider_source_file(&source_path).unwrap());
+        let mut cold = JsonlReader::open(identity.clone(), cold_file, None, None).unwrap();
+        assert_eq!(drain(&mut cold).unwrap().len(), 1);
+        let checkpoint = cold.outcome().unwrap().checkpoint().clone();
+        let frozen = checkpoint.source_observation().clone();
+
+        let opened = Arc::new(open_provider_source_file(&source_path).unwrap());
+        let mut unchanged = JsonlReader::<CaptureError>::open_with_framing(
+            identity,
+            opened,
+            Some(&checkpoint),
+            None,
+            JsonlReaderFramingOptions {
+                physical_encoding: JsonlPhysicalEncoding::RawJsonl,
+                record_framing: JsonlRecordFraming::ordinary(),
+                whole_record: false,
+                bind_admitted_eof: false,
+                logical_eof: None,
+                deferred_append_eof_sha256: None,
+                frozen_observation: Some(&frozen),
+                direct_append: false,
+                route_resources: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(unchanged.source_change(), JsonlSourceChange::Unchanged);
+
+        match scenario {
+            "live_append" => {
+                OpenOptions::new()
+                    .append(true)
+                    .open(&source_path)
+                    .unwrap()
+                    .write_all(b"{\"message\":\"second\"}\n")
+                    .unwrap();
+                assert!(drain(&mut unchanged).unwrap().is_empty());
+                assert_eq!(unchanged.outcome().unwrap().checkpoint(), &checkpoint);
+            }
+            "mtime_race_intact" => {
+                overwrite_in_place_same_length_with_bumped_mtime(&source_path, original);
+                assert!(drain(&mut unchanged).unwrap().is_empty());
+                assert_eq!(unchanged.outcome().unwrap().checkpoint(), &checkpoint);
+            }
+            "mtime_same_length_overwrite" => {
+                overwrite_in_place_same_length_with_bumped_mtime(&source_path, altered);
+                let err = drain(&mut unchanged)
+                    .expect_err("in-place overwrite before skip_scan finish must fail closed");
+                assert!(matches!(err, CaptureError::SourceChangedDuringCapture));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
 #[path = "tests/mutable_first_record.rs"]
 mod mutable_first_record;

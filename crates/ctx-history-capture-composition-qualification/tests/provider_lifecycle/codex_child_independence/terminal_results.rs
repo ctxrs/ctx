@@ -489,16 +489,19 @@ fn inferred_codex_member_refresh_keeps_released_identity_and_stays_bounded() {
     assert!(cold.failed_routes.is_empty());
 
     append_event(&selected_path, message("inferred bounded appended"));
-    let exhaustive_inventory_runs = Rc::new(Cell::new(0));
-    let observed_runs = Rc::clone(&exhaustive_inventory_runs);
+    let exhaustive_inventory_runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_runs = std::sync::Arc::clone(&exhaustive_inventory_runs);
     ctx_history_provider_codex::codex::nativepath::source_backed::install_after_codex_metadata_inventory_hook(
-        move || observed_runs.set(observed_runs.get() + 1),
+        sessions.clone(),
+        move || {
+            observed_runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        },
     );
     let refreshed =
         incremental_refresh_member(&index_root, &registry, &cold, &sessions, selected_path);
     assert!(refreshed.failed_routes.is_empty());
     assert_eq!(
-        exhaustive_inventory_runs.get(),
+        exhaustive_inventory_runs.load(std::sync::atomic::Ordering::SeqCst),
         0,
         "a member workset should not fall back to whole-tree discovery"
     );
@@ -513,7 +516,10 @@ fn inferred_codex_member_refresh_keeps_released_identity_and_stays_bounded() {
     let exhaustive =
         refresh_source_backed_generation(&index_root, &registry, writer_options()).unwrap();
     assert!(exhaustive.failed_routes.is_empty());
-    assert_eq!(exhaustive_inventory_runs.get(), 1);
+    assert_eq!(
+        exhaustive_inventory_runs.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
 }
 
 #[test]
