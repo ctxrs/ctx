@@ -511,7 +511,7 @@ pub(super) fn source_path_kind(path: &Path) -> Result<SourcePathKind, SourcePath
         OpenedProviderSourcePath::File(_) => SourcePathKind::File,
         OpenedProviderSourcePath::Directory(_) => SourcePathKind::Directory,
     };
-    revalidate_opened_path(&opened).map_err(source_path_error)?;
+    revalidate_opened_path_same_object(&opened).map_err(source_path_error)?;
     Ok(kind)
 }
 
@@ -733,6 +733,15 @@ fn direct_entries_filtered(
         .collect::<Vec<_>>();
     sort_paths(&mut paths);
     Ok(paths)
+}
+
+fn revalidate_opened_path_same_object(
+    opened: &OpenedProviderSourcePath,
+) -> ctx_history_source_io::Result<()> {
+    match opened {
+        OpenedProviderSourcePath::File(file) => file.revalidate_same_object(),
+        OpenedProviderSourcePath::Directory(directory) => directory.revalidate_same_object(),
+    }
 }
 
 fn revalidate_opened_path(opened: &OpenedProviderSourcePath) -> ctx_history_source_io::Result<()> {

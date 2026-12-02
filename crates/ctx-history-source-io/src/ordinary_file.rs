@@ -272,6 +272,17 @@ pub fn observe_ordinary_file(path: impl AsRef<Path>) -> Result<OrdinaryFileObser
     observe_ordinary_file_inner(path.as_ref(), || {})
 }
 
+/// Observes an ordinary provider file while permitting append-only growth on
+/// the same underlying object. Used for non-authoritative telemetry/progress
+/// accounting where live writers may grow files concurrently.
+pub fn observe_ordinary_file_allow_append(
+    path: impl AsRef<Path>,
+) -> Result<OrdinaryFileObservation> {
+    let path = path.as_ref();
+    let opened = open_provider_source_file(path)?;
+    observe_opened_ordinary_file_allow_append(path, &opened)
+}
+
 fn observe_ordinary_file_inner(
     path: &Path,
     before_open: impl FnOnce(),
@@ -287,6 +298,20 @@ pub fn observe_opened_ordinary_file(
 ) -> Result<OrdinaryFileObservation> {
     let token = opened.ordinary_file_token();
     opened.revalidate_leaf()?;
+
+    Ok(OrdinaryFileObservation {
+        len: opened.len(),
+        modified_at: opened.modified().unwrap_or(UNIX_EPOCH),
+        token,
+    })
+}
+
+pub fn observe_opened_ordinary_file_allow_append(
+    _path: &Path,
+    opened: &OpenedProviderSourceFile,
+) -> Result<OrdinaryFileObservation> {
+    let token = opened.ordinary_file_token();
+    opened.revalidate_same_object_leaf()?;
 
     Ok(OrdinaryFileObservation {
         len: opened.len(),

@@ -4,10 +4,11 @@ use super::*;
 use crate::provider::source_backed::family::jsonl::JsonlFamilyTerminalProof;
 use ctx_history_capture_runtime::{SourceBackedRouteError, SourceBackedRouteErrorKind};
 use ctx_history_jsonl::{
-    observe_opened_file_allow_append, probe_records_until_with_mutable_first_record,
-    JsonlFamilyError, JsonlFamilyPendingLeaf, JsonlFamilyRejectedLeaf, JsonlProbeOutcome,
+    observe_opened_file_allow_append, opened_file_frozen_prefix_sha256,
+    probe_records_until_with_mutable_first_record, JsonlFamilyError, JsonlFamilyPendingLeaf,
+    JsonlFamilyRejectedLeaf, JsonlProbeOutcome,
 };
-use ctx_history_source_io::{opened_file_prefix_sha256, visit_bounded_tree_files_frozen};
+use ctx_history_source_io::visit_bounded_tree_files_frozen;
 use std::{
     collections::{BTreeSet, HashSet},
     fs,
@@ -171,29 +172,54 @@ pub(super) fn discover<R>(
                         (binding, source, binding_key, probe)
                     }
                     JsonlProbeOutcome::Incomplete => {
-                        // This can follow complete OMP title records. Freeze
-                        // the opening prefix bytes so the header can finish
-                        // mid-capture without failing healthy peer sessions.
+                        // This can follow a complete 256-byte OMP title slot.
+                        // Mask the mutable title slot in the frozen prefix
+                        // hash and propagate it onto the pending proof so a
+                        // concurrent title update does not fail `SourceChanged`.
                         let after = observe_opened_file_allow_append(&path, &opened)?;
                         if !observation.admits_frozen_prefix_in(&after) {
                             return Err(CaptureError::SourceChangedDuringCapture);
                         }
-                        let frozen_prefix_sha256 =
-                            opened_file_prefix_sha256(opened.file(), observation.length())?;
+                        let mutable_first_record =
+                            if observation.length() >= JsonlMutableFirstRecord::WIRE_BYTES as u64 {
+                                let prefix = opened.read_exact_range_allow_append(
+                                    0,
+                                    JsonlMutableFirstRecord::WIRE_BYTES,
+                                    JsonlMutableFirstRecord::WIRE_BYTES,
+                                )?;
+                                let wire: [u8; JsonlMutableFirstRecord::WIRE_BYTES] =
+                                    prefix.try_into().map_err(|_| {
+                                        CaptureError::SystemInvariant(
+                                            "OMP title slot wire length mismatch",
+                                        )
+                                    })?;
+                                is_omp_title_slot_wire(&wire)
+                                    .then_some(JsonlMutableFirstRecord::OmpTitleSlotV1)
+                            } else {
+                                None
+                            };
+                        let frozen_prefix_sha256 = opened_file_frozen_prefix_sha256(
+                            &path,
+                            &opened,
+                            observation.length(),
+                            mutable_first_record,
+                        )?;
                         let after_hash = observe_opened_file_allow_append(&path, &opened)?;
                         if !observation.admits_frozen_prefix_in(&after_hash) {
                             return Err(CaptureError::SourceChangedDuringCapture);
                         }
-                        pending.push(
-                            JsonlFamilyPendingLeaf::bind_observed(
-                                path,
-                                relative_path,
-                                observation,
-                                TypedKey::utf8("pi-incomplete-session-header").map_err(contract)?,
-                                None,
-                            )
-                            .with_frozen_prefix_sha256(frozen_prefix_sha256),
-                        );
+                        let mut pending_leaf = JsonlFamilyPendingLeaf::bind_observed(
+                            path,
+                            relative_path,
+                            observation,
+                            TypedKey::utf8("pi-incomplete-session-header").map_err(contract)?,
+                            None,
+                        )
+                        .with_frozen_prefix_sha256(frozen_prefix_sha256);
+                        if let Some(policy) = mutable_first_record {
+                            pending_leaf = pending_leaf.with_mutable_first_record(policy);
+                        }
+                        pending.push(pending_leaf);
                         continue;
                     }
                     JsonlProbeOutcome::Missing => {
@@ -292,6 +318,9 @@ pub(super) fn discover<R>(
         match leaf {
             Ok(leaf) => {
                 cached.observation = leaf.observation().clone();
+                if let Some(probe) = leaf.identity_probe() {
+                    cached.identity_probe = probe.clone();
+                }
                 leaves.push(leaf);
             }
             Err(error) => {
@@ -646,6 +675,9 @@ pub(super) fn observe_terminal_membership<R>(
     for (path, authority, authority_path) in candidates {
         let opened = match authority.open_file(&authority_path) {
             Ok(file) => Arc::new(file),
+            Err(error) if error.is_not_found() => {
+                return Err(CaptureError::SourceChangedDuringCapture);
+            }
             Err(error)
                 if error.is_ignorable_membership_entry()
                     || error.is_source_unavailable()

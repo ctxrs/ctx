@@ -3,28 +3,56 @@ use crate::provider::source_backed::family::jsonl::{
     observe_opened_file_frozen_opening, JsonlFamilyOpenedMember, JsonlFileObservation,
 };
 use ctx_history_jsonl::JsonlFamilyError;
+use std::collections::BTreeSet;
 
 #[cfg(any(test, feature = "test-support"))]
-std::thread_local! {
-    static AFTER_CODEX_METADATA_INVENTORY_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
+struct AfterCodexMetadataInventoryHook {
+    root: PathBuf,
+    hook: Box<dyn FnOnce() + Send>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn install_after_codex_metadata_inventory_hook(hook: impl FnOnce() + 'static) {
-    AFTER_CODEX_METADATA_INVENTORY_HOOK.with(|slot| {
-        assert!(
-            slot.borrow().is_none(),
-            "Codex metadata-inventory hook is already installed"
-        );
-        *slot.borrow_mut() = Some(Box::new(hook));
+static AFTER_CODEX_METADATA_INVENTORY_HOOKS: std::sync::Mutex<
+    Vec<AfterCodexMetadataInventoryHook>,
+> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn install_after_codex_metadata_inventory_hook(
+    root: PathBuf,
+    hook: impl FnOnce() + Send + 'static,
+) {
+    let normalized = absolute_lexical_path(&root).unwrap_or(root);
+    let mut hooks = AFTER_CODEX_METADATA_INVENTORY_HOOKS
+        .lock()
+        .expect("Codex metadata-inventory hook lock was poisoned");
+    assert!(
+        hooks.iter().all(|pending| pending.root != normalized),
+        "Codex metadata-inventory hook is already installed for {normalized:?}"
+    );
+    hooks.push(AfterCodexMetadataInventoryHook {
+        root: normalized,
+        hook: Box::new(hook),
     });
 }
 
 #[cfg(any(test, feature = "test-support"))]
-fn run_after_codex_metadata_inventory_hook() {
-    let hook = AFTER_CODEX_METADATA_INVENTORY_HOOK.with(|slot| slot.borrow_mut().take());
-    if let Some(hook) = hook {
+fn run_after_codex_metadata_inventory_hooks(roots: &[PathBuf]) {
+    let pending: Vec<_> = {
+        let mut hooks = AFTER_CODEX_METADATA_INVENTORY_HOOKS
+            .lock()
+            .expect("Codex metadata-inventory hook lock was poisoned");
+        let mut matched = Vec::new();
+        let mut index = 0;
+        while index < hooks.len() {
+            if roots.iter().any(|root| root == &hooks[index].root) {
+                matched.push(hooks.remove(index).hook);
+            } else {
+                index += 1;
+            }
+        }
+        matched
+    };
+    for hook in pending {
         hook();
     }
 }
@@ -252,6 +280,7 @@ pub(super) struct CodexRejectedCatalogLeafV0 {
 pub(crate) struct CodexDeferredSessionTreeInventoryV0 {
     pub(super) sources: Vec<CodexSessionPlanV0>,
     pub(super) rejected_leaves: Vec<CodexRejectedCatalogLeafV0>,
+    pub(super) coalesced_paths: BTreeSet<PathBuf>,
 }
 
 fn discover_codex_session_tree_metadata_inventory_v0(
@@ -275,7 +304,7 @@ fn discover_codex_session_tree_metadata_inventory_v0(
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    run_after_codex_metadata_inventory_hook();
+    run_after_codex_metadata_inventory_hooks(&normalized_roots);
 
     let mut catalog_sources = Vec::with_capacity(leaves.len());
     for leaf in leaves {
@@ -307,11 +336,12 @@ fn discover_codex_session_tree_metadata_inventory_v0(
 
     let mut sources = bind_source_keys(catalog_sources)?;
     sort_bound_sources(&mut sources);
-    coalesce_codex_session_representations(&mut sources);
+    let coalesced_paths = coalesce_codex_session_representations(&mut sources);
     rejected_leaves.sort_by(|left, right| left.source_path.cmp(&right.source_path));
     Ok(CodexDeferredSessionTreeInventoryV0 {
         sources,
         rejected_leaves,
+        coalesced_paths,
     })
 }
 
@@ -371,6 +401,14 @@ fn discover_codex_metadata_inventory_root_v0(
                 crate::provider::codex::catalog::is_codex_session_rollout_path(&source_path);
             let opened = match directory.open_child(&name) {
                 Ok(opened) => opened,
+                Err(error) if !selected && error.is_not_found() => {
+                    continue;
+                }
+                Err(error) if selected && error.is_not_found() => {
+                    return Err(CodexSourceBackedErrorV0::Capture(
+                        CaptureError::SourceChangedDuringCapture,
+                    ));
+                }
                 Err(error)
                     if selected
                         && (error.is_ignorable_membership_entry()
@@ -518,22 +556,50 @@ pub(super) fn codex_terminal_native_session_id_hint(
     authority: &ProviderSourceRoot,
     authority_path: &Path,
 ) -> CodexSourceBackedResultV0<Option<String>> {
-    let opened = authority.open_file(authority_path)?;
+    let opened = match authority.open_file(authority_path) {
+        Ok(opened) => opened,
+        Err(error) if error.is_not_found() => {
+            return Err(CodexSourceBackedErrorV0::Capture(
+                CaptureError::SourceChangedDuringCapture,
+            ));
+        }
+        Err(error) if error.is_ignorable_membership_entry() || codex_leaf_unavailable(&error) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
     let observation = opened_codex_file_observation_allow_append(path, opened.file())?;
+    if observation.len == 0 {
+        opened.revalidate_same_object()?;
+        return Ok(None);
+    }
     let native_session_id = match crate::provider::codex::catalog::probe_codex_native_session_id(
         path,
         &opened,
         observation.len,
     ) {
-        Ok(native_session_id) => native_session_id,
+        Ok(Some(native_session_id)) => Some(native_session_id),
+        Ok(None) => {
+            if !crate::provider::codex::catalog::is_codex_compressed_session_rollout_path(path)
+                && crate::provider::codex::catalog::codex_raw_jsonl_has_complete_first_record(
+                    &opened,
+                    observation.len,
+                )?
+            {
+                codex_uncompressed_native_session_id_path_hint(path)
+            } else {
+                None
+            }
+        }
         // Opening discovery already binds malformed ownership as a
-        // rejected leaf. A terminal hint must abstain for that same path
-        // rather than promote one quarantined file into a route failure.
+        // rejected leaf; for a newly appearing mid-write `.jsonl.zst`, return
+        // `None` so staged deletions fail closed instead of dropping a
+        // resurrected session.
         Err(CaptureError::InvalidPayload(_)) => None,
         Err(error) => return Err(error.into()),
     };
     opened.revalidate_same_object()?;
-    Ok(native_session_id.or_else(|| codex_uncompressed_native_session_id_path_hint(path)))
+    Ok(native_session_id)
 }
 
 fn normalized_session_roots(session_roots: &[PathBuf]) -> CodexSourceBackedResultV0<Vec<PathBuf>> {
@@ -574,8 +640,17 @@ fn sort_bound_sources(sources: &mut [(CodexCatalogSource, SourceKey, String)]) {
 
 fn coalesce_codex_session_representations(
     sources: &mut Vec<(CodexCatalogSource, SourceKey, String)>,
-) {
-    sources.dedup_by(|right, left| left.1.exact_descriptor_eq(&right.1));
+) -> BTreeSet<PathBuf> {
+    let mut coalesced = BTreeSet::new();
+    sources.dedup_by(|right, left| {
+        if left.1.exact_descriptor_eq(&right.1) {
+            coalesced.insert(right.0.source_path.clone());
+            true
+        } else {
+            false
+        }
+    });
+    coalesced
 }
 
 fn codex_representation_rank(source: &CodexCatalogSource) -> u8 {

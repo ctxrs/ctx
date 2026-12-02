@@ -177,17 +177,22 @@ fn catalog_codex_session_opened(
 fn read_codex_session_meta_from_opened(
     path: &Path,
     opened: &OpenedProviderSourceFile,
-    compressed_length: u64,
+    observation_length: u64,
 ) -> Result<Option<Value>> {
-    let session_meta = read_codex_session_meta(path, opened, compressed_length)?;
-    opened.revalidate()?;
-    Ok(session_meta)
+    let first = read_codex_session_meta(path, opened, observation_length)?;
+    opened.revalidate_same_object()?;
+    let second = read_codex_session_meta(path, opened, observation_length)?;
+    opened.revalidate_same_object()?;
+    if first != second {
+        return Err(CaptureError::SourceChangedDuringCapture);
+    }
+    Ok(first)
 }
 
 fn read_codex_session_meta(
     path: &Path,
     opened: &OpenedProviderSourceFile,
-    compressed_length: u64,
+    observation_length: u64,
 ) -> Result<Option<Value>> {
     let mut file = opened.file().try_clone()?;
     file.seek(SeekFrom::Start(0))?;
@@ -196,10 +201,11 @@ fn read_codex_session_meta(
     let expected_owner = codex_canonical_session_id_from_path(path);
     if !is_codex_compressed_session_rollout_path(path) {
         return read_codex_session_meta_from_reader(
-            BufReader::new(file),
+            BufReader::new(file.take(observation_length)),
             expected_owner.as_deref(),
         );
     }
+    let compressed_length = observation_length;
     if compressed_length == 0
         || compressed_length > ctx_history_jsonl::MAX_STANDARD_ZSTD_COMPRESSED_BYTES
     {
@@ -322,6 +328,28 @@ fn codex_session_meta_identity(value: &Value) -> Option<CodexSessionMetaIdentity
         root_native_session_id,
         session_relationship,
     })
+}
+
+/// Returns whether a raw `.jsonl` rollout contains at least one newline-
+/// terminated line within `observation_length` bytes. Used by terminal
+/// membership probes so an in-progress header write does not fall back to a
+/// filename stem while deletions are staged.
+pub(crate) fn codex_raw_jsonl_has_complete_first_record(
+    opened: &OpenedProviderSourceFile,
+    observation_length: u64,
+) -> Result<bool> {
+    if observation_length == 0 {
+        return Ok(false);
+    }
+    let mut file = opened.file().try_clone()?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::new(file.take(observation_length));
+    let mut line = Vec::new();
+    match read_provider_jsonl_line_or_skip_oversized(&mut reader, &mut line)? {
+        ProviderJsonlLineRead::Eof => Ok(false),
+        ProviderJsonlLineRead::Oversized { .. } => Ok(true),
+        ProviderJsonlLineRead::Line { .. } => Ok(line.ends_with(b"\n")),
+    }
 }
 
 /// Reads only the bounded session-meta prefix needed to identify a newly
@@ -754,5 +782,88 @@ mod tests {
         value["payload"]["forked_from_id"] = json!("conflicting-explicit-parent");
         let identity = codex_session_meta_identity(&value).unwrap();
         assert_eq!(select_codex_session_meta_owner(&[identity], None), None);
+    }
+
+    #[test]
+    fn raw_jsonl_session_meta_probe_is_bounded_by_observation_length() {
+        use std::io::Write;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("growing-rollout.jsonl");
+        let full_line = serde_json::to_vec(&json!({
+            "timestamp": "2026-08-18T01:00:00Z",
+            "type": "session_meta",
+            "payload": {
+                "id": "019fb000-0000-7000-8000-000000000099",
+                "timestamp": "2026-08-18T01:00:00Z"
+            }
+        }))
+        .unwrap();
+        let half = full_line.len() / 2;
+        std::fs::write(&path, &full_line[..half]).unwrap();
+        let opened = open_provider_source_file(&path).unwrap();
+
+        // Append the rest of the header after opening; probing at the opening
+        // observation length must stay bounded and never fail `SourceChanged`.
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writer.write_all(&full_line[half..]).unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer.flush().unwrap();
+
+        assert_eq!(
+            probe_codex_native_session_id(&path, &opened, half as u64).unwrap(),
+            None
+        );
+        let full_len = (full_line.len() + 1) as u64;
+        assert_eq!(
+            probe_codex_native_session_id(&path, &opened, full_len)
+                .unwrap()
+                .as_deref(),
+            Some("019fb000-0000-7000-8000-000000000099")
+        );
+    }
+
+    #[test]
+    fn explicit_codex_catalog_tolerates_append_after_open() {
+        use std::io::Write;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("explicit-rollout.jsonl");
+        let meta = serde_json::to_string(&json!({
+            "timestamp": "2026-08-18T01:00:00Z",
+            "type": "session_meta",
+            "payload": {
+                "id": "019fb000-0000-7000-8000-00000000009a",
+                "timestamp": "2026-08-18T01:00:00Z"
+            }
+        }))
+        .unwrap();
+        std::fs::write(&path, format!("{meta}\n")).unwrap();
+        let opened = open_provider_source_file(&path).unwrap();
+
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(
+            writer,
+            "{}",
+            json!({
+                "timestamp": "2026-08-18T01:00:01Z",
+                "type": "response_item",
+                "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "live"}]}
+            })
+        )
+        .unwrap();
+        writer.flush().unwrap();
+
+        let cataloged = catalog_codex_explicit_session_opened(&path, &opened).unwrap();
+        assert_eq!(
+            cataloged.external_session_id.as_deref(),
+            Some("019fb000-0000-7000-8000-00000000009a")
+        );
     }
 }

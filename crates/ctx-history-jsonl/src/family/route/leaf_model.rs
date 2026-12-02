@@ -286,6 +286,10 @@ impl<E: JsonlFamilyError> JsonlFamilyLeaf<E> {
         &self.observation
     }
 
+    pub fn identity_probe(&self) -> Option<&JsonlProbe> {
+        self.identity_probe.as_ref()
+    }
+
     /// Sets a provider-authoritative committed boundary while retaining the
     /// complete physical observation for terminal same-object validation.
     pub fn with_logical_eof(mut self, logical_eof: u64) -> JsonlResult<Self, E> {

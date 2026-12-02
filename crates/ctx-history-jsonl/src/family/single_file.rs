@@ -75,11 +75,7 @@ pub fn jsonl_single_file_frozen_inventory<E: JsonlFamilyError>(
         }
         Err(error) => return Err(error),
     };
-    let observation = match super::observe_opened_file_allow_append(route_path, &opened) {
-        Ok(observation) => observation,
-        Err(error) if error.is_not_found() => return Err(E::source_changed()),
-        Err(error) => return Err(error),
-    };
+    let observation = super::observe_opened_file_allow_append(route_path, &opened)?;
     let binding = TypedKey::bytes(source.exact_descriptor_digest().to_vec())
         .map_err(|error| E::invalid_payload(error.to_string()))?;
     let leaf = JsonlFamilyLeaf::bind_frozen_observed(
@@ -90,10 +86,6 @@ pub fn jsonl_single_file_frozen_inventory<E: JsonlFamilyError>(
         binding,
         observation,
     );
-    match authority.revalidate_same_object() {
-        Ok(()) => {}
-        Err(error) if error.is_not_found() => return Err(E::source_changed()),
-        Err(error) => return Err(error),
-    }
+    authority.revalidate_same_object()?;
     JsonlFamilyInventory::present(provider, route_path, authority, vec![leaf])
 }

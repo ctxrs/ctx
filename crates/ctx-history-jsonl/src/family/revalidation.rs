@@ -302,6 +302,25 @@ pub fn observe_opened_file_leaf<E: JsonlFamilyError>(
     Ok(observation)
 }
 
+/// Hashes `length` bytes from the start of an already-opened ordinary file,
+/// applying optional mutable-first-record canonical masking.
+pub fn opened_file_frozen_prefix_sha256<E: JsonlFamilyError>(
+    source_path: &Path,
+    opened: &OpenedProviderSourceFile<E>,
+    length: u64,
+    mutable_first_record: Option<JsonlMutableFirstRecord>,
+) -> JsonlResult<[u8; 32], E> {
+    let mut reopened = opened.reopen_same_object()?;
+    let hasher = hash_prefix::<E, Sha256>(
+        source_path,
+        &mut reopened,
+        length,
+        Sha256::default(),
+        mutable_first_record,
+    )?;
+    Ok(hasher.finish_digest())
+}
+
 pub fn revalidate_frozen_prefix<E: JsonlFamilyError>(
     source_path: &Path,
     source_file: &OpenedProviderSourceFile<E>,

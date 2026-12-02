@@ -86,6 +86,14 @@ impl JsonlFamilyError for GeminiError {
         )
     }
 
+    fn is_permission_denied(&self) -> bool {
+        matches!(
+            self,
+            Self::Source(SourceIoError::Io(source) | SourceIoError::SystemIo { source, .. })
+                if source.kind() == std::io::ErrorKind::PermissionDenied
+        )
+    }
+
     fn is_resource_unavailable(&self) -> bool {
         matches!(
             self,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::JsonlMutableFirstRecord;
 
 #[derive(Debug, Clone)]
 pub struct JsonlFamilyRejectedLeaf {
@@ -147,6 +148,7 @@ pub struct JsonlFamilyPendingLeaf {
     pub(super) proof: TypedKey,
     pub(super) source: Option<SourceKey>,
     pub(super) frozen_prefix_sha256: Option<[u8; 32]>,
+    pub(super) mutable_first_record: Option<JsonlMutableFirstRecord>,
 }
 
 impl JsonlFamilyPendingLeaf {
@@ -164,11 +166,17 @@ impl JsonlFamilyPendingLeaf {
             proof,
             source,
             frozen_prefix_sha256: None,
+            mutable_first_record: None,
         }
     }
 
     pub fn with_frozen_prefix_sha256(mut self, sha256: [u8; 32]) -> Self {
         self.frozen_prefix_sha256 = Some(sha256);
+        self
+    }
+
+    pub fn with_mutable_first_record(mut self, policy: JsonlMutableFirstRecord) -> Self {
+        self.mutable_first_record = Some(policy);
         self
     }
 

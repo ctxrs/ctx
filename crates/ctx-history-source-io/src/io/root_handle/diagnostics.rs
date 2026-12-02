@@ -96,6 +96,21 @@ pub(super) fn map_changed_open_error(path: &Path, error: AuthorityOpenError) -> 
     }
 }
 
+pub(super) fn map_changed_source_io_error(path: &Path, error: SourceIoError) -> SourceIoError {
+    let is_changed_io = |io_error: &io::Error| {
+        matches!(
+            io_error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied
+        ) || is_loop_or_not_a_directory(io_error)
+    };
+    match error {
+        SourceIoError::Io(ref io_error) if is_changed_io(io_error) => changed_path(path),
+        SourceIoError::SystemIo { ref source, .. } if is_changed_io(source) => changed_path(path),
+        SourceIoError::InvalidProviderTranscriptPath { .. } => changed_path(path),
+        other => other,
+    }
+}
+
 #[derive(Debug)]
 struct ProviderSourceIoContext {
     path: PathBuf,

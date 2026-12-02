@@ -486,13 +486,20 @@ fn pi_incomplete_header_completing_mid_capture_does_not_block_peers() {
         append_jsonl(&peer, &pi_message("a2", "peer new"));
         let pending_clone = pending.clone();
         let remainder = full_header[full_header.len() / 2..].to_vec();
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_clone = Arc::clone(&fired);
         set_before_jsonl_terminal_physical_revalidation_hook(root.clone(), move || {
+            fired_clone.store(true, Ordering::SeqCst);
             append_bytes(&pending_clone, &remainder);
             append_bytes(&pending_clone, b"\n");
             append_jsonl(&pending_clone, &pi_message("p2", "pending new"));
         });
 
         let receipt = refresh(&index, &registry, false).unwrap();
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "warm={warm}: hook did not fire"
+        );
         assert!(receipt.failed_routes.is_empty(), "warm={warm}: {receipt:?}");
         assert!(receipt.removals.is_empty());
         assert_eq!(
@@ -552,7 +559,10 @@ fn pi_destructive_rewrite_truncation_and_replacement_still_fail_closed() {
             append_jsonl(&racing, &pi_message("r2", "second"));
             append_jsonl(&peer, &pi_message("p2", "peer new"));
             let changed = racing.clone();
+            let fired = Arc::new(AtomicBool::new(false));
+            let fired_clone = Arc::clone(&fired);
             set_before_jsonl_terminal_physical_revalidation_hook(root.clone(), move || {
+                fired_clone.store(true, Ordering::SeqCst);
                 let bytes = fs::read(&changed).unwrap();
                 match corruption {
                     Corruption::SameLength | Corruption::RewriteAndAppend => {
@@ -580,6 +590,10 @@ fn pi_destructive_rewrite_truncation_and_replacement_still_fail_closed() {
             });
 
             let result = refresh(&index, &registry, false);
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "Pi warm={warm}, corruption={corruption:?}: hook did not fire"
+            );
             assert_safe_source_changed_failure(
                 result,
                 &index,
@@ -654,7 +668,10 @@ fn codex_live_append_and_new_session_in_dated_subdirs_publish_peers_and_frozen_p
 
                 let racing_clone = racing.clone();
                 let added_clone = added.clone();
+                let fired = Arc::new(AtomicBool::new(false));
+                let fired_clone = Arc::clone(&fired);
                 let hook = move || {
+                    fired_clone.store(true, Ordering::SeqCst);
                     append_jsonl(&racing_clone, &codex_message("codex racing third"));
                     write_jsonl(
                         &added_clone,
@@ -665,7 +682,7 @@ fn codex_live_append_and_new_session_in_dated_subdirs_publish_peers_and_frozen_p
                     );
                 };
                 if at == RaceAt::Discovery {
-                    ctx_history_provider_codex::codex::nativepath::source_backed::install_after_codex_metadata_inventory_hook(hook);
+                    ctx_history_provider_codex::codex::nativepath::source_backed::install_after_codex_metadata_inventory_hook(root.clone(), hook);
                 } else {
                     set_before_jsonl_terminal_physical_revalidation_hook(root.clone(), hook);
                 }
@@ -673,6 +690,10 @@ fn codex_live_append_and_new_session_in_dated_subdirs_publish_peers_and_frozen_p
                 let receipt = refresh(&index, &registry, incremental).unwrap_or_else(|error| {
                     panic!("Codex warm={warm}, incremental={incremental}, at={at:?}: {error:?}")
                 });
+                assert!(
+                    fired.load(Ordering::SeqCst),
+                    "Codex warm={warm}, incremental={incremental}, at={at:?}: hook did not fire"
+                );
                 assert!(
                     receipt.failed_routes.is_empty(),
                     "Codex warm={warm}, incremental={incremental}, at={at:?}: {receipt:?}"
@@ -979,7 +1000,10 @@ fn pi_reappearing_deleted_session_and_new_alias_still_fail_closed() {
             "pi-racing"
         };
         let added_alias = root.join("proj-c/alias.jsonl");
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_clone = Arc::clone(&fired);
         set_before_jsonl_terminal_physical_revalidation_hook(root.clone(), move || {
+            fired_clone.store(true, Ordering::SeqCst);
             write_jsonl(
                 &added_alias,
                 &[
@@ -990,6 +1014,10 @@ fn pi_reappearing_deleted_session_and_new_alias_still_fail_closed() {
         });
 
         let result = refresh(&index, &registry, false);
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "Pi reappearing={reappearing}: hook did not fire"
+        );
         assert_safe_source_changed_failure(
             result,
             &index,
@@ -1033,12 +1061,19 @@ fn pi_incomplete_tail_is_deferred_until_next_refresh() {
         append_bytes(&racing, &second);
         append_jsonl(&peer, &pi_message("p2", "peer second"));
         let racing_clone = racing.clone();
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_clone = Arc::clone(&fired);
         set_before_jsonl_terminal_physical_revalidation_hook(root.clone(), move || {
+            fired_clone.store(true, Ordering::SeqCst);
             append_bytes(&racing_clone, b"\n");
             append_jsonl(&racing_clone, &pi_message("r3", "racing third"));
         });
 
         let receipt = refresh(&index, &registry, false).unwrap();
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "warm={warm}: hook did not fire"
+        );
         assert!(receipt.failed_routes.is_empty(), "warm={warm}: {receipt:?}");
         assert_eq!(
             indexed_bodies(&index, CaptureProvider::Pi, "pi-peer"),
@@ -1077,11 +1112,15 @@ fn pi_unchanged_session_receiving_live_append_mid_capture_publishes_peers() {
     // receives a live append right before terminal revalidation.
     append_jsonl(&peer, &pi_message("p2", "peer 2"));
     let unchanged_clone = unchanged.clone();
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_clone = Arc::clone(&fired);
     set_before_jsonl_terminal_physical_revalidation_hook(root.clone(), move || {
+        fired_clone.store(true, Ordering::SeqCst);
         append_jsonl(&unchanged_clone, &pi_message("u2", "unchanged 2"));
     });
 
     let receipt = refresh(&index, &registry, true).unwrap();
+    assert!(fired.load(Ordering::SeqCst), "hook did not fire");
     assert!(receipt.failed_routes.is_empty(), "{receipt:?}");
     assert_eq!(
         indexed_bodies(&index, CaptureProvider::Pi, "pi-peer"),

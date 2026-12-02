@@ -1,7 +1,6 @@
 use std::{path::PathBuf, sync::Arc};
 
-use ctx_history_core::{CertifiedSource, SourceKey};
-use sha2::{Digest, Sha256};
+use ctx_history_core::CertifiedSource;
 
 use super::super::{
     authenticate_frozen_prefix, authenticate_frozen_prefix_sha256,
@@ -9,13 +8,15 @@ use super::super::{
     revalidate_frozen_prefix_sha256, JsonlFileObservation, JsonlMutableFirstRecord,
 };
 use super::super::{
-    JsonlFamilyError, JsonlFamilyRuntime, JsonlResult, JsonlRuntimeError, OpenedProviderSourceFile,
-    ProviderSourceRoot,
+    JsonlFamilyError, JsonlFamilyRuntime, JsonlResult, OpenedProviderSourceFile, ProviderSourceRoot,
 };
 use super::{
-    binding_digest, contract_error, FamilyCheckpoint, JsonlFamilyAdapter, JsonlFamilyAppendMode,
-    JsonlFamilyAppendTrustContract, JsonlFamilyLeaf, FAMILY_POLICY_REVISION,
+    FamilyCheckpoint, JsonlFamilyAdapter, JsonlFamilyAppendTrustContract, JsonlFamilyLeaf,
 };
+
+mod binding;
+#[doc(hidden)]
+pub use binding::JsonlFamilyTerminalLeafBinding;
 
 /// Task-local physical evidence for one optimized or generic JSONL leaf.
 ///
@@ -45,150 +46,6 @@ enum JsonlFamilyTerminalPhysicalBinding {
         mutable_first_record: Option<JsonlMutableFirstRecord>,
     },
     ExactFile,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct JsonlFamilyTerminalLeafBinding {
-    source: SourceKey,
-    source_path: PathBuf,
-    authority_root_path: PathBuf,
-    authority_root_fingerprint: [u8; 32],
-    authority_path: PathBuf,
-    admitted: JsonlFileObservation,
-    leaf_binding_sha256: [u8; 32],
-    whole_record: bool,
-    parser_revision: String,
-    event_identity_revision: String,
-    append_mode: JsonlFamilyAppendMode,
-    family_policy_revision: &'static str,
-    certificate_sha256: [u8; 32],
-    certified_prefix_end: u64,
-    certified_prefix_digest: [u8; 32],
-    checkpoint_kind: Option<String>,
-    checkpoint_sha256: Option<[u8; 32]>,
-    physical: JsonlFamilyTerminalPhysicalBinding,
-}
-
-impl JsonlFamilyTerminalLeafBinding {
-    fn new<R: JsonlFamilyRuntime>(
-        adapter: &dyn JsonlFamilyAdapter<Runtime = R>,
-        leaf: &JsonlFamilyLeaf<JsonlRuntimeError<R>>,
-        certificate: &CertifiedSource,
-        physical: JsonlFamilyTerminalPhysicalBinding,
-    ) -> JsonlResult<Self, JsonlRuntimeError<R>> {
-        if matches!(
-            &physical,
-            JsonlFamilyTerminalPhysicalBinding::AppendOnlySameObjectV1 { .. }
-        ) && (adapter.append_trust_contract()
-            != JsonlFamilyAppendTrustContract::AppendOnlySameObjectV1
-            || !adapter.allows_direct_append_for_leaf(leaf)
-            || leaf.whole_record
-            || !adapter.append_mode().certified_suffix())
-        {
-            return Err(JsonlRuntimeError::<R>::invalid_payload(
-                "JSONL append-only terminal proof is not authorized for this leaf".to_owned(),
-            ));
-        }
-        let mutable_first_record = leaf
-            .identity_probe
-            .as_ref()
-            .and_then(|probe| probe.mutable_first_record);
-        match &physical {
-            JsonlFamilyTerminalPhysicalBinding::FrozenPrefix {
-                prefix_length,
-                mutable_first_record: proof_policy,
-                ..
-            } if *proof_policy == mutable_first_record
-                && (proof_policy.is_none()
-                    || *prefix_length >= JsonlMutableFirstRecord::WIRE_BYTES as u64) => {}
-            JsonlFamilyTerminalPhysicalBinding::FrozenPrefix { .. } => {
-                return Err(JsonlRuntimeError::<R>::invalid_payload(
-                    "JSONL mutable-first-record proof does not match its identity probe".to_owned(),
-                ));
-            }
-            _ if mutable_first_record.is_some() => {
-                return Err(JsonlRuntimeError::<R>::invalid_payload(
-                    "mutable JSONL metadata requires exact suffix authentication".to_owned(),
-                ));
-            }
-            _ => {}
-        }
-        certificate
-            .validate_contract()
-            .map_err(contract_error::<JsonlRuntimeError<R>>)?;
-        leaf.source
-            .validate_exact_descriptor(certificate.observation().source())
-            .map_err(contract_error::<JsonlRuntimeError<R>>)?;
-        if certificate.parser_revision() != adapter.parser_revision() {
-            return Err(JsonlRuntimeError::<R>::invalid_payload(
-                "JSONL terminal proof parser revision does not match its adapter".to_owned(),
-            ));
-        }
-        let checkpoint_kind = certificate
-            .frontier()
-            .map(|frontier| frontier.checkpoint_kind().to_owned());
-        let checkpoint_sha256 = certificate
-            .frontier()
-            .map(|frontier| {
-                let encoded = serde_json::to_vec(frontier.checkpoint())?;
-                Ok::<[u8; 32], JsonlRuntimeError<R>>(Sha256::digest(encoded).into())
-            })
-            .transpose()?;
-        Ok(Self {
-            source: leaf.source.clone(),
-            source_path: leaf.source_path.clone(),
-            authority_root_path: leaf.authority.named_path().to_path_buf(),
-            authority_root_fingerprint: leaf.authority.authority_fingerprint(),
-            authority_path: leaf.authority_path.clone(),
-            admitted: leaf.observation.clone(),
-            leaf_binding_sha256: binding_digest(leaf)?,
-            whole_record: leaf.whole_record,
-            parser_revision: adapter.parser_revision().to_owned(),
-            event_identity_revision: adapter.event_identity_revision().to_owned(),
-            append_mode: adapter.append_mode(),
-            family_policy_revision: FAMILY_POLICY_REVISION,
-            certificate_sha256: terminal_certificate_binding::<JsonlRuntimeError<R>>(certificate)?,
-            certified_prefix_end: certificate.counts().certified_bytes,
-            certified_prefix_digest: *certificate.content_digest(),
-            checkpoint_kind,
-            checkpoint_sha256,
-            physical,
-        })
-    }
-
-    fn validate_certificate<E: JsonlFamilyError>(
-        &self,
-        certificate: &CertifiedSource,
-    ) -> JsonlResult<(), E> {
-        certificate
-            .validate_contract()
-            .map_err(contract_error::<E>)?;
-        self.source
-            .validate_exact_descriptor(certificate.observation().source())
-            .map_err(contract_error::<E>)?;
-        if self.parser_revision != certificate.parser_revision()
-            || self.certificate_sha256 != terminal_certificate_binding::<E>(certificate)?
-            || self.certified_prefix_end != certificate.counts().certified_bytes
-            || self.certified_prefix_digest != *certificate.content_digest()
-        {
-            return Err(E::invalid_payload(
-                "JSONL terminal proof does not match its certified source".to_owned(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-fn terminal_certificate_binding<E: JsonlFamilyError>(
-    certificate: &CertifiedSource,
-) -> JsonlResult<[u8; 32], E> {
-    let encoded = serde_json::to_vec(certificate)?;
-    let mut digest = Sha256::new();
-    digest.update(TERMINAL_CERTIFICATE_BINDING_DOMAIN);
-    digest.update((encoded.len() as u64).to_be_bytes());
-    digest.update(encoded);
-    Ok(digest.finalize().into())
 }
 
 #[derive(Debug)]
@@ -663,6 +520,31 @@ impl<E: JsonlFamilyError> JsonlFamilyTerminalProof<E> {
         admitted: JsonlFileObservation,
         prefix_sha256: [u8; 32],
     ) -> JsonlResult<Self, E> {
+        Self::frozen_prefix_path_with_mutable_first_record(
+            source_path,
+            authority,
+            authority_path,
+            admitted,
+            prefix_sha256,
+            None,
+        )
+    }
+
+    pub fn frozen_prefix_path_with_mutable_first_record(
+        source_path: PathBuf,
+        authority: Arc<ProviderSourceRoot<E>>,
+        authority_path: PathBuf,
+        admitted: JsonlFileObservation,
+        prefix_sha256: [u8; 32],
+        mutable_first_record: Option<JsonlMutableFirstRecord>,
+    ) -> JsonlResult<Self, E> {
+        if mutable_first_record.is_some()
+            && admitted.length() < JsonlMutableFirstRecord::WIRE_BYTES as u64
+        {
+            return Err(E::invalid_payload(
+                "JSONL mutable-first-record pending proof is shorter than the wire slot".to_owned(),
+            ));
+        }
         let proof = Self::FrozenPrefix {
             binding: None,
             source_path,
@@ -673,7 +555,7 @@ impl<E: JsonlFamilyError> JsonlFamilyTerminalProof<E> {
             prefix_sha256,
             hash_kind: JsonlFamilyTerminalPrefixHash::Sha256,
             force_authentication: false,
-            mutable_first_record: None,
+            mutable_first_record,
         };
         proof.revalidate_dependency()?;
         Ok(proof)
@@ -841,6 +723,19 @@ impl<E: JsonlFamilyError> JsonlFamilyTerminalProof<E> {
         }
     }
 
+    fn open_admitted_file(
+        authority: &ProviderSourceRoot<E>,
+        authority_path: &std::path::Path,
+    ) -> JsonlResult<OpenedProviderSourceFile<E>, E> {
+        authority.open_file(authority_path).map_err(|error| {
+            if error.is_not_found() {
+                E::source_changed()
+            } else {
+                error
+            }
+        })
+    }
+
     fn revalidate_physical(&self) -> JsonlResult<JsonlFileObservation, E> {
         match self {
             Self::AppendOnlySameObjectV1 {
@@ -855,7 +750,7 @@ impl<E: JsonlFamilyError> JsonlFamilyTerminalProof<E> {
                 if *certified_prefix_end > admitted.length() {
                     return Err(E::source_changed());
                 }
-                let opened = authority.open_file(authority_path)?;
+                let opened = Self::open_admitted_file(authority, authority_path)?;
                 let current = observe_opened_file_allow_append(source_path, &opened)?;
                 if !admitted.admits_frozen_prefix_in(&current) {
                     return Err(E::source_changed());
@@ -878,7 +773,7 @@ impl<E: JsonlFamilyError> JsonlFamilyTerminalProof<E> {
                 force_authentication,
                 mutable_first_record,
             } => {
-                let opened = authority.open_file(authority_path)?;
+                let opened = Self::open_admitted_file(authority, authority_path)?;
                 Self::authenticate_prefix(
                     source_path,
                     &opened,
@@ -897,7 +792,7 @@ impl<E: JsonlFamilyError> JsonlFamilyTerminalProof<E> {
                 authority,
                 observation,
             } => {
-                let opened = authority.open_file(authority_path)?;
+                let opened = Self::open_admitted_file(authority, authority_path)?;
                 let current = observe_opened_file_leaf(source_path, &opened)?;
                 if current != *observation {
                     return Err(E::source_changed());
