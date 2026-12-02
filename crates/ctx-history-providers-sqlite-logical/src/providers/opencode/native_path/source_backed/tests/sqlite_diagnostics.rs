@@ -266,3 +266,18 @@ fn provider_and_private_copy_corruption_take_distinct_routes() {
         );
     }
 }
+
+#[test]
+fn live_database_busy_or_locked_is_retryable_not_invalid() {
+    for code in [rusqlite::ffi::SQLITE_BUSY, rusqlite::ffi::SQLITE_LOCKED] {
+        let error =
+            OpenCodeSourceBackedError::SqliteSource(SqliteSourceAccessError::SqliteControl {
+                operation: "pinning an OpenCode SQLite snapshot",
+                code,
+            });
+        assert_eq!(
+            adapter::route_error(error).kind,
+            SourceBackedRouteErrorKind::ResourceUnavailable
+        );
+    }
+}

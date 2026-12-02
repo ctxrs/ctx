@@ -789,3 +789,19 @@ fn fresh_exhaustive_capture_succeeds_with_a_live_wal_writer() {
     stop.store(true, Ordering::Release);
     writer.join().unwrap();
 }
+
+#[test]
+fn live_database_busy_or_locked_is_retryable_not_invalid() {
+    for code in [rusqlite::ffi::SQLITE_BUSY, rusqlite::ffi::SQLITE_LOCKED] {
+        let error = HermesSourceBackedError::SqliteSource(
+            ctx_history_source_sqlite::SqliteSourceAccessError::SqliteControl {
+                operation: "pinning a Hermes SQLite snapshot",
+                code,
+            },
+        );
+        assert_eq!(
+            replacement::hermes_route_error(error).kind,
+            SourceBackedRouteErrorKind::ResourceUnavailable
+        );
+    }
+}
