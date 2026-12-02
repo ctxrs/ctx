@@ -171,6 +171,146 @@ fn configured_claude_roots_add_to_automatic_discovery() {
 }
 
 #[test]
+fn configured_claude_projects_root_is_not_expanded_twice() {
+    let temp = tempdir();
+    let base = context(&temp, DiscoveryPlatform::Linux);
+    let projects = temp.path().join("relocated/.claude/projects");
+    fs::create_dir_all(&projects).unwrap();
+    let configured = ctx_history_capture_model::ProviderRootDefinition {
+        id: "relocated".to_owned(),
+        provider: CaptureProvider::Claude,
+        path: projects.clone(),
+        group: None,
+        kind: None,
+    };
+    let report = resolve_provider(
+        &base
+            .with_automatic_provider_discovery(false)
+            .with_configured_provider_roots(vec![configured]),
+        CaptureProvider::Claude,
+    );
+    assert_eq!(paths(&report), vec![projects]);
+}
+
+#[test]
+fn configured_claude_home_named_projects_expands_its_projects_child() {
+    let temp = tempdir();
+    let base = context(&temp, DiscoveryPlatform::Linux);
+    let relocated_home = temp.path().join("relocated/projects");
+    let projects_child = relocated_home.join("projects");
+    fs::create_dir_all(&projects_child).unwrap();
+    let configured = ctx_history_capture_model::ProviderRootDefinition {
+        id: "relocated".to_owned(),
+        provider: CaptureProvider::Claude,
+        path: relocated_home,
+        group: None,
+        kind: None,
+    };
+    let report = resolve_provider(
+        &base
+            .clone()
+            .with_automatic_provider_discovery(false)
+            .with_configured_provider_roots(vec![configured]),
+        CaptureProvider::Claude,
+    );
+    assert_eq!(paths(&report), vec![projects_child]);
+
+    // A stray regular file named `projects` inside a direct projects directory
+    // must not misclassify that directory as a Claude home.
+    let direct_with_file = temp.path().join("direct/projects");
+    fs::create_dir_all(&direct_with_file).unwrap();
+    fs::write(direct_with_file.join("projects"), b"not a directory").unwrap();
+    let direct_configured = ctx_history_capture_model::ProviderRootDefinition {
+        id: "direct".to_owned(),
+        provider: CaptureProvider::Claude,
+        path: direct_with_file.clone(),
+        group: None,
+        kind: None,
+    };
+    let direct_report = resolve_provider(
+        &base
+            .with_automatic_provider_discovery(false)
+            .with_configured_provider_roots(vec![direct_configured]),
+        CaptureProvider::Claude,
+    );
+    assert_eq!(paths(&direct_report), vec![direct_with_file]);
+}
+
+#[test]
+fn configured_claude_home_and_projects_child_conflict() {
+    let temp = tempdir();
+    let base = context(&temp, DiscoveryPlatform::Linux);
+    let claude_home = temp.path().join("relocated/.claude");
+    let claude_projects = claude_home.join("projects");
+    fs::create_dir_all(&claude_projects).unwrap();
+    let home_root = ctx_history_capture_model::ProviderRootDefinition {
+        id: "home".to_owned(),
+        provider: CaptureProvider::Claude,
+        path: claude_home,
+        group: None,
+        kind: None,
+    };
+    let projects_root = ctx_history_capture_model::ProviderRootDefinition {
+        id: "projects".to_owned(),
+        provider: CaptureProvider::Claude,
+        path: claude_projects,
+        group: None,
+        kind: None,
+    };
+    for pair in [
+        vec![home_root.clone(), projects_root.clone()],
+        vec![projects_root, home_root],
+    ] {
+        let report = resolve_provider(
+            &base
+                .clone()
+                .with_automatic_provider_discovery(false)
+                .with_configured_provider_roots(pair),
+            CaptureProvider::Claude,
+        );
+        assert!(report.sources.is_empty());
+        assert_eq!(report.issues.len(), 1);
+        assert_eq!(
+            report.issues[0].kind,
+            DiscoveryIssueKind::ConfiguredRootConflict
+        );
+    }
+
+    // A relocated Claude home named `projects` also conflicts with its own
+    // `projects` child directory.
+    let named_home = temp.path().join("named/projects");
+    let named_projects = named_home.join("projects");
+    fs::create_dir_all(&named_projects).unwrap();
+    let report = resolve_provider(
+        &base
+            .with_automatic_provider_discovery(false)
+            .with_configured_provider_roots(vec![
+                ctx_history_capture_model::ProviderRootDefinition {
+                    id: "named-home".to_owned(),
+                    provider: CaptureProvider::Claude,
+                    path: named_home,
+                    group: None,
+                    kind: None,
+                },
+                ctx_history_capture_model::ProviderRootDefinition {
+                    id: "named-projects".to_owned(),
+                    provider: CaptureProvider::Claude,
+                    path: named_projects,
+                    group: None,
+                    kind: None,
+                },
+            ]),
+        CaptureProvider::Claude,
+    );
+    assert!(report.sources.is_empty());
+    assert_eq!(report.issues.len(), 1);
+    assert_eq!(
+        report.issues[0].kind,
+        DiscoveryIssueKind::ConfiguredRootConflict
+    );
+}
+
+#[test]
 fn distinct_configured_root_ids_cannot_share_one_physical_root() {
     let temp = tempdir();
     let base = context(&temp, DiscoveryPlatform::Linux);

@@ -1,6 +1,6 @@
 pub mod provider_sources;
 pub use provider_sources::{
-    configured_root_capabilities, configured_root_capability,
+    configured_provider_roots_conflict, configured_root_capabilities, configured_root_capability,
     discover_canonical_automatic_provider_sources_with_context,
     discover_lingma_inventory_with_authority, discover_provider_sources,
     discover_provider_sources_for_provider, discover_provider_sources_for_provider_report,

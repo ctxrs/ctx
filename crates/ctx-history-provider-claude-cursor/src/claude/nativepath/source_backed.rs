@@ -51,6 +51,9 @@ const LOGICAL_SESSION_KIND: &str = "claude-session";
 const LOGICAL_EVENT_KIND: &str = "claude-event";
 const SOURCE_SCHEMA_VARIANT: &str = "claude-nativepath-jsonl-v6";
 const PARSER_REVISION: &str = "claude-shared-jsonl-core-activity-v3-record-ownership";
+/// Provider checkpoint that admits a direct append resume. Checkpoints written
+/// before it existed carry no provider state and take the full path once.
+const APPEND_CHECKPOINT_V1: &str = "claude.append-checkpoint.v1";
 
 mod binding;
 mod discovery;
@@ -120,6 +123,25 @@ where
         JsonlFamilyAppendMode::ProjectorPreflight(true)
     }
 
+    fn bind_admitted_eof(&self) -> bool {
+        true
+    }
+
+    /// Claude Code only appends to a session transcript. Replacing the file
+    /// (new object) or truncating it is still rejected by the shared reader,
+    /// and exhaustive reconciliation keeps authenticating the full prefix.
+    fn append_only_same_object_v1(&self) -> bool {
+        true
+    }
+
+    fn accepts_direct_append_checkpoint(&self, checkpoint: &TypedKey) -> bool {
+        matches!(checkpoint, TypedKey::Utf8(value) if value == APPEND_CHECKPOINT_V1)
+    }
+
+    fn allows_direct_append_for_leaf(&self, leaf: &ProviderJsonlLeaf) -> bool {
+        leaf.observation().supports_exact_revalidation()
+    }
+
     fn oversized_record_policy(&self) -> JsonlOversizedRecordPolicy {
         JsonlOversizedRecordPolicy::RejectRecord
     }
@@ -145,10 +167,18 @@ where
         leaf: &ProviderJsonlLeaf,
         _source_file: Arc<OpenedProviderSourceFile>,
         _imported_at: DateTime<Utc>,
-        _checkpoint: Option<&TypedKey>,
+        checkpoint: Option<&TypedKey>,
         base_event_lookup: Option<ProviderBaseEventLookup<B>>,
         mode: JsonlFamilyProjectionMode,
     ) -> Result<Box<dyn JsonlFamilyProjector<Runtime = ProviderJsonlRuntime<B>>>> {
+        if checkpoint.is_some() && mode != JsonlFamilyProjectionMode::CertifiedAppend {
+            return Err(CaptureError::InvalidPayload(
+                "unsupported Claude provider checkpoint".to_owned(),
+            ));
+        }
+        let force_replacement = mode == JsonlFamilyProjectionMode::CertifiedAppend
+            && checkpoint
+                .is_some_and(|checkpoint| !self.accepts_direct_append_checkpoint(checkpoint));
         let binding = decode_binding(leaf)?;
         if !source_key(binding.source_root_lineage, &binding.key)?
             .exact_descriptor_eq(leaf.source())
@@ -170,6 +200,11 @@ where
                 leaf.source_path().to_string_lossy(),
             ),
             duplicate_plan: ClaudeDuplicatePlan::default(),
+            force_replacement,
+            append_base_lookup: match mode {
+                JsonlFamilyProjectionMode::CertifiedAppend => base_event_lookup.clone(),
+                _ => None,
+            },
             fallback_identities: match (mode, base_event_lookup) {
                 (JsonlFamilyProjectionMode::CertifiedAppend, Some(base_lookup)) => {
                     JsonlAppendOccurrenceState::for_append(base_lookup)
@@ -195,6 +230,12 @@ struct ClaudeProjector<B: ProviderRuntimeBinding> {
     session: ClaudeSessionMetadata,
     rejections: JsonlRecordRejections,
     duplicate_plan: ClaudeDuplicatePlan,
+    /// Forces a full replacement pass when `CertifiedAppend` receives an
+    /// unrecognized provider checkpoint (for example after a downgrade).
+    force_replacement: bool,
+    /// Base index membership used when a direct append preflight sees only
+    /// the new suffix and must detect identities already certified earlier.
+    append_base_lookup: Option<ProviderBaseEventLookup<B>>,
     fallback_identities: JsonlAppendOccurrenceState<[u8; 32], ProviderBaseEventLookup<B>>,
 }
 
@@ -227,20 +268,24 @@ where
         reader: &mut JsonlReader,
         certified_prefix_end: Option<u64>,
     ) -> std::result::Result<bool, ClaudePreflightError> {
-        preflight::validate_source(
+        let requires_replacement = preflight::validate_source(
             reader,
             &self.source_path,
             &self.binding,
             &self.source,
             self.identities.session_id,
             certified_prefix_end,
+            self.append_base_lookup.as_ref(),
             &mut self.duplicate_plan,
-        )
+        )?;
+        Ok(requires_replacement || self.force_replacement)
     }
 
     fn retry_replacement(&mut self) {
         // Keep the whole-source duplicate plan produced by preflight: the
         // replacement pass needs it to suppress superseded observations.
+        self.force_replacement = false;
+        self.append_base_lookup = None;
         self.session = ClaudeSessionMetadata::new(self.binding.key.clone());
         self.rejections = JsonlRecordRejections::new(
             self.source.clone(),
@@ -388,7 +433,9 @@ where
     }
 
     fn provider_checkpoint(&self) -> Result<Option<TypedKey>> {
-        Ok(None)
+        TypedKey::utf8(APPEND_CHECKPOINT_V1)
+            .map(Some)
+            .map_err(contract)
     }
 
     fn rejected_records(&self) -> u64 {
