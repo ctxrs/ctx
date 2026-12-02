@@ -142,7 +142,9 @@ fn local_codex_logical_sessions(
         snapshots
             .entry(owned.snapshot)
             .or_default()
-            .insert(owned.member, certificate);
+            .entry(owned.member)
+            .or_insert_with(Vec::new)
+            .push(certificate);
     }
 
     for (snapshot, members) in snapshots {
@@ -158,7 +160,7 @@ fn local_codex_logical_sessions(
             identity: manifest.identity,
         };
         crate::io::visit_members(&archive, |member| {
-            let Some(certificate) = members.get(&member.path) else {
+            let Some(certificates) = members.get(&member.path) else {
                 return Ok(());
             };
             let format = member.source.source_format();
@@ -167,30 +169,32 @@ fn local_codex_logical_sessions(
             {
                 return Ok(());
             }
-            let source = certificate.observation().source();
-            if !crate::mapped_source(&binding, &member)?.exact_descriptor_eq(source) {
-                return Ok(());
-            }
-            if member.sha256 != crate::hex(certificate.content_digest()) {
-                return Err(invalid(
-                    "owned archive member differs from committed source",
-                ));
-            }
-            let page = index.core_source_event_page(source, None, 1)?;
-            let Some(event) = page.items.first() else {
-                return Ok(());
-            };
-            let Some(native_id) = event.provider_session_id.as_deref() else {
-                return Ok(());
-            };
-            if let Some(portable) = codex_logical_session_id(&member.source, native_id)? {
-                resolved.insert(
-                    source.identity().digest(),
-                    (
-                        crate::mapped_session(&binding, portable)?,
-                        format == CODEX_ROLLOUT_FORMAT,
-                    ),
-                );
+            for certificate in certificates {
+                let source = certificate.observation().source();
+                if !crate::mapped_source(&binding, &member)?.exact_descriptor_eq(source) {
+                    continue;
+                }
+                if member.sha256 != crate::hex(certificate.content_digest()) {
+                    return Err(invalid(
+                        "owned archive member differs from committed source",
+                    ));
+                }
+                let page = index.core_source_event_page(source, None, 1)?;
+                let Some(event) = page.items.first() else {
+                    continue;
+                };
+                let Some(native_id) = event.provider_session_id.as_deref() else {
+                    continue;
+                };
+                if let Some(portable) = codex_logical_session_id(&member.source, native_id)? {
+                    resolved.insert(
+                        source.identity().digest(),
+                        (
+                            crate::mapped_session(&binding, portable)?,
+                            format == CODEX_ROLLOUT_FORMAT,
+                        ),
+                    );
+                }
             }
             Ok(())
         })?;
