@@ -253,7 +253,8 @@ fn semantic_traversal_progress_display(report: &Value) -> Option<String> {
         .get("sources_total")
         .and_then(Value::as_u64)
         .filter(|total| *total > 0)?;
-    let pct = ((u128::from(done.min(total)) * 100) / u128::from(total)).min(100);
+    let done = done.min(total);
+    let pct = ((u128::from(done) * 100) / u128::from(total)).min(100);
     Some(format!("{done} / {total} sources ({pct}%)"))
 }
 

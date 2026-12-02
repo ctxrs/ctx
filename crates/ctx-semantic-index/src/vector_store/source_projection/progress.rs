@@ -278,8 +278,22 @@ impl SemanticVectorStore {
                                 )
                             })?;
                         if frontier.source_scan_complete {
-                            let next_completed =
-                                sources_completed.saturating_add(1).min(sources_total);
+                            let already_completed = states
+                                .get(source.aggregate.source_identity_digest())
+                                .and_then(Option::as_ref)
+                                .is_some_and(|receipt| {
+                                    super::source_receipt_matches(
+                                        receipt,
+                                        source,
+                                        &generation.contract_fingerprint,
+                                        &generation.semantic_policy_fingerprint,
+                                    )
+                                });
+                            let next_completed = if already_completed {
+                                sources_completed
+                            } else {
+                                sources_completed.saturating_add(1).min(sources_total)
+                            };
                             let mut report = |sequence| {
                                 progress(SourceBackedSemanticProgress {
                                     sequence,

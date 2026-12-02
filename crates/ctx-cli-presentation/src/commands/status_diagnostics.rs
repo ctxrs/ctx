@@ -106,6 +106,7 @@ pub struct RefreshActivity {
     provenance: Provenance,
     stage: Stage,
     reason: RefreshReason,
+    has_explicit_reason: bool,
     semantic_wait_sources: Option<(u64, u64)>,
     providers: Option<Vec<CaptureProvider>>,
     processed_records: Option<u64>,
@@ -148,6 +149,7 @@ impl RefreshActivity {
             provenance: Provenance::parse(&job["trigger_provenance"]),
             stage: Stage::parse(&progress["whole_run_stage"]),
             reason: RefreshReason::parse(&job["reason"]),
+            has_explicit_reason: job.get("reason").and_then(Value::as_str).is_some(),
             semantic_wait_sources: None,
             providers,
             processed_records: (state == RefreshState::Running)
@@ -180,7 +182,9 @@ impl RefreshActivity {
         if matches!(
             self.state,
             RefreshState::AdmissionPending | RefreshState::Queued
-        ) {
+        ) && !self.has_explicit_reason
+            && self.reason == RefreshReason::Unknown
+        {
             self.reason = RefreshReason::WaitingForSemanticCatchUp;
             self.semantic_wait_sources = sources.filter(|(_, total)| *total > 0);
         }
@@ -202,7 +206,8 @@ impl RefreshActivity {
         {
             match self.semantic_wait_sources {
                 Some((done, total)) if total > 0 => {
-                    let pct = ((u128::from(done.min(total)) * 100) / u128::from(total)).min(100);
+                    let done = done.min(total);
+                    let pct = ((u128::from(done) * 100) / u128::from(total)).min(100);
                     format!("waiting for semantic catch-up ({done} / {total} sources, {pct}%)")
                 }
                 _ => "waiting for semantic catch-up".to_owned(),
@@ -297,10 +302,12 @@ impl StatusDiagnosticReport {
             .zip(counter(&observation["semantic"]["sources_total"]))
             .filter(|(_, total)| *total > 0);
         let mut refresh = RefreshActivity::from_job(&observation["refresh"]);
-        if daemon == DaemonState::Running
-            && semantic_status == SemanticJobStatus::BudgetExhausted
-            && semantic_work_remaining == Some(true)
-        {
+        if diagnostic_refresh_waiting_for_semantic(
+            daemon,
+            semantic_status,
+            semantic_work_remaining,
+            observation,
+        ) {
             refresh = refresh.with_semantic_catch_up_wait(semantic_sources);
         }
         Self {
@@ -372,4 +379,33 @@ impl StatusDiagnosticReport {
             },
         })
     }
+}
+
+fn diagnostic_refresh_waiting_for_semantic(
+    daemon: DaemonState,
+    semantic_status: SemanticJobStatus,
+    semantic_work_remaining: Option<bool>,
+    observation: &Value,
+) -> bool {
+    if daemon != DaemonState::Running
+        || observation["daemon"]["semantic_runtime_active"].as_bool() != Some(true)
+        || semantic_status != SemanticJobStatus::BudgetExhausted
+        || semantic_work_remaining != Some(true)
+    {
+        return false;
+    }
+    let current_daemon_run = counter(&observation["daemon"]["started_at_ms"])
+        .filter(|started| *started > 0)
+        .zip(counter(&observation["semantic"]["last_run_at_ms"]))
+        .is_some_and(|(started, run)| run >= started);
+    let same_generation = observation["refresh"]["published_generation"]
+        .as_str()
+        .filter(|generation| !generation.is_empty())
+        .zip(
+            observation["semantic"]["core_generation_id"]
+                .as_str()
+                .filter(|generation| !generation.is_empty()),
+        )
+        .is_some_and(|(published, semantic_gen)| published == semantic_gen);
+    current_daemon_run && same_generation
 }

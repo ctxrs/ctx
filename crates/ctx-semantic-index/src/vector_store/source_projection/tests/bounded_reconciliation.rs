@@ -311,3 +311,123 @@ fn active_source_staging_carries_over_across_core_generation_advances_without_re
     assert_eq!(active_events(&store)?, multi_page_count + 2);
     Ok(())
 }
+
+#[test]
+fn populated_full_rebuild_transition_under_bounded_and_one_completes_without_stale_generation(
+) -> Result<()> {
+    for use_bounded in [true, false] {
+        let fixture = Fixture::new(2)?;
+        let index = fixture.publish(
+            if use_bounded {
+                "populated-full-rebuild-bounded"
+            } else {
+                "populated-full-rebuild-one"
+            },
+            &[(0, bodies("alpha", 2)), (1, bodies("beta", 2))],
+        )?;
+        let mut store = open_store(&fixture.semantic_path)?;
+        let mut builder = CoreBuilder::default();
+        let mut embedder = MarkerEmbedder::default();
+
+        // Populate Flat with active base segments and source receipts first.
+        let initial = store.reconcile_source_backed_index(&index, &mut builder, &mut embedder)?;
+        assert!(initial.ready());
+        assert_eq!(active_events(&store)?, 4);
+
+        // Trigger a full rebuild while Flat is non-empty, forcing a deletion
+        // page followed by `finish_reconciliation_view_coordinated` ->
+        // `compact_coordinated` -> immediate target-source reconciliation.
+        store.record_flat_model_contract_reset()?;
+
+        let mut converged = false;
+        for _ in 0..16 {
+            let outcome = if use_bounded {
+                store.reconcile_source_backed_index_with_budget_and_progress_details(
+                    &index,
+                    &mut builder,
+                    &mut embedder,
+                    &mut || Ok(()),
+                    &mut |_| Ok(()),
+                    SourceBackedReconciliationBudget {
+                        max_boundaries: 16,
+                        max_duration: std::time::Duration::from_secs(60),
+                    },
+                    &mut || false,
+                )?
+            } else {
+                store.reconcile_source_backed_index_one_durable_boundary_with_progress_details(
+                    &index,
+                    &mut builder,
+                    &mut embedder,
+                    &mut || Ok(()),
+                    &mut |_| Ok(()),
+                )?
+            };
+            if outcome.ready() {
+                assert_eq!(outcome.sources_completed(), Some(2));
+                assert_eq!(outcome.sources_total(), Some(2));
+                converged = true;
+                break;
+            }
+        }
+        assert!(
+            converged,
+            "populated full rebuild did not converge (bounded={use_bounded})"
+        );
+        assert_eq!(active_events(&store)?, 4);
+    }
+    Ok(())
+}
+
+#[test]
+fn post_crash_source_finalization_resume_does_not_double_count_completed_source() -> Result<()> {
+    let fixture = Fixture::new(2)?;
+    let index = fixture.publish(
+        "post-crash-no-double-count",
+        &[(0, bodies("alpha", 1)), (1, bodies("beta", 1))],
+    )?;
+    let mut store = open_store(&fixture.semantic_path)?;
+    let mut builder = CoreBuilder::default();
+    let mut embedder = MarkerEmbedder::default();
+
+    // Stage source 0's single page (scan completes).
+    let staged = store.reconcile_source_backed_index_one_durable_boundary_with_progress_details(
+        &index,
+        &mut builder,
+        &mut embedder,
+        &mut || Ok(()),
+        &mut |_| Ok(()),
+    )?;
+    assert!(!staged.ready());
+
+    // Fail right after Flat commits source 0's receipt, leaving frontier still
+    // pointing at source 0 with `source_scan_complete == true`.
+    store.flat.fail_after_source_publication_commit_once();
+    let injected = store.reconcile_source_backed_index_one_durable_boundary_with_progress_details(
+        &index,
+        &mut builder,
+        &mut embedder,
+        &mut || Ok(()),
+        &mut |_| Ok(()),
+    );
+    assert!(injected.is_err());
+
+    // Resume: `states` already counts source 0 as completed, so the progress
+    // callback must report 1 / 2 (never transiently 2 / 2).
+    let mut updates = Vec::new();
+    let resumed = store.reconcile_source_backed_index_one_durable_boundary_with_progress_details(
+        &index,
+        &mut builder,
+        &mut embedder,
+        &mut || Ok(()),
+        &mut |update| {
+            updates.push(update);
+            Ok(())
+        },
+    )?;
+    assert!(!resumed.ready());
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].sources_completed, 1);
+    assert_eq!(updates[0].sources_total, 2);
+    Ok(())
+}

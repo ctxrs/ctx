@@ -485,6 +485,9 @@ ctx_cli_integration_test(
 ctx_cli_integration_test(
     name = "semantic_core_fairness_tests",
     src = "tests/semantic_core_fairness.rs",
+    extra_deps = [
+        "//crates/ctx-daemon-cli:lib",
+    ],
     extra_env = {
         "RUST_TEST_THREADS": "1",
     },

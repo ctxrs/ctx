@@ -220,12 +220,14 @@ fn refresh_report(job: Option<&Value>, generation_id: Option<&str>, daemon: &Val
 }
 
 fn core_waiting_for_semantic_catch_up(
+    job: &Value,
     request_state: Option<&str>,
     generation_id: Option<&str>,
     daemon: &Value,
     semantic_job: Option<&Value>,
 ) -> bool {
     if !matches!(request_state, Some("admission_pending" | "queued"))
+        || job.get("reason").and_then(Value::as_str).is_some()
         || daemon.get("running").and_then(Value::as_bool) != Some(true)
         || daemon
             .pointer("/jobs/semantic_index/enabled")
@@ -351,6 +353,7 @@ fn refresh_report_with_semantic(
             Some("published") if generation_matches => ("ready", None),
             Some("admission_pending" | "queued")
                 if core_waiting_for_semantic_catch_up(
+                    job,
                     request_state,
                     generation_id,
                     daemon,

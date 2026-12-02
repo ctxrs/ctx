@@ -673,28 +673,33 @@ impl SemanticVectorStore {
             .flat
             .active_publication_token()
             .map_err(anyhow::Error::new)?;
-        let carry_over = previous_frontier.as_ref().filter(|previous| {
-            previous.contract_version == SOURCE_CONTRACT_VERSION
-                && previous.contract_fingerprint == fingerprint
-                && previous.semantic_policy_fingerprint == generation.semantic_policy_fingerprint
-                && !previous.removing_source
-                && previous.flat_publication == current_flat
-                && previous
-                    .active_source_identity_digest
-                    .as_deref()
-                    .and_then(|digest| generation.source(digest))
-                    .is_some_and(|source| {
-                        let expected_id = source_reconciliation_id(
-                            &fingerprint,
-                            &generation.semantic_policy_fingerprint,
-                            &source.aggregate,
-                        );
-                        previous.active_source_reconciliation_id.as_deref()
-                            == Some(expected_id.as_str())
-                            && previous.active_source_indexed_documents
-                                == source.aggregate.indexed_documents()
-                    })
-        });
+        let full_rebuild_pending = self.full_rebuild_pending()?;
+        let carry_over = (!full_rebuild_pending)
+            .then_some(previous_frontier.as_ref())
+            .flatten()
+            .filter(|previous| {
+                previous.contract_version == SOURCE_CONTRACT_VERSION
+                    && previous.contract_fingerprint == fingerprint
+                    && previous.semantic_policy_fingerprint
+                        == generation.semantic_policy_fingerprint
+                    && !previous.removing_source
+                    && previous.flat_publication == current_flat
+                    && previous
+                        .active_source_identity_digest
+                        .as_deref()
+                        .and_then(|digest| generation.source(digest))
+                        .is_some_and(|source| {
+                            let expected_id = source_reconciliation_id(
+                                &fingerprint,
+                                &generation.semantic_policy_fingerprint,
+                                &source.aggregate,
+                            );
+                            previous.active_source_reconciliation_id.as_deref()
+                                == Some(expected_id.as_str())
+                                && previous.active_source_indexed_documents
+                                    == source.aggregate.indexed_documents()
+                        })
+            });
         let frontier = if let Some(previous) = carry_over {
             // Preserve durable in-flight staging for an unchanged source across
             // a Core generation advance so interleaving Core refreshes never

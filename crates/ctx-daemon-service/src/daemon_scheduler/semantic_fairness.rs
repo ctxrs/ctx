@@ -43,12 +43,19 @@ impl DaemonSidecarDrain {
         self.semantic_turn_started_at = None;
     }
 
-    pub(super) fn record_fair_turn_boundary(&mut self, job: &serde_json::Value, now: Instant) {
+    pub(super) fn record_fair_turn_boundary(
+        &mut self,
+        job: &serde_json::Value,
+        boundary_started: Instant,
+        now: Instant,
+    ) {
         if !semantic_turn_continues(job) {
             self.clear_fair_turn();
             return;
         }
-        let started = *self.semantic_turn_started_at.get_or_insert(now);
+        let started = *self
+            .semantic_turn_started_at
+            .get_or_insert(boundary_started);
         self.semantic_turn_boundaries_used = self.semantic_turn_boundaries_used.saturating_add(1);
         if self.semantic_turn_boundaries_used >= SEMANTIC_FAIR_TURN_MAX_BOUNDARIES
             || now.saturating_duration_since(started) >= SEMANTIC_FAIR_TURN_MAX_DURATION

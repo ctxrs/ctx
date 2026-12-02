@@ -12,7 +12,7 @@ use {
     semantic_fairness::{DaemonSemanticCatchUpBudget, DaemonSemanticGeneration},
     semantic_progress::{
         bind_semantic_generation, prepare_semantic_retry_for_generation,
-        selected_semantic_contract, semantic_generation_needs_catch_up,
+        selected_semantic_contract, semantic_catch_up_pending, semantic_generation_needs_catch_up,
         semantic_page_continuation_pending,
     },
 };
@@ -147,19 +147,38 @@ where
         if !runtime.history_retry.ready() {
             return Ok(deferred_pending_core_refresh(data_root, runtime));
         }
-        return run_core_refresh(
+        let iteration = run_core_refresh(
             data_root,
             runtime,
             source_refresh,
             generation_published,
             observation,
-        );
+        )?;
+        return Ok(resume_pending_semantic_after_core_refresh(
+            data_root,
+            runtime,
+            &cycle,
+            query_generation,
+            source_refresh,
+            iteration,
+        ));
     }
     if daemon_foreground_query_preempts(query_activity, query_generation) {
         if !daemon_consumer_retry_due(runtime) {
             runtime.consumer_retry_deferral.reset();
             if let Some(activity) = query_activity {
-                activity.cancel_idle_wakeup();
+                if dirty_core_waiting
+                    || semantic_catch_up_pending(
+                        data_root,
+                        runtime,
+                        cycle.semantic_enabled,
+                        cycle.deadline,
+                    )
+                {
+                    activity.wake_daemon_when_idle();
+                } else {
+                    activity.cancel_idle_wakeup();
+                }
             }
             return Ok(DaemonIteration::new(
                 false,
@@ -203,7 +222,14 @@ where
             generation_published,
             observation,
         )? {
-            return Ok(iteration);
+            return Ok(resume_pending_semantic_after_core_refresh(
+                data_root,
+                runtime,
+                &cycle,
+                query_generation,
+                source_refresh,
+                iteration,
+            ));
         }
     }
     if let Some(iteration) = run_pending_core_semantic_catch_up(
@@ -245,7 +271,41 @@ where
         generation_published,
         observation,
     )?
+    .map(|iteration| {
+        resume_pending_semantic_after_core_refresh(
+            data_root,
+            runtime,
+            &cycle,
+            query_generation,
+            source_refresh,
+            iteration,
+        )
+    })
     .unwrap_or_else(|| DaemonIteration::new(false, false, DaemonCycleStateV1::unknown())))
+}
+
+fn resume_pending_semantic_after_core_refresh(
+    data_root: &Path,
+    runtime: &DaemonRuntime,
+    cycle: &DaemonSchedulerCycleContext<'_>,
+    query_generation: Option<u64>,
+    source_refresh: Option<&CoreRefreshEngine>,
+    iteration: DaemonIteration,
+) -> DaemonIteration {
+    if iteration.continue_immediately
+        || !runtime.history_retry.ready()
+        || source_refresh.is_some_and(CoreRefreshEngine::has_pending_request)
+        || !semantic_catch_up_pending(data_root, runtime, cycle.semantic_enabled, cycle.deadline)
+    {
+        return iteration;
+    }
+    if daemon_foreground_query_preempts(cycle.query_activity, query_generation) {
+        if let Some(activity) = cycle.query_activity {
+            activity.wake_daemon_when_idle();
+        }
+        return iteration;
+    }
+    immediate_follow_up(iteration)
 }
 
 fn deferred_pending_core_refresh(data_root: &Path, runtime: &DaemonRuntime) -> DaemonIteration {
@@ -307,6 +367,7 @@ fn run_pending_core_semantic_catch_up(
                 .is_some_and(super::daemon_wakeup::DaemonWakeup::shutdown_requested)
             || cycle.deadline.is_some_and(|limit| Instant::now() >= limit)
     };
+    let boundary_started = Instant::now();
     let job = run_daemon_semantic_job_with_retry_and_yield(
         data_root,
         runtime,
@@ -325,7 +386,7 @@ fn run_pending_core_semantic_catch_up(
     ) {
         runtime
             .sidecar_drain
-            .record_fair_turn_boundary(&job, Instant::now());
+            .record_fair_turn_boundary(&job, boundary_started, Instant::now());
     }
     let did_work = daemon_semantic_job_did_work(&job);
     write_daemon_job_status_unless_deadline_skip(&daemon_semantic_job_path(data_root), &job)?;

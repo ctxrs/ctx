@@ -1413,4 +1413,23 @@ fn refresh_report_distinguishes_semantic_catch_up_wait_from_admission_and_runnin
         Some(&active_semantic),
     );
     assert_eq!(stopped["reason"], "core_refresh_pending");
+
+    // Explicit Core refresh reasons (retry_backoff, daemon_deadline) must not
+    // be overwritten with waiting_for_semantic_catch_up.
+    for explicit_reason in ["retry_backoff", "daemon_deadline"] {
+        let report = refresh_report_with_semantic(
+            Some(&json!({
+                "request_state": "queued",
+                "published_generation": "gen-1",
+                "reason": explicit_reason,
+            })),
+            Some("gen-1"),
+            &daemon,
+            Some(&active_semantic),
+        );
+        assert_eq!(
+            report["reason"], "core_refresh_pending",
+            "explicit job reason {explicit_reason} must not be misclassified as waiting_for_semantic_catch_up"
+        );
+    }
 }

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{path::Path, time::Instant};
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -10,8 +10,9 @@ use crate::{
 };
 
 use super::{
-    daemon_job_should_backoff, daemon_semantic_job_path, read_daemon_job_status,
-    DaemonSemanticGeneration,
+    daemon_consumer_retry_due, daemon_deadline_has_min_budget, daemon_job_should_backoff,
+    daemon_mode_runs_core_semantic_projection, daemon_semantic_job_path, pin_published_generation,
+    read_daemon_job_status, DaemonSemanticGeneration, DAEMON_MIN_REMAINING_FOR_JOB_SECS,
 };
 
 pub(super) fn bind_semantic_generation(
@@ -152,6 +153,52 @@ pub(super) fn prepare_semantic_retry_for_generation(
             runtime.semantic_blocked_job = None;
         }
     }
+}
+
+pub(super) fn semantic_catch_up_pending(
+    data_root: &Path,
+    runtime: &DaemonRuntime,
+    semantic_enabled: bool,
+    deadline: Option<Instant>,
+) -> bool {
+    if !semantic_enabled
+        || !daemon_mode_runs_core_semantic_projection(runtime.config.daemon.mode)
+        || runtime.semantic_blocked_job.is_some()
+        || !daemon_deadline_has_min_budget(deadline, DAEMON_MIN_REMAINING_FOR_JOB_SECS)
+    {
+        return false;
+    }
+    let Ok(Some(generation)) = pin_published_generation(data_root) else {
+        return false;
+    };
+    let Ok(semantic_contract) = selected_semantic_contract(runtime) else {
+        return false;
+    };
+    let generation_id = generation.generation_id();
+    let page_continuation_pending =
+        semantic_page_continuation_pending(data_root, generation_id, &semantic_contract);
+    let retry_due = daemon_consumer_retry_due(runtime);
+    if runtime.sidecar_drain.generation.as_deref() == Some(generation_id)
+        && runtime
+            .sidecar_drain
+            .semantic_attempted_generation
+            .as_deref()
+            == Some(generation_id)
+        && !page_continuation_pending
+        && !retry_due
+    {
+        return false;
+    }
+    if !semantic_generation_needs_catch_up(data_root, generation_id, &semantic_contract) {
+        return false;
+    }
+    let new_generation_pending = runtime.sidecar_drain.generation.as_deref() == Some(generation_id)
+        && runtime
+            .sidecar_drain
+            .semantic_attempted_generation
+            .as_deref()
+            != Some(generation_id);
+    runtime.semantic_retry.ready() || page_continuation_pending || new_generation_pending
 }
 
 pub(super) fn selected_semantic_contract(
