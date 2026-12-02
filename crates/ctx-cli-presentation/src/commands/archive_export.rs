@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use ctx_history_archive::{
     ArchiveIdentity, CoreEventRangeFilters, ExportPreview, ScopeCounts, Selection,
+    DEFAULT_PREVIEW_LIMIT, MAX_PREVIEW_LIMIT,
 };
 use ctx_terminal::sanitize_untrusted_history_body_for_terminal;
 use serde_json::json;
@@ -39,6 +40,12 @@ pub struct ExportArgs {
     /// Include this full Core session digest (repeat to select more).
     #[arg(long, value_parser = digest)]
     session: Vec<String>,
+    /// Maximum number of conversations returned by preview (1-1000).
+    #[arg(long)]
+    limit: Option<usize>,
+    /// Continue preview after this full Core session digest.
+    #[arg(long, value_parser = digest)]
+    after: Option<String>,
 }
 
 pub fn verify(archive: &Path) -> Result<(serde_json::Value, String)> {
@@ -65,6 +72,13 @@ pub fn run(
     root: &Path,
     context: &RenderContext,
 ) -> Result<(serde_json::Value, String)> {
+    if !args.preview && (args.limit.is_some() || args.after.is_some()) {
+        anyhow::bail!("--limit and --after require --preview");
+    }
+    let limit = args.limit.unwrap_or(DEFAULT_PREVIEW_LIMIT);
+    if !(1..=MAX_PREVIEW_LIMIT).contains(&limit) {
+        anyhow::bail!("--limit must be between 1 and {MAX_PREVIEW_LIMIT}");
+    }
     let identity = ArchiveIdentity {
         origin: args.origin.clone(),
         view: args.view.clone(),
@@ -83,11 +97,13 @@ pub fn run(
                 ..CoreEventRangeFilters::default()
             },
         )?;
-        Some(ctx_history_archive::plan_export(
+        Some(ctx_history_archive::plan_export_with_pagination(
             root,
             identity.clone(),
             &explicit,
             &query,
+            limit,
+            args.after.as_deref(),
         )?)
     } else {
         None
@@ -185,6 +201,18 @@ fn preview_text(preview: &ExportPreview, context: &RenderContext) -> String {
         field("Until (exclusive)", &timestamp(Some(until), context));
     }
     field("Conversations", &preview.selected_conversations.to_string());
+    field("Member bytes", &preview.member_bytes.to_string());
+    field(
+        "Preview page",
+        &format!(
+            "limit {}; after {}",
+            preview.preview_limit,
+            preview.preview_after.as_deref().unwrap_or("start")
+        ),
+    );
+    if let Some(next_after) = &preview.next_after {
+        field("Next after", next_after);
+    }
     field(
         "Scope",
         "Counts describe local conversations before identical original members coalesce on export.",
@@ -215,6 +243,9 @@ fn preview_text(preview: &ExportPreview, context: &RenderContext) -> String {
             &[
                 Field::new("Conversation", &conversation.ctx_session_id)
                     .with_value_token(Token::Reference),
+                Field::new("Core session", &conversation.core_session_digest),
+                Field::new("Core source", &conversation.core_source_digest),
+                Field::new("Member bytes", &conversation.member_bytes.to_string()),
                 Field::new("Provider", &conversation.provider),
                 Field::new(
                     "Provider session",
@@ -265,7 +296,13 @@ fn preview_text(preview: &ExportPreview, context: &RenderContext) -> String {
         ));
     }
     if preview.conversations_truncated {
-        document.append(fields(context, &[Field::new("Display", "First 100 conversations shown. Selection is complete; export includes every selected conversation.")]));
+        document.append(fields(
+            context,
+            &[Field::new(
+                "Display",
+                "This page is truncated. Selection is complete; export includes every selected conversation.",
+            )],
+        ));
     }
     document.render_plain()
 }
@@ -342,6 +379,7 @@ mod tests {
             until_unix_ms: Some(200),
             selection_complete: true,
             selected_conversations: 1,
+            member_bytes: 42,
             scope: ScopeCounts {
                 matched_records: 1,
                 retained_records: 3,
@@ -350,6 +388,9 @@ mod tests {
                 ..ScopeCounts::default()
             },
             conversations: vec![ConversationPreview {
+                core_session_digest: "a".repeat(64),
+                core_source_digest: "b".repeat(64),
+                member_bytes: 42,
                 ctx_session_id: "synthetic-session".into(),
                 provider: "synthetic".into(),
                 provider_session_id: Some("provider\u{001b}[31m\n\u{202e}café\u{202c}".into()),
@@ -370,6 +411,9 @@ mod tests {
                 show_session_command: "ctx show session synthetic-session --mode log".into(),
             }],
             conversations_truncated: true,
+            next_after: Some("a".repeat(64)),
+            preview_limit: 100,
+            preview_after: None,
         };
         for width in [32, 48, 80, 120] {
             let context = RenderContext::for_test(

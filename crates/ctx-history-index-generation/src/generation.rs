@@ -36,9 +36,9 @@ use crate::retention::{
     ensure_generation_read_lease_coordinator, try_generation_directory_reclaim_authority,
 };
 use crate::{
-    CandidateActivationFence, CandidatePhysicalProof, DurableAtomicWriteOutcome,
-    DurableMmapDirectory, GenerationError as IndexError, GenerationRetentionLease, Result,
-    ACTIVE_GENERATION_POINTER_FILE, INDEX_GENERATIONS_DIRECTORY,
+    is_generation_directory_name, CandidateActivationFence, CandidatePhysicalProof,
+    DurableAtomicWriteOutcome, DurableMmapDirectory, GenerationError as IndexError,
+    GenerationRetentionLease, Result, ACTIVE_GENERATION_POINTER_FILE, INDEX_GENERATIONS_DIRECTORY,
 };
 const ACTIVE_GENERATION_POINTER_VERSION: u32 = 2;
 const GENERATION_DIRECTORY_PREFIX: &str = "generation-";
@@ -662,15 +662,6 @@ fn reclamation_checkpoint(_stage: ReclamationStage, _path: &Path) -> Result<()> 
     Ok(())
 }
 
-fn is_generation_directory_name(name: &str) -> bool {
-    name.strip_prefix(GENERATION_DIRECTORY_PREFIX)
-        .is_some_and(|suffix| {
-            suffix.len() == 32
-                && suffix
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        })
-}
 #[cfg(test)]
 mod tests {
     use super::*;

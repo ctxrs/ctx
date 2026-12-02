@@ -98,6 +98,7 @@ build_info = {
         "cargo_zigbuild_version": pins["CARGO_ZIGBUILD_VERSION"],
         "macos_sdk_authority": None,
         "macos_sdk_sha256": None,
+        "windows_task_launcher_sha256": None,
         "zig_version": pins["ZIG_VERSION"],
     },
     "representative_cpu_proof": {"profile": None, "qemu_version": None},

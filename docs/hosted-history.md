@@ -69,6 +69,22 @@ is a no-op. A corrected session requires `--expected-predecessors FILE`, a JSON
 object mapping that member's inventory path to its currently imported SHA-256.
 Missing sessions in a later archive do not delete earlier imports.
 
+To preview or reclaim superseded owned archive payloads:
+
+```sh
+ctx --data-root ./recovered-history archive prune --format json
+ctx --data-root ./recovered-history archive prune --apply --format json
+```
+
+Pruning preserves snapshots referenced by the active and retained lexical
+generations and may defer while an older reader holds a generation. It
+reclaims a superseded snapshot only when the current view covers every
+original record in that copy. Preview reports verified eligible payloads and
+their snapshot IDs; apply reports the IDs and logical bytes it removed. A
+staged `.prune` payload is included in both eligible and reclaimed ID lists.
+The command does not change the searchable index or provider history.
+
+
 Local search, conversation details, event enumeration, and locate output expose
 `archive_provenance` with `origin`, `view`, and `label_authority: "archive_creator"`.
 CLI text and MCP text identify these as creator-supplied labels, not verified
@@ -117,8 +133,14 @@ on export.
 structured scope information. An empty selection explicitly reports no matching
 conversations and creates no archive. An interrupted or incomplete traversal
 fails without publishing an archive. At most 100 conversations and eight distinct
-workspace values per displayed conversation are shown; display truncation does
-not truncate selection or counts.
+workspace values per displayed conversation are shown by default. Use `--limit`
+from 1 through 1000 and `--after <core-session-digest>` for preview pagination.
+Pagination changes only the displayed rows. Aggregate selection counts and
+`member_bytes` remain for the complete selection, and `next_after` is returned
+when another page exists. Each displayed conversation includes its full Core
+session and source digests and exact serialized `member_bytes`. These digests
+can be passed directly to `--session` and `--source` on export. Display
+truncation does not truncate selection or counts.
 
 Each invocation pins one generation through selection and export. Separate
 preview and export invocations recompute from their own reported generations, so

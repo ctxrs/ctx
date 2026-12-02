@@ -146,6 +146,7 @@ def main() -> int:
     )
     parser.add_argument("--zig-version", required=True)
     parser.add_argument("--cargo-zigbuild-version", required=True)
+    parser.add_argument("--windows-task-launcher-sha256")
     parser.add_argument("--builder-authority", required=True)
     parser.add_argument("--builder-os", required=True)
     parser.add_argument("--inspector-authority", required=True)
@@ -179,6 +180,11 @@ def main() -> int:
         ):
             raise ValueError("observed toolchain does not match the factory recipe")
         is_macos = selected["os"] == "macos"
+        is_windows = selected["os"] == "windows"
+        if is_windows != bool(args.windows_task_launcher_sha256):
+            raise ValueError("Windows launcher identity is required exactly for Windows targets")
+        if args.windows_task_launcher_sha256 and not re.fullmatch(r"[0-9a-f]{64}", args.windows_task_launcher_sha256):
+            raise ValueError("Windows launcher SHA-256 is malformed")
         if is_macos != bool(args.macos_sdk_sha256):
             raise ValueError("macOS SDK identity is required exactly for macOS targets")
         if is_macos != bool(args.macos_sdk_authority):
@@ -224,6 +230,7 @@ def main() -> int:
                 "macos_sdk_sha256": args.macos_sdk_sha256,
                 "macos_sdk_authority": args.macos_sdk_authority,
                 "zig_version": args.zig_version,
+                "windows_task_launcher_sha256": args.windows_task_launcher_sha256,
             },
             "representative_cpu_proof": {"profile": None, "qemu_version": None},
             "runtime": {

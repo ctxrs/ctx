@@ -882,9 +882,9 @@ pub(crate) use reclaim::reclaim_with_pointer_certifications;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use sidecar::certification_file_for_active;
+use sidecar::certification_file_name;
 pub(crate) use sidecar::certification_path;
 pub use sidecar::reclaim_unreferenced_certifications;
-use sidecar::{certification_file_name, is_generation_directory_name};
 
 #[cfg(test)]
 mod tests;

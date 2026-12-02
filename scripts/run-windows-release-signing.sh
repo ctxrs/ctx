@@ -11,7 +11,7 @@ Usage:
   scripts/run-windows-release-signing.sh KIND ARTIFACT [EVIDENCE_DIR]
 
 Signs one canonical Windows CLI or helper from Linux with the Azure Artifact
-Signing Public Trust profile. KIND is cli or helper. Azure credentials are
+Signing Public Trust profile. KIND is cli, helper, or launcher. Azure credentials are
 acquired only inside this launcher and are exchanged for a short-lived signing
 token before Jsign is invoked.
 USAGE
@@ -119,7 +119,8 @@ fi
 case "${kind}" in
   cli) expected_artifact_name="ctx.exe" ;;
   helper) expected_artifact_name="ctx-pro-windows-x64.exe" ;;
-  *) die "Windows signing kind must be cli or helper" ;;
+  launcher) expected_artifact_name="ctx-task-launcher.exe" ;;
+  *) die "Windows signing kind must be cli, helper, or launcher" ;;
 esac
 [[ "${artifact##*/}" == "${expected_artifact_name}" ]] || \
   die "Windows release artifact must be named ${expected_artifact_name}"
@@ -252,7 +253,7 @@ if ! env -i PATH="/usr/bin:/bin" LANG=C.UTF-8 \
   die "Azure Artifact Signing failed"
 fi
 
-evidence_temporary="${secret_root}/ctx.exe.authenticode.json"
+evidence_temporary="${secret_root}/${expected_artifact_name}.authenticode.json"
 java --source 11 --class-path "${jsign_jar}" \
   "${root_dir}/scripts/release/WindowsAuthenticodeInspect.java" \
   "${signed_work}" "${evidence_temporary}" "${authority}" "${account}" "${profile}" \
