@@ -330,6 +330,14 @@ impl DirtySourceRoutes {
             .min()
     }
 
+    /// True when at least one non-blocked dirty route is awaiting retry after a
+    /// previous refresh failure (including resource/source retry backoffs).
+    pub(super) fn has_pending_retry_failures(&self) -> bool {
+        self.dirty
+            .values()
+            .any(|state| !state.permanently_blocked && state.consecutive_retry_failures > 0)
+    }
+
     #[cfg(test)]
     pub(super) fn next_due_route(&self, now_ms: u64) -> Option<SourceRouteIdentity> {
         self.dirty
@@ -511,6 +519,14 @@ impl DirtySourceRoutes {
         now_ms: u64,
     ) -> Option<u64> {
         self.record_retryable_failure(admission, now_ms)
+    }
+
+    pub(super) fn release_cancelled(&mut self, admission: &DirtySourceRouteAdmission) {
+        if let Some(state) = self.dirty.get_mut(&admission.route) {
+            if admission_matches(state, admission) {
+                state.in_flight = None;
+            }
+        }
     }
 
     fn record_retryable_failure(

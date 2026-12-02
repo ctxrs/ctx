@@ -49,7 +49,7 @@ mod scheduled_import;
 mod sharing;
 mod source_watch;
 mod storage_telemetry;
-mod telemetry;
+pub(crate) mod telemetry;
 mod watch_runtime;
 
 use automatic_upgrade::abort_prepared_automatic_upgrade;

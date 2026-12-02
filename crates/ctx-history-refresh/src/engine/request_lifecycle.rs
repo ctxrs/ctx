@@ -446,6 +446,7 @@ impl CoreRefreshEngine {
                     job: terminal_job,
                     did_work: false,
                     failed: failed_run,
+                    cancelled: false,
                     terminal_persistence_pending: true,
                     scope: refresh_scope,
                     coverage_certificate: None,
@@ -468,6 +469,7 @@ impl CoreRefreshEngine {
                 job: terminal_job,
                 did_work,
                 failed: failed_run,
+                cancelled: false,
                 terminal_persistence_pending: false,
                 scope: refresh_scope,
                 coverage_certificate,
@@ -501,6 +503,49 @@ impl CoreRefreshEngine {
 
         let execution = execute(&request_id, self);
         self.runtime.refresh_execution_finished();
+        if execution
+            .as_ref()
+            .err()
+            .is_some_and(crate::orchestration::is_daemon_shutdown_cancelled)
+        {
+            let mut state = self.lock_state();
+            if let Some(attempt) = find_attempt_mut(&mut state, &request_id) {
+                attempt.snapshot_attempt_history_progress();
+                attempt.attempt_history_progress = None;
+                attempt.state = SourceBackedRefreshState::Queued;
+                attempt.started_at_ms = None;
+                attempt.finished_at_ms = None;
+                attempt.reconciliation_demand = SourceBackedReconciliationDemand::Exhaustive;
+                attempt.progress.phase = "queued".to_owned();
+                attempt.progress.current_source = None;
+                attempt.progress.completed_records = None;
+                attempt.progress.completed_bytes = None;
+                attempt.progress.current_source_progress = None;
+                attempt.whole_run_eta.clear();
+                attempt.failure_type = None;
+                attempt.terminal_outcome = None;
+                attempt.last_error = None;
+                attempt.failure_diagnostic = None;
+            }
+            if let Some(admissions) = state.route_admissions.remove(&request_id) {
+                for admission in &admissions {
+                    state.dirty_routes.release_cancelled(admission);
+                }
+            }
+            state.route_admission_watermarks.remove(&request_id);
+            let cancelled_job = durable_job_json(&state, &request_id)?;
+            let _ = published(&cancelled_job);
+            drop(state);
+            return Some(SourceBackedRefreshRun {
+                job: cancelled_job,
+                did_work: false,
+                failed: false,
+                cancelled: true,
+                terminal_persistence_pending: false,
+                scope: refresh_scope,
+                coverage_certificate: None,
+            });
+        }
         let mut failure_diagnostic = execution.as_ref().err().map_or(
             RefreshFailureDiagnostic::new(FailureStage::Verification, None),
             |error| RefreshFailureDiagnostic::new(FailureStage::Execution, Some(error)),
@@ -793,6 +838,7 @@ impl CoreRefreshEngine {
             job: terminal_job,
             did_work: did_work && !terminal_persistence_pending,
             failed: failed_run,
+            cancelled: false,
             terminal_persistence_pending,
             scope: refresh_scope,
             coverage_certificate: (!terminal_persistence_pending)

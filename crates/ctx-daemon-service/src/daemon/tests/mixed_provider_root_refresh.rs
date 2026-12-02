@@ -622,3 +622,164 @@ fn narrow_selected_routes_refresh_does_not_clear_failed_state_while_automatic_re
     );
     Ok(())
 }
+
+#[test]
+fn paused_automatic_retry_does_not_latch_daemon_failed_forever() -> Result<()> {
+    let mut fixture = MixedFixture::new()?;
+    let mut runtime = DaemonRuntime::default();
+    runtime.config.daemon.mode = crate::config::DaemonMode::SourceRefreshOnly;
+    let args = DaemonRunArgs {
+        loop_interval_seconds: None,
+        max_chunks: None,
+        handle_process_signals: false,
+        force: false,
+        profile: crate::DaemonRunProfile::Persistent,
+        start_mode: None,
+        trigger_command: None,
+        supervisor: crate::DaemonSupervisor::User,
+    };
+    let run_cycle = |runtime: &mut DaemonRuntime, engine: &CoreRefreshEngine, data_root: &Path| {
+        crate::daemon_scheduler::run_daemon_scheduler_cycle_with_activity(
+            &args,
+            data_root,
+            runtime,
+            crate::daemon_scheduler::DaemonSchedulerCycleContext {
+                deadline: None,
+                semantic_enabled: false,
+                query_activity: None,
+                source_refresh: Some(engine),
+            },
+            crate::daemon_scheduler::DaemonSchedulerPorts {
+                generation_published: &crate::test_support::GENERATION_PUBLISHED,
+                semantic: crate::daemon_scheduler::DaemonSemanticJobPorts {
+                    artifact_fetcher: &crate::test_support::ARTIFACT,
+                    config: &crate::test_support::CONFIG,
+                },
+                observation: &crate::test_support::OBSERVATION,
+            },
+        )
+    };
+
+    // Two identical internal failures pause Route A's automatic retry.
+    fixture.fault.store(2, Ordering::SeqCst);
+    fixture.wake(&[0], 1);
+    let first = run_cycle(&mut runtime, &fixture.engine, &fixture.data_root)?;
+    let mut failed = super::super::source_watch::update_daemon_failure_state(false, &first, false);
+    assert!(failed);
+    assert!(fixture
+        .engine
+        .elapse_route_retry_backoff_for_test(&fixture.routes[0])
+        .is_some());
+    let second = run_cycle(&mut runtime, &fixture.engine, &fixture.data_root)?;
+    failed = super::super::source_watch::update_daemon_failure_state(failed, &second, false);
+    assert!(failed);
+    let paused_job = crate::paths_status::read_daemon_job_status(
+        &crate::paths_status::daemon_core_refresh_job_path(&fixture.data_root),
+    )
+    .expect("paused core refresh status");
+    assert_eq!(paused_job["automatic_retry"]["state"], "paused");
+    assert!(
+        !fixture.engine.has_pending_failed_route_retries(),
+        "a permanently paused route has no active automatic retry pending"
+    );
+
+    // A healthy refresh on Route B succeeds and must clear daemon failed state
+    // rather than latching forever on the paused checkpoint.
+    fixture.wake(&[1], 2);
+    let healthy = run_cycle(&mut runtime, &fixture.engine, &fixture.data_root)?;
+    assert!(!healthy.failed);
+    assert!(healthy.core_refresh_succeeded);
+    failed = super::super::source_watch::update_daemon_failure_state(failed, &healthy, false);
+    assert!(
+        !failed,
+        "paused automatic_retry must not latch daemon failed state forever"
+    );
+    Ok(())
+}
+
+#[test]
+fn narrow_refresh_keeps_failed_state_during_resource_unavailable_dirty_route_backoff() -> Result<()>
+{
+    let mut fixture = MixedFixture::new()?;
+    let mut runtime = DaemonRuntime::default();
+    runtime.config.daemon.mode = crate::config::DaemonMode::SourceRefreshOnly;
+    let args = DaemonRunArgs {
+        loop_interval_seconds: None,
+        max_chunks: None,
+        handle_process_signals: false,
+        force: false,
+        profile: crate::DaemonRunProfile::Persistent,
+        start_mode: None,
+        trigger_command: None,
+        supervisor: crate::DaemonSupervisor::User,
+    };
+    let run_cycle = |runtime: &mut DaemonRuntime, engine: &CoreRefreshEngine, data_root: &Path| {
+        crate::daemon_scheduler::run_daemon_scheduler_cycle_with_activity(
+            &args,
+            data_root,
+            runtime,
+            crate::daemon_scheduler::DaemonSchedulerCycleContext {
+                deadline: None,
+                semantic_enabled: false,
+                query_activity: None,
+                source_refresh: Some(engine),
+            },
+            crate::daemon_scheduler::DaemonSchedulerPorts {
+                generation_published: &crate::test_support::GENERATION_PUBLISHED,
+                semantic: crate::daemon_scheduler::DaemonSemanticJobPorts {
+                    artifact_fetcher: &crate::test_support::ARTIFACT,
+                    config: &crate::test_support::CONFIG,
+                },
+                observation: &crate::test_support::OBSERVATION,
+            },
+        )
+    };
+
+    // Route A fails with ResourceUnavailable: job omits automatic_retry, but
+    // dirty_routes holds Route A in active retry backoff.
+    fixture.fault.store(4, Ordering::SeqCst);
+    fixture.wake(&[0], 1);
+    let failed_iter = run_cycle(&mut runtime, &fixture.engine, &fixture.data_root)?;
+    assert!(failed_iter.failed);
+    let mut failed =
+        super::super::source_watch::update_daemon_failure_state(false, &failed_iter, false);
+    assert!(failed);
+    let failed_job = crate::paths_status::read_daemon_job_status(
+        &crate::paths_status::daemon_core_refresh_job_path(&fixture.data_root),
+    )
+    .expect("resource-failed core refresh status");
+    assert!(
+        failed_job.get("automatic_retry").is_none(),
+        "resource failures omit automatic_retry: {failed_job:#}"
+    );
+    assert!(fixture.engine.has_pending_failed_route_retries());
+
+    // An unrelated narrow SelectedRoutes refresh on Route B succeeds, but
+    // Route A's dirty-route retry backoff is still pending so failed must persist.
+    fixture.wake(&[1], 2);
+    let narrow_iter = run_cycle(&mut runtime, &fixture.engine, &fixture.data_root)?;
+    assert!(!narrow_iter.failed);
+    assert!(!narrow_iter.core_refresh_succeeded);
+    failed = super::super::source_watch::update_daemon_failure_state(failed, &narrow_iter, false);
+    assert!(
+        failed,
+        "unrelated narrow refresh must not clear failed state while ResourceUnavailable route backoff is pending"
+    );
+
+    // Once headroom recovers and Route A's retry succeeds, failed clears.
+    fixture.fault.store(3, Ordering::SeqCst);
+    assert!(fixture
+        .engine
+        .elapse_route_retry_backoff_for_test(&fixture.routes[0])
+        .is_some());
+    let recovered_iter = run_cycle(&mut runtime, &fixture.engine, &fixture.data_root)?;
+    assert!(!recovered_iter.failed);
+    assert!(recovered_iter.core_refresh_succeeded);
+    failed =
+        super::super::source_watch::update_daemon_failure_state(failed, &recovered_iter, false);
+    assert!(
+        !failed,
+        "failed state must clear once the backed-off ResourceUnavailable route recovers"
+    );
+    Ok(())
+}

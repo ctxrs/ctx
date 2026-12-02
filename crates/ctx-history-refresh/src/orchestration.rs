@@ -48,6 +48,23 @@ impl PublishedSourceBackedStatePort for RetainedPublishedState<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) struct DaemonShutdownCancelled;
+
+impl std::fmt::Display for DaemonShutdownCancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("daemon shutdown requested")
+    }
+}
+
+impl std::error::Error for DaemonShutdownCancelled {}
+
+pub(crate) fn is_daemon_shutdown_cancelled(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<DaemonShutdownCancelled>().is_some())
+}
+
 pub(super) fn execute_source_backed_refresh(
     executor: &dyn SourceBackedRefreshExecutor,
     data_root: &Path,
@@ -58,7 +75,7 @@ pub(super) fn execute_source_backed_refresh(
     admitted: ctx_history_refresh_execution::AdmittedRefresh,
 ) -> Result<SourceBackedRefreshPublication> {
     if coordinator.runtime.refresh_cancelled() {
-        bail!("daemon shutdown requested");
+        return Err(anyhow::Error::new(DaemonShutdownCancelled));
     }
     let index_root = source_backed_index_root(data_root);
     let attempt_history_progress = coordinator.attempt_history_progress(request_id)?;
@@ -69,7 +86,7 @@ pub(super) fn execute_source_backed_refresh(
     };
     let report_progress = |update: PhysicalRefreshProgressUpdate| {
         if coordinator.runtime.refresh_cancelled() {
-            bail!("daemon shutdown requested");
+            return Err(anyhow::Error::new(DaemonShutdownCancelled));
         }
         coordinator.persist_progress(
             data_root,

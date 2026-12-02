@@ -31,35 +31,28 @@ fn core_refresh_completed(failed: bool, job: &Value) -> bool {
     !failed && job.get("status").and_then(Value::as_str) == Some("completed")
 }
 
-fn core_refresh_has_pending_automatic_retry(job: &Value) -> bool {
-    job.get("automatic_retry")
-        .is_some_and(|retry| !retry.is_null())
-}
-
-fn core_refresh_cancelled_by_shutdown(
-    failed: bool,
-    terminal_persistence_pending: bool,
-    job: &Value,
-) -> bool {
-    failed
-        && !terminal_persistence_pending
-        && job
-            .get("last_error")
-            .and_then(Value::as_str)
-            .is_some_and(|error| error.contains("daemon shutdown requested"))
+fn core_refresh_has_active_automatic_retry(job: &Value) -> bool {
+    matches!(
+        job.get("automatic_retry")
+            .and_then(|retry| retry.get("state"))
+            .and_then(Value::as_str),
+        Some("confirming" | "mixed")
+    )
 }
 
 fn core_refresh_iteration(
     did_work: bool,
     failed: bool,
-    terminal_persistence_pending: bool,
+    cancelled_by_shutdown: bool,
+    coordinator: Option<&CoreRefreshEngine>,
     job: &Value,
 ) -> DaemonIteration {
     let mut iteration = DaemonIteration::new(did_work, failed, daemon_core_cycle_state(job));
-    iteration.cancelled_by_shutdown =
-        core_refresh_cancelled_by_shutdown(failed, terminal_persistence_pending, job);
+    iteration.cancelled_by_shutdown = cancelled_by_shutdown;
+    let has_pending_route_retry = core_refresh_has_active_automatic_retry(job)
+        || coordinator.is_some_and(|coordinator| coordinator.has_pending_failed_route_retries());
     iteration.core_refresh_succeeded =
-        core_refresh_completed(failed, job) && !core_refresh_has_pending_automatic_retry(job);
+        core_refresh_completed(failed, job) && !has_pending_route_retry;
     iteration
 }
 
@@ -70,7 +63,7 @@ fn with_provider_refresh(
     terminal_persistence_pending: bool,
     observation: &dyn crate::DaemonObservationPort,
 ) -> DaemonIteration {
-    if !terminal_persistence_pending {
+    if !terminal_persistence_pending && !iteration.cancelled_by_shutdown {
         if let Some(event) = observation.provider_refresh_event(job, successor_pending) {
             iteration.provider_refresh_events.push(event);
         }
@@ -359,7 +352,7 @@ where
         notify_core_generation_published(data_root, &job, generation_published);
     }
     let iteration =
-        core_refresh_iteration(run.did_work, failed, run.terminal_persistence_pending, &job);
+        core_refresh_iteration(run.did_work, failed, run.cancelled, Some(coordinator), &job);
     Ok(Some(with_provider_refresh(
         iteration,
         &job,
@@ -425,7 +418,8 @@ where
     let iteration = core_refresh_iteration(
         run.did_work,
         run.failed || terminal_persistence_pending,
-        terminal_persistence_pending,
+        run.cancelled,
+        Some(source_refresh),
         &job,
     );
     let iteration = with_provider_refresh(
@@ -493,7 +487,7 @@ where
     }
     let failed = run.failed || terminal_persistence_pending;
     let iteration =
-        core_refresh_iteration(run.did_work, failed, terminal_persistence_pending, &job);
+        core_refresh_iteration(run.did_work, failed, run.cancelled, Some(coordinator), &job);
     if core_refresh_completed(failed, &job) {
         if let Some(generation) = job.get("published_generation").and_then(Value::as_str) {
             runtime
@@ -537,7 +531,7 @@ where
     let job = persist_core_scheduler_status(data_root, coordinator, job)?;
     notify_core_generation_published(data_root, &job, generation_published);
     let failed = daemon_job_failed(&job);
-    let iteration = core_refresh_iteration(did_work, failed, false, &job);
+    let iteration = core_refresh_iteration(did_work, failed, false, coordinator, &job);
     let published_generation = core_refresh_completed(failed, &job)
         .then(|| {
             job.get("published_generation")
