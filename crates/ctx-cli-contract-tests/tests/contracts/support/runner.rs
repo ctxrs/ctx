@@ -14,6 +14,62 @@ pub(super) const PERSISTENT_DAEMON_TEST_ROOT_MARKER: &str = ".ctx-test-owned-dae
 const BOUND_CTX_BINARY_TEST_ROOT_MARKER: &str = ".ctx-test-bound-binary";
 const READY_CTX_BINARY_TEST_ROOT_MARKER: &str = ".ctx-test-copy-ready";
 
+#[cfg(not(ctx_cli_bazel_test))]
+static TRACKED_TEMP_DIRS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(not(ctx_cli_bazel_test))]
+fn track_tempdir(path: &Path) {
+    let mut tracked = TRACKED_TEMP_DIRS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    tracked.retain(|entry| entry.exists());
+    tracked.push(path.to_path_buf());
+}
+
+#[cfg(not(ctx_cli_bazel_test))]
+fn cleanup_tracked_tempdirs(extra: Option<&Path>) {
+    let mut paths = {
+        let mut tracked = TRACKED_TEMP_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *tracked)
+    };
+    if let Some(extra) = extra {
+        if !paths.iter().any(|path| path == extra) {
+            paths.push(extra.to_path_buf());
+        }
+    }
+    for path in paths {
+        remove_tempdir_best_effort(&path);
+    }
+}
+
+#[cfg(not(ctx_cli_bazel_test))]
+fn remove_tempdir_best_effort(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    #[cfg(unix)]
+    make_tree_writable_best_effort(path);
+    let _ = fs::remove_dir_all(path);
+}
+
+#[cfg(all(not(ctx_cli_bazel_test), unix))]
+fn make_tree_writable_best_effort(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    let Ok(entries) = fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        if entry_path.is_dir() && !entry_path.is_symlink() {
+            make_tree_writable_best_effort(&entry_path);
+        }
+    }
+}
+
 pub(crate) fn tempdir() -> TempDir {
     let temp_root = fs::canonicalize(std::env::temp_dir())
         .expect("system temporary directory should be canonicalizable");
@@ -27,6 +83,8 @@ pub(crate) fn tempdir() -> TempDir {
 
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
     }
+    #[cfg(not(ctx_cli_bazel_test))]
+    track_tempdir(temp.path());
     temp
 }
 
@@ -56,7 +114,7 @@ pub(crate) fn ctx(temp: &TempDir) -> Command {
     let binary = if copied {
         copied_ctx_binary(temp)
     } else {
-        ctx_binary()
+        ctx_binary(temp)
     };
     ctx_from_binary(temp, &binary)
 }
@@ -65,9 +123,10 @@ pub(crate) fn data_root(temp: &TempDir) -> PathBuf {
     temp.path().join("ctx-data")
 }
 
-fn ctx_binary() -> PathBuf {
+fn ctx_binary(_temp: &TempDir) -> PathBuf {
     #[cfg(not(ctx_cli_bazel_test))]
     if std::env::var_os("CARGO_BIN_EXE_ctx").is_none() {
+        cleanup_tracked_tempdirs(Some(_temp.path()));
         eprintln!("skipping Bazel-owned CLI contract: CARGO_BIN_EXE_ctx is unset");
         std::process::exit(0);
     }
@@ -229,7 +288,7 @@ pub(crate) fn apply_hermetic_env(command: &mut Command, temp: &TempDir) {
 pub(crate) fn copied_ctx_binary(temp: &TempDir) -> PathBuf {
     let target = test_binary_copy_path(temp);
     if !target.exists() {
-        let source = ctx_binary();
+        let source = ctx_binary(temp);
         copied_binary(temp, &source);
     }
     ensure_copied_ctx_binary_is_executable(temp, &target);
@@ -419,4 +478,28 @@ pub(crate) fn success_stdout(command: &mut Command) -> String {
 pub(crate) fn failure_stderr(command: &mut Command) -> String {
     let stderr = command.assert().failure().get_output().stderr.clone();
     String::from_utf8(stderr).unwrap()
+}
+
+#[cfg(all(test, not(ctx_cli_bazel_test)))]
+#[test]
+fn missing_ctx_binary_cleanup_removes_nested_tempdirs_including_readonly() {
+    let dir = Builder::new()
+        .prefix("ctx-cleanup-regression-")
+        .tempdir()
+        .unwrap()
+        .keep();
+    let nested = dir.join("readonly-bin");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("ctx"), b"stub").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    remove_tempdir_best_effort(&dir);
+    assert!(
+        !dir.exists(),
+        "cleanup helper must remove scratch directory {}",
+        dir.display()
+    );
 }
