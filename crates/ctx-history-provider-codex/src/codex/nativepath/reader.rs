@@ -147,8 +147,9 @@ mod terminal;
 
 use checkpoint::*;
 pub(crate) use checkpoint::{
-    opened_file_observation as opened_codex_file_observation, opened_file_prefix_sha256,
-    reopen_codex_source_capability, revalidate_codex_catalog_source_capability,
+    opened_file_observation_allow_append as opened_codex_file_observation_allow_append,
+    opened_file_prefix_sha256, reopen_codex_source_capability,
+    revalidate_codex_catalog_source_capability,
 };
 use identity::*;
 use terminal::*;

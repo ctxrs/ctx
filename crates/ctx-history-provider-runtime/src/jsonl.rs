@@ -14,10 +14,11 @@ use crate::{
 pub use ctx_history_jsonl::FallbackEventIdentityMode;
 pub use ctx_history_jsonl::{
     bounded_checkpoint_fits, fit_jsonl_activity, jsonl_prefix_digest as prefix_digest,
-    jsonl_single_file_inventory, jsonl_terminal_call_id_digest,
+    jsonl_single_file_frozen_inventory, jsonl_single_file_inventory, jsonl_terminal_call_id_digest,
     new_jsonl_prefix_hasher as new_prefix_hasher, observe_opened_file,
-    observe_opened_file_allow_append, observe_opened_file_leaf, ordered_pending_exchange_entries,
-    read_bounded_record, read_bounded_record_complete_and_prefix_sha256,
+    observe_opened_file_allow_append, observe_opened_file_frozen_opening, observe_opened_file_leaf,
+    opened_file_frozen_prefix_sha256, ordered_pending_exchange_entries, read_bounded_record,
+    read_bounded_record_complete_and_prefix_sha256,
     read_bounded_record_full_complete_and_prefix_sha256, read_bounded_record_unhashed,
     remember_pending_exchange, restore_hash_pending_exchange_entries,
     restore_ordered_pending_exchange_entries, selected_content_fits as jsonl_selected_content_fits,
@@ -43,6 +44,7 @@ pub use ctx_history_jsonl::{
     set_after_jsonl_append_observation_route_binding_hook, set_after_jsonl_prefix_hash_hook,
     set_after_jsonl_semantic_preflight_hook, set_after_second_jsonl_prefix_hash_hook,
     set_after_standard_zstd_snapshot_hook, set_before_jsonl_terminal_physical_revalidation_hook,
+    track_jsonl_prefix_hash_bytes,
 };
 
 pub type ProviderJsonlReader = ctx_history_jsonl::JsonlReader<CaptureError>;

@@ -9,13 +9,13 @@ use crate::provider::source_backed::{ProviderBaseEventLookup, ProviderRuntimeBin
 use crate::{
     provider::source_backed::{
         family::jsonl::{
-            observe_opened_file, observe_opened_file_allow_append, probe_records_until,
-            JsonlFamilyAdapter, JsonlFamilyAppendMode, JsonlFamilyExecutionIo,
-            JsonlFamilyInventory, JsonlFamilyInventoryMode, JsonlFamilyLeaf,
-            JsonlFamilyMembershipObservation, JsonlFamilyOpenedMember, JsonlFamilyProjectionMode,
-            JsonlFamilyRejectedLeaf, JsonlFamilyRootMissingMode, JsonlFamilySemanticExecutor,
-            JsonlFamilySemanticPage, JsonlFamilySemanticPreflight, JsonlFamilySemanticSummary,
-            JsonlFamilyWorkerContext, JsonlFileObservation, JsonlRecordFraming,
+            observe_opened_file_allow_append, probe_records_until, JsonlFamilyAdapter,
+            JsonlFamilyAppendMode, JsonlFamilyExecutionIo, JsonlFamilyInventory,
+            JsonlFamilyInventoryMode, JsonlFamilyLeaf, JsonlFamilyMembershipObservation,
+            JsonlFamilyOpenedMember, JsonlFamilyProjectionMode, JsonlFamilyRejectedLeaf,
+            JsonlFamilyRootMissingMode, JsonlFamilySemanticExecutor, JsonlFamilySemanticPage,
+            JsonlFamilySemanticPreflight, JsonlFamilySemanticSummary, JsonlFamilyWorkerContext,
+            JsonlFileObservation, JsonlRecordFraming,
         },
         SourceBackedRouteErrorKind,
     },
@@ -32,7 +32,7 @@ fn observe_generation_source_capability_v0(
 ) -> Result<JsonlFileObservation> {
     let opened = reopen_codex_source_capability(source)?;
     revalidate_codex_catalog_source_capability(source, &opened)?;
-    let admitted = observe_opened_file(&source.source_path, &opened)?;
+    let admitted = observe_opened_file_allow_append(&source.source_path, &opened)?;
     let current = observe_opened_file_allow_append(&source.source_path, &opened)?;
     if !admitted.admits_frozen_prefix_in(&current) {
         return Err(CaptureError::SourceChangedDuringCapture);
@@ -178,6 +178,7 @@ fn codex_quarantined_rollout_source_key(
 #[derive(Default)]
 struct CodexSessionJsonlFamilyStateV0 {
     plans: HashMap<SourceKey, CodexSessionPlanV0>,
+    coalesced_paths: BTreeSet<PathBuf>,
 }
 
 struct CodexSessionSemanticExecutorV0<B: ProviderRuntimeBinding> {
@@ -361,6 +362,7 @@ fn prepare_codex_session_jsonl_scans_v0<B: ProviderRuntimeBinding>(
 fn install_prepared_state_v0(
     state: &Mutex<CodexSessionJsonlFamilyStateV0>,
     plans: &[CodexSessionPlanV0],
+    coalesced_paths: BTreeSet<PathBuf>,
     _completed_stage: bool,
 ) -> Result<()> {
     let mut state = state.lock().map_err(|_| codex_family_state_error())?;
@@ -369,6 +371,7 @@ fn install_prepared_state_v0(
         .cloned()
         .map(|plan| (plan.1.clone(), plan))
         .collect();
+    state.coalesced_paths = coalesced_paths;
     Ok(())
 }
 
@@ -379,6 +382,7 @@ fn missing_codex_inventory_v0(
 ) -> Result<JsonlFamilyInventory> {
     let mut state = state.lock().map_err(|_| codex_family_state_error())?;
     state.plans.clear();
+    state.coalesced_paths.clear();
     JsonlFamilyInventory::missing(CaptureProvider::Codex, route_path)
 }
 
@@ -513,7 +517,12 @@ impl<B: ProviderRuntimeBinding> CodexSessionJsonlFamilyAdapterV0<B> {
             leaves,
             rejected_leaves,
         )?;
-        install_prepared_state_v0(&self.state, &plans, completed_stage)?;
+        install_prepared_state_v0(
+            &self.state,
+            &plans,
+            prepared.coalesced_paths,
+            completed_stage,
+        )?;
         Ok(inventory)
     }
 
@@ -555,7 +564,12 @@ impl<B: ProviderRuntimeBinding> CodexSessionJsonlFamilyAdapterV0<B> {
         }
         let inventory =
             JsonlFamilyInventory::present(CaptureProvider::Codex, route_path, authority, leaves)?;
-        install_prepared_state_v0(&self.state, &plans, completed_stage)?;
+        install_prepared_state_v0(
+            &self.state,
+            &plans,
+            prepared.coalesced_paths,
+            completed_stage,
+        )?;
         Ok(inventory)
     }
 
@@ -729,7 +743,35 @@ impl<B: ProviderRuntimeBinding> JsonlFamilyAdapter for CodexSessionJsonlFamilyAd
     ) -> Result<JsonlFamilyMembershipObservation> {
         self.run_pending_stage_observer()?;
         if self.generation.is_session_tree() {
-            let mut observation = JsonlFamilyMembershipObservation::observe_authorities(opening)?;
+            let mut observation =
+                JsonlFamilyMembershipObservation::observe_frozen_authorities(opening)?;
+            let mut provisional_zero_byte_accepted =
+                std::collections::HashMap::<PathBuf, SourceKey>::new();
+            let mut provisional_pending_paths = BTreeSet::<PathBuf>::new();
+            for leaf in opening.accepted_leaves() {
+                if leaf.observation().length() == 0 {
+                    observation.clear_provisional_source_hint(leaf.source_path());
+                    provisional_zero_byte_accepted
+                        .insert(leaf.source_path().to_path_buf(), leaf.source().clone());
+                }
+            }
+            for leaf in opening.pending_leaves() {
+                observation.clear_provisional_source_hint(leaf.source_path());
+                provisional_pending_paths.insert(leaf.source_path().to_path_buf());
+            }
+            let mut claimed = opening
+                .members()
+                .iter()
+                .filter(|member| !provisional_pending_paths.contains(member.source_path()))
+                .filter_map(|member| member.source())
+                .map(SourceKey::exact_descriptor_digest)
+                .collect::<std::collections::HashSet<_>>();
+            let coalesced_paths = self
+                .state
+                .lock()
+                .map_err(|_| codex_family_state_error())?
+                .coalesced_paths
+                .clone();
             let rejected_paths = opening
                 .quarantined_leaves()
                 .map(JsonlFamilyRejectedLeaf::source_path)
@@ -738,13 +780,22 @@ impl<B: ProviderRuntimeBinding> JsonlFamilyAdapter for CodexSessionJsonlFamilyAd
                 .unbound_routes()
                 // Rejected members already have a diagnostic. In particular,
                 // an unopened member must remain fenced by parent enumeration,
-                // never reopened to guess its native session identity.
-                .filter(|(path, _, _)| !rejected_paths.contains(path))
+                // never reopened to guess its native session identity. Paths
+                // intentionally coalesced at opening (e.g. a `.jsonl.zst`
+                // shadowed by `.jsonl`) are already represented by the winning
+                // opening leaf.
+                .filter(|(path, _, _)| {
+                    !rejected_paths.contains(path) && !coalesced_paths.contains(*path)
+                })
                 .map(|(path, authority, authority_path)| {
                     (path.to_path_buf(), authority, authority_path.to_path_buf())
                 })
                 .collect::<Vec<_>>();
             for (path, authority, authority_path) in candidates {
+                if !crate::provider::codex::catalog::is_codex_session_rollout_path(&path) {
+                    observation.ignore_non_candidate_route(&path);
+                    continue;
+                }
                 if let Some(native_session_id) =
                     super::catalog::codex_terminal_native_session_id_hint(
                         &path,
@@ -755,7 +806,19 @@ impl<B: ProviderRuntimeBinding> JsonlFamilyAdapter for CodexSessionJsonlFamilyAd
                     let source_root_lineage = self.generation.source_root_lineage();
                     let source_key =
                         codex_source_key_for_path(source_root_lineage, &native_session_id, &path)?;
+                    if let Some(opening_source) = provisional_zero_byte_accepted.get(&path) {
+                        if !source_key.exact_descriptor_eq(opening_source) {
+                            return Err(CaptureError::SourceChangedDuringCapture);
+                        }
+                    } else if claimed.contains(&source_key.exact_descriptor_digest()) {
+                        return Err(CaptureError::SourceChangedDuringCapture);
+                    }
+                    claimed.insert(source_key.exact_descriptor_digest());
                     observation.bind_source_hint(path, source_key);
+                } else if provisional_zero_byte_accepted.contains_key(&path)
+                    || provisional_pending_paths.contains(&path)
+                {
+                    observation.mark_unidentified_route(&path);
                 }
             }
             Ok(observation)

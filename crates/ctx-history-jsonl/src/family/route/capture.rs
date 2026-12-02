@@ -1,4 +1,5 @@
 use super::*;
+use crate::JsonlMutableFirstRecord;
 
 mod admission;
 mod first_record;
@@ -41,9 +42,10 @@ fn disposition_terminal_proof<R: JsonlFamilyRuntime>(
     authority_path: &Path,
     observation: &JsonlFileObservation,
     frozen_prefix_sha256: Option<[u8; 32]>,
+    mutable_first_record: Option<JsonlMutableFirstRecord>,
 ) -> JsonlResult<JsonlFamilyTerminalProof<JsonlRuntimeError<R>>, JsonlRuntimeError<R>> {
     if let Some(digest) = frozen_prefix_sha256 {
-        return JsonlFamilyTerminalProof::frozen_prefix_path(
+        return JsonlFamilyTerminalProof::frozen_prefix_path_with_mutable_first_record(
             source_path.to_path_buf(),
             Arc::clone(exact_member_authority(
                 &opening.authorities,
@@ -53,6 +55,7 @@ fn disposition_terminal_proof<R: JsonlFamilyRuntime>(
             authority_path.to_path_buf(),
             observation.clone(),
             digest,
+            mutable_first_record,
         );
     }
     JsonlFamilyTerminalProof::exact_admitted_path(
@@ -141,7 +144,7 @@ pub fn jsonl_family_driver<R: JsonlFamilyRuntime>(
                     || (opening.revalidate_root_same_object().is_ok()
                         && publication_adapter
                             .observe_terminal_membership(&publication_root, opening)
-                            .is_ok()))
+                            .is_ok_and(|membership| membership.unobserved_routes_present())))
         })
     })
     .with_fallible_complete_inventory_revalidation(move |expected| {
@@ -467,6 +470,7 @@ pub(super) fn capture<R: JsonlFamilyRuntime>(
                         leaf.authority_path.as_path(),
                         observation,
                         None,
+                        None,
                     )
                 })
             }
@@ -475,17 +479,25 @@ pub(super) fn capture<R: JsonlFamilyRuntime>(
                 leaf.authority_path.as_path(),
                 &leaf.observation,
                 leaf.frozen_prefix_sha256,
+                leaf.mutable_first_record,
             )),
             JsonlFamilyInventoryMember::Accepted { .. } => None,
         })
         .map(
-            |(source_path, authority_path, observation, frozen_prefix_sha256)| {
+            |(
+                source_path,
+                authority_path,
+                observation,
+                frozen_prefix_sha256,
+                mutable_first_record,
+            )| {
                 disposition_terminal_proof::<R>(
                     &opening,
                     source_path,
                     authority_path,
                     observation,
                     frozen_prefix_sha256,
+                    mutable_first_record,
                 )
             },
         )

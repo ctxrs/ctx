@@ -13,7 +13,9 @@ use crate::common::io::{
 use crate::{CaptureError, Result, CODEX_SESSION_SOURCE_FORMAT};
 use ctx_history_capture_model::time::{parse_rfc3339_utc, system_time_ms};
 
-use crate::provider::codex::nativepath::{opened_codex_file_observation, CodexFileObservation};
+use crate::provider::codex::nativepath::{
+    opened_codex_file_observation_allow_append, CodexFileObservation,
+};
 use crate::provider::codex::session_meta::{
     select_codex_session_meta_owner, CodexSessionMetaIdentity,
     MAX_CODEX_SESSION_META_PREFIX_RECORDS,
@@ -66,8 +68,8 @@ pub(crate) fn catalog_codex_explicit_session_opened(
     path: &Path,
     opened: &OpenedProviderSourceFile,
 ) -> Result<CatalogSession> {
-    let observation = opened_codex_file_observation(path, opened.file())?;
-    opened.revalidate()?;
+    let observation = opened_codex_file_observation_allow_append(path, opened.file())?;
+    opened.revalidate_same_object()?;
     catalog_codex_session_opened(
         path,
         opened,
@@ -175,17 +177,22 @@ fn catalog_codex_session_opened(
 fn read_codex_session_meta_from_opened(
     path: &Path,
     opened: &OpenedProviderSourceFile,
-    compressed_length: u64,
+    observation_length: u64,
 ) -> Result<Option<Value>> {
-    let session_meta = read_codex_session_meta(path, opened, compressed_length)?;
-    opened.revalidate()?;
-    Ok(session_meta)
+    let first = read_codex_session_meta(path, opened, observation_length)?;
+    opened.revalidate_same_object()?;
+    let second = read_codex_session_meta(path, opened, observation_length)?;
+    opened.revalidate_same_object()?;
+    if first != second {
+        return Err(CaptureError::SourceChangedDuringCapture);
+    }
+    Ok(first)
 }
 
 fn read_codex_session_meta(
     path: &Path,
     opened: &OpenedProviderSourceFile,
-    compressed_length: u64,
+    observation_length: u64,
 ) -> Result<Option<Value>> {
     let mut file = opened.file().try_clone()?;
     file.seek(SeekFrom::Start(0))?;
@@ -194,10 +201,11 @@ fn read_codex_session_meta(
     let expected_owner = codex_canonical_session_id_from_path(path);
     if !is_codex_compressed_session_rollout_path(path) {
         return read_codex_session_meta_from_reader(
-            BufReader::new(file),
+            BufReader::new(file.take(observation_length)),
             expected_owner.as_deref(),
         );
     }
+    let compressed_length = observation_length;
     if compressed_length == 0
         || compressed_length > ctx_history_jsonl::MAX_STANDARD_ZSTD_COMPRESSED_BYTES
     {
@@ -206,8 +214,18 @@ fn read_codex_session_meta(
             ctx_history_jsonl::MAX_STANDARD_ZSTD_COMPRESSED_BYTES,
         )));
     }
+    if opened.file().metadata()?.len() < compressed_length {
+        return Err(CaptureError::SourceChangedDuringCapture);
+    }
     let mut decoder =
         zstd::stream::read::Decoder::new(file.take(compressed_length)).map_err(|error| {
+            if opened
+                .file()
+                .metadata()
+                .is_ok_and(|metadata| metadata.len() < compressed_length)
+            {
+                return CaptureError::SourceChangedDuringCapture;
+            }
             CaptureError::InvalidPayload(format!(
                 "invalid Codex compressed catalog source header: {error}"
             ))
@@ -220,7 +238,8 @@ fn read_codex_session_meta(
         .map_err(|error| match error {
             // Zstandard reports malformed/truncated frames through io::Error.
             // Preserve real filesystem errors instead of quarantining a
-            // resource failure as corrupt input.
+            // resource failure as corrupt input, and treat mid-probe
+            // truncation below `compressed_length` as retryable churn.
             CaptureError::Io(error)
                 if error.raw_os_error().is_none()
                     && matches!(
@@ -230,6 +249,13 @@ fn read_codex_session_meta(
                             | std::io::ErrorKind::UnexpectedEof
                     ) =>
             {
+                if opened
+                    .file()
+                    .metadata()
+                    .is_ok_and(|metadata| metadata.len() < compressed_length)
+                {
+                    return CaptureError::SourceChangedDuringCapture;
+                }
                 CaptureError::InvalidPayload(format!(
                     "corrupt or truncated Codex compressed catalog source: {error}"
                 ))
@@ -320,6 +346,28 @@ fn codex_session_meta_identity(value: &Value) -> Option<CodexSessionMetaIdentity
         root_native_session_id,
         session_relationship,
     })
+}
+
+/// Returns whether a raw `.jsonl` rollout contains at least one newline-
+/// terminated line within `observation_length` bytes. Used by terminal
+/// membership probes so an in-progress header write does not fall back to a
+/// filename stem while deletions are staged.
+pub(crate) fn codex_raw_jsonl_has_complete_first_record(
+    opened: &OpenedProviderSourceFile,
+    observation_length: u64,
+) -> Result<bool> {
+    if observation_length == 0 {
+        return Ok(false);
+    }
+    let mut file = opened.file().try_clone()?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::new(file.take(observation_length));
+    let mut line = Vec::new();
+    match read_provider_jsonl_line_or_skip_oversized(&mut reader, &mut line)? {
+        ProviderJsonlLineRead::Eof => Ok(false),
+        ProviderJsonlLineRead::Oversized { .. } => Ok(true),
+        ProviderJsonlLineRead::Line { .. } => Ok(line.ends_with(b"\n")),
+    }
 }
 
 /// Reads only the bounded session-meta prefix needed to identify a newly
@@ -752,5 +800,135 @@ mod tests {
         value["payload"]["forked_from_id"] = json!("conflicting-explicit-parent");
         let identity = codex_session_meta_identity(&value).unwrap();
         assert_eq!(select_codex_session_meta_owner(&[identity], None), None);
+    }
+
+    #[test]
+    fn raw_jsonl_session_meta_probe_is_bounded_by_observation_length() {
+        use std::io::Write;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("growing-rollout.jsonl");
+        let full_line = serde_json::to_vec(&json!({
+            "timestamp": "2026-08-18T01:00:00Z",
+            "type": "session_meta",
+            "payload": {
+                "id": "019fb000-0000-7000-8000-000000000099",
+                "timestamp": "2026-08-18T01:00:00Z"
+            }
+        }))
+        .unwrap();
+        let half = full_line.len() / 2;
+        std::fs::write(&path, &full_line[..half]).unwrap();
+        let opened = open_provider_source_file(&path).unwrap();
+
+        // Append the rest of the header after opening; probing at the opening
+        // observation length must stay bounded and never fail `SourceChanged`.
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writer.write_all(&full_line[half..]).unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer.flush().unwrap();
+
+        assert_eq!(
+            probe_codex_native_session_id(&path, &opened, half as u64).unwrap(),
+            None
+        );
+        let full_len = (full_line.len() + 1) as u64;
+        assert_eq!(
+            probe_codex_native_session_id(&path, &opened, full_len)
+                .unwrap()
+                .as_deref(),
+            Some("019fb000-0000-7000-8000-000000000099")
+        );
+    }
+
+    #[test]
+    fn explicit_codex_catalog_tolerates_append_after_open() {
+        use std::io::Write;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("explicit-rollout.jsonl");
+        let meta = serde_json::to_string(&json!({
+            "timestamp": "2026-08-18T01:00:00Z",
+            "type": "session_meta",
+            "payload": {
+                "id": "019fb000-0000-7000-8000-00000000009a",
+                "timestamp": "2026-08-18T01:00:00Z"
+            }
+        }))
+        .unwrap();
+        std::fs::write(&path, format!("{meta}\n")).unwrap();
+        let opened = open_provider_source_file(&path).unwrap();
+
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(
+            writer,
+            "{}",
+            json!({
+                "timestamp": "2026-08-18T01:00:01Z",
+                "type": "response_item",
+                "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "live"}]}
+            })
+        )
+        .unwrap();
+        writer.flush().unwrap();
+
+        let cataloged = catalog_codex_explicit_session_opened(&path, &opened).unwrap();
+        assert_eq!(
+            cataloged.external_session_id.as_deref(),
+            Some("019fb000-0000-7000-8000-00000000009a")
+        );
+    }
+
+    #[test]
+    fn zstd_session_meta_probe_truncation_reports_source_changed() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rollout-truncated.jsonl.zst");
+        let payload = format!(
+            "{}\n",
+            json!({
+                "timestamp": "2026-08-18T01:00:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": "019fb000-0000-7000-8000-00000000009b",
+                    "timestamp": "2026-08-18T01:00:00Z"
+                }
+            })
+        );
+        let compressed = zstd::stream::encode_all(payload.as_bytes(), 1).unwrap();
+        let full_len = compressed.len() as u64;
+        std::fs::write(&path, &compressed).unwrap();
+        let opened = open_provider_source_file(&path).unwrap();
+
+        // Truncate the open `.jsonl.zst` below the previously observed length
+        // before probing: must surface as retryable `SourceChangedDuringCapture`,
+        // never `InvalidPayload`.
+        let truncated_len = (full_len / 2).max(1);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(truncated_len)
+            .unwrap();
+        let error = probe_codex_native_session_id(&path, &opened, full_len).unwrap_err();
+        assert!(
+            matches!(error, CaptureError::SourceChangedDuringCapture),
+            "expected SourceChangedDuringCapture on mid-probe zstd truncation, got: {error:?}"
+        );
+
+        // Truly corrupt bytes at the full observed length still fail InvalidPayload.
+        std::fs::write(&path, vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0xff, 0xff, 0xff]).unwrap();
+        let corrupt = open_provider_source_file(&path).unwrap();
+        let corrupt_len = corrupt.file().metadata().unwrap().len();
+        let error = probe_codex_native_session_id(&path, &corrupt, corrupt_len).unwrap_err();
+        assert!(
+            matches!(error, CaptureError::InvalidPayload(_)),
+            "expected InvalidPayload on corrupt zstd bytes, got: {error:?}"
+        );
     }
 }

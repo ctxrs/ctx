@@ -1,5 +1,5 @@
 use std::{
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
 };
 
@@ -370,11 +370,13 @@ fn certified_jsonl_value_matching(
     mut matches: impl FnMut(&Value) -> bool,
 ) -> Option<Value> {
     let file = open_provider_source_file(path).ok()?;
-    let mut reader = BufReader::new(file.file().try_clone().ok()?);
+    let opening_len = file.len();
+    let mut reader = BufReader::new(file.file().try_clone().ok()?.take(opening_len));
     let mut record = Vec::new();
     let mut probed_bytes = 0_usize;
     for _ in 0..max_records {
         record.clear();
+        let record_start = probed_bytes;
         let mut terminated = false;
         loop {
             let available = reader.fill_buf().ok()?;
@@ -402,20 +404,31 @@ fn certified_jsonl_value_matching(
         if record.is_empty() {
             break;
         }
-        while matches!(record.last(), Some(b'\n') | Some(b'\r')) {
-            record.pop();
+        let wire_len = record.len();
+        let mut trimmed_end = wire_len;
+        while trimmed_end > 0 && matches!(record[trimmed_end - 1], b'\n' | b'\r') {
+            trimmed_end -= 1;
         }
-        if let Ok(value) = serde_json::from_slice::<Value>(&record) {
+        if let Ok(value) = serde_json::from_slice::<Value>(&record[..trimmed_end]) {
             if matches(&value) {
-                file.revalidate().ok()?;
-                return Some(value);
+                let verified = file
+                    .read_exact_range_allow_append(
+                        u64::try_from(record_start).ok()?,
+                        wire_len,
+                        ctx_history_source_io::MAX_PROVIDER_JSONL_LINE_BYTES,
+                    )
+                    .ok()?;
+                if verified == record {
+                    return Some(value);
+                }
+                return None;
             }
         }
         if !terminated {
             break;
         }
     }
-    file.revalidate().ok()?;
+    file.revalidate_same_object().ok()?;
     None
 }
 
@@ -758,4 +771,73 @@ fn is_named_regular_file(path: &Path, matches: impl FnOnce(&str) -> bool) -> boo
 fn path_has_component(path: &Path, expected: &str) -> bool {
     path.components()
         .any(|component| component.as_os_str().to_str() == Some(expected))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs::OpenOptions,
+        io::Write,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+    };
+
+    use super::*;
+
+    #[test]
+    fn explicit_jsonl_probes_tolerate_live_append_without_misclassifying_unsupported() {
+        let temp = tempfile::tempdir().unwrap();
+        let pi_path = temp.path().join("pi-live.jsonl");
+        let codex_path = temp.path().join("codex-live.jsonl");
+        std::fs::write(
+            &pi_path,
+            "{\"type\":\"session\",\"version\":3,\"id\":\"pi-live-1\",\"timestamp\":\"2026-08-18T01:00:00Z\",\"cwd\":\"/repo\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &codex_path,
+            "{\"timestamp\":\"2026-08-18T01:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019fb000-0000-7000-8000-000000000101\",\"timestamp\":\"2026-08-18T01:00:00Z\"}}\n",
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_writer = Arc::clone(&stop);
+        let pi_writer = pi_path.clone();
+        let codex_writer = codex_path.clone();
+        let writer = std::thread::spawn(move || {
+            let mut seq = 0_u64;
+            while !stop_writer.load(Ordering::Relaxed) {
+                if let Ok(mut file) = OpenOptions::new().append(true).open(&pi_writer) {
+                    let _ = writeln!(
+                        file,
+                        "{{\"type\":\"message\",\"id\":\"m{seq}\",\"timestamp\":\"2026-08-18T01:00:01Z\",\"message\":{{\"role\":\"user\",\"content\":\"msg {seq}\"}}}}"
+                    );
+                }
+                if let Ok(mut file) = OpenOptions::new().append(true).open(&codex_writer) {
+                    let _ = writeln!(
+                        file,
+                        "{{\"timestamp\":\"2026-08-18T01:00:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"msg {seq}\"}}]}}}}"
+                    );
+                }
+                seq = seq.saturating_add(1);
+            }
+        });
+
+        for _ in 0..40 {
+            assert!(
+                pi_explicit_jsonl_has_session_header(&pi_path),
+                "growing Pi JSONL must not be misclassified as Unsupported"
+            );
+            assert_eq!(
+                codex_explicit_jsonl_source_format(&codex_path),
+                Some("codex_session_jsonl"),
+                "growing Codex rollout JSONL must not be misclassified as Unsupported"
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+    }
 }

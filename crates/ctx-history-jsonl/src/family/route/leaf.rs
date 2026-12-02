@@ -712,6 +712,7 @@ fn open_leaf_reader<R: JsonlFamilyRuntime>(
                 leaf.identity_probe.clone(),
                 adapter.physical_encoding(leaf),
                 adapter.record_framing(),
+                leaf.frozen_scan_observation(),
                 leaf.logical_eof(),
                 route_resources,
             )

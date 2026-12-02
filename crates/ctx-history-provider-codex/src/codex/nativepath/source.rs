@@ -42,11 +42,14 @@ impl CodexFileObservation {
         }
     }
 
-    /// Returns true when `current` is either the exact observation or a
-    /// strictly longer observation of the same retained ordinary file.
+    /// Returns true when `current` is either the exact observation or an
+    /// append-eligible observation of the same retained ordinary file (`len >=
+    /// self.len`, tolerating Linux `tmpfs`/`ext4` `fstat` snapshots observed
+    /// between `file_update_time()` and `i_size_write()` during an append).
+    /// Callers must still authenticate the frozen prefix whenever `current != self`.
     pub(crate) fn admits_append_only_growth(&self, current: &Self) -> bool {
         self == current
-            || (current.len > self.len
+            || (current.len >= self.len
                 && self.stable_token.is_some()
                 && self.stable_token == current.stable_token)
     }

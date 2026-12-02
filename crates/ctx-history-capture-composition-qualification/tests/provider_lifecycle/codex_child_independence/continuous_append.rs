@@ -26,6 +26,7 @@ fn codex_cold_appends_during_bounded_capture_catch_up_once() {
     // tests cannot prove that provider inventory and shared preflight compose.
     let append_path = path.clone();
     crate::provider::codex::nativepath::source_backed::install_after_codex_metadata_inventory_hook(
+        sessions.clone(),
         move || {
             append_event(&append_path, message(INVENTORY_APPEND_MARKER));
         },

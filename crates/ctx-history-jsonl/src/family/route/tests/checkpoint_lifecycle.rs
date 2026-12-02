@@ -356,3 +356,74 @@ fn nonterminal_checkpoint_noops_then_resumes_only_its_uncertified_tail() {
         "tail completion must resume the shared checkpoint instead of replacing the source"
     );
 }
+
+#[test]
+fn append_only_same_object_v1_proof_authenticates_same_length_mtime_changes() {
+    let temp = crate::test_support_paths::tempdir().unwrap();
+    let root = temp.path().join("sessions");
+    fs::create_dir_all(&root).unwrap();
+    let transcript = root.join("same-length.jsonl");
+    let original = b"{\"message\":\"first\"}\n{\"message\":\"second\"}\n";
+    let altered = b"{\"message\":\"ALTER\"}\n{\"message\":\"second\"}\n";
+    assert_eq!(original.len(), altered.len());
+    fs::write(&transcript, original).unwrap();
+
+    let adapter = DirectAppendTestAdapter {
+        observations: Arc::new(Mutex::new(Vec::new())),
+    };
+    let inventory = adapter.discover(&root).unwrap();
+    let leaf = inventory.accepted_leaves().next().unwrap();
+    let (checkpoint, certificate) = logical_count_checkpoint(&adapter, leaf);
+    let eof_sha256: [u8; 32] = Sha256::digest(original).into();
+
+    // 1. Intact bytes with bumped mtime at same length (simulating mtime-before-size race)
+    // must pass both constructor and terminal revalidation.
+    let proof = JsonlFamilyTerminalProof::append_only_same_object_v1(
+        &adapter,
+        leaf,
+        &certificate,
+        checkpoint.physical.complete_prefix_end(),
+        Some(eof_sha256),
+    )
+    .unwrap();
+    let before = fs::metadata(&transcript).unwrap().modified().unwrap();
+    {
+        let file = OpenOptions::new().write(true).open(&transcript).unwrap();
+        file.set_modified(before + std::time::Duration::from_secs(2))
+            .unwrap();
+    }
+    proof.revalidate_for(&certificate).unwrap();
+
+    // 2. In-place same-length byte overwrite with bumped mtime must fail closed
+    // on both constructor and terminal revalidation.
+    {
+        let mut file = OpenOptions::new().write(true).open(&transcript).unwrap();
+        file.write_all(altered).unwrap();
+        file.flush().unwrap();
+        file.set_modified(before + std::time::Duration::from_secs(4))
+            .unwrap();
+    }
+    let revalidate_err = proof.revalidate_for(&certificate).expect_err(
+        "same-length overwrite with bumped mtime must fail AppendOnlySameObjectV1 revalidate",
+    );
+    assert!(matches!(
+        revalidate_err,
+        CaptureError::SourceChangedDuringCapture
+    ));
+    let construct_err = match JsonlFamilyTerminalProof::append_only_same_object_v1(
+        &adapter,
+        leaf,
+        &certificate,
+        checkpoint.physical.complete_prefix_end(),
+        Some(eof_sha256),
+    ) {
+        Ok(_) => panic!(
+            "same-length overwrite with bumped mtime must fail AppendOnlySameObjectV1 construction"
+        ),
+        Err(err) => err,
+    };
+    assert!(matches!(
+        construct_err,
+        CaptureError::SourceChangedDuringCapture
+    ));
+}

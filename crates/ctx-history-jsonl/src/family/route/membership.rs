@@ -17,6 +17,9 @@ pub struct JsonlFamilyMembershipObservation<E: JsonlFamilyError> {
     root_missing: bool,
     routes: BTreeMap<PathBuf, JsonlFamilyMembershipRoute<E>>,
     source_hints: HashMap<PathBuf, SourceKey>,
+    ignored_non_candidate_routes: BTreeSet<PathBuf>,
+    unidentified_routes: BTreeSet<PathBuf>,
+    unobserved_routes: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -35,6 +38,9 @@ impl<E: JsonlFamilyError> JsonlFamilyMembershipObservation<E> {
                     root_missing: true,
                     routes: BTreeMap::new(),
                     source_hints: HashMap::new(),
+                    ignored_non_candidate_routes: BTreeSet::new(),
+                    unidentified_routes: BTreeSet::new(),
+                    unobserved_routes: BTreeSet::new(),
                 }),
                 Ok(_) => Err(E::source_changed()),
                 Err(error) => Err(error),
@@ -72,6 +78,11 @@ impl<E: JsonlFamilyError> JsonlFamilyMembershipObservation<E> {
     ) -> JsonlResult<Self, E> {
         let mut routes = BTreeMap::new();
         let unobserved = unobserved_membership_routes(opening)?;
+        let opening_paths = opening
+            .members
+            .iter()
+            .map(JsonlFamilyInventoryMember::source_path)
+            .collect::<BTreeSet<_>>();
         for path in paths {
             let path = std::path::absolute(path)?;
             check_membership_path::<E>(&path)?;
@@ -101,7 +112,19 @@ impl<E: JsonlFamilyError> JsonlFamilyMembershipObservation<E> {
             {
                 observe_unopened_member(authority, relative)?;
             } else {
-                authority.open_file(relative)?.revalidate_same_object()?;
+                match authority.open_file(relative) {
+                    Ok(opened) => opened.revalidate_same_object()?,
+                    Err(error) if error.is_not_found() => return Err(E::source_changed()),
+                    Err(error)
+                        if !opening_paths.contains(path.as_path())
+                            && (error.is_ignorable_membership_entry()
+                                || error.is_source_unavailable()
+                                || error.is_permission_denied()) =>
+                    {
+                        observe_unopened_member(authority, relative)?;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             let route = JsonlFamilyMembershipRoute {
                 authority: Arc::clone(authority),
@@ -125,9 +148,21 @@ impl<E: JsonlFamilyError> JsonlFamilyMembershipObservation<E> {
     ) -> JsonlResult<Self, E> {
         let mut state = JsonlFamilyMembershipState::default();
         let unobserved_routes = unobserved_membership_routes(opening)?;
+        let opening_paths = opening
+            .members
+            .iter()
+            .map(|member| member.source_path().to_path_buf())
+            .collect::<BTreeSet<_>>();
         for authority in &opening.authorities {
             let directory = authority.directory()?;
-            observe_membership_directory(&directory, 0, &mut state, &unobserved_routes, frozen)?;
+            observe_membership_directory(
+                &directory,
+                0,
+                &mut state,
+                &unobserved_routes,
+                &opening_paths,
+                frozen,
+            )?;
             authority.revalidate_same_object()?;
         }
         Self::from_routes(state.routes, opening)
@@ -204,10 +239,25 @@ impl<E: JsonlFamilyError> JsonlFamilyMembershipObservation<E> {
                     .map(|source| (member.source_path().to_path_buf(), source.clone()))
             })
             .collect();
+        let unobserved_routes = opening
+            .members
+            .iter()
+            .filter_map(|member| match member {
+                JsonlFamilyInventoryMember::Quarantined { leaf, .. }
+                    if leaf.observation.is_none() =>
+                {
+                    Some(leaf.source_path.clone())
+                }
+                _ => None,
+            })
+            .collect();
         Ok(Self {
             root_missing: false,
             routes,
             source_hints,
+            ignored_non_candidate_routes: BTreeSet::new(),
+            unidentified_routes: BTreeSet::new(),
+            unobserved_routes,
         })
     }
 
@@ -226,10 +276,44 @@ impl<E: JsonlFamilyError> JsonlFamilyMembershipObservation<E> {
             })
     }
 
+    /// Clears a provisional opening source hint (for example a filename-stem
+    /// fallback bound to a `0`-byte or incomplete-header rollout) so terminal
+    /// membership re-probes the route as unbound.
+    pub fn clear_provisional_source_hint(&mut self, path: &Path) {
+        self.source_hints.remove(path);
+    }
+
+    /// Records an observed opening route whose logical session identity is
+    /// still unknown at terminal fencing, so staged deletions fail closed while
+    /// normal refreshes without deletions still proceed.
+    pub fn mark_unidentified_route(&mut self, path: &Path) {
+        if self.routes.contains_key(path) && !self.source_hints.contains_key(path) {
+            self.unidentified_routes.insert(path.to_path_buf());
+        }
+    }
+
     pub fn bind_source_hint(&mut self, path: PathBuf, source: SourceKey) {
         if self.routes.contains_key(&path) {
+            self.ignored_non_candidate_routes.remove(&path);
+            self.unidentified_routes.remove(&path);
             self.source_hints.insert(path, source);
         }
+    }
+
+    /// Marks an observed route as proven outside the provider's transcript
+    /// layout (for example a non-transcript `.jsonl` file outside a project's
+    /// session hierarchy), so it does not fail closed when deletions are staged.
+    pub fn ignore_non_candidate_route(&mut self, path: &Path) {
+        if self.routes.contains_key(path) && !self.source_hints.contains_key(path) {
+            self.unidentified_routes.remove(path);
+            self.ignored_non_candidate_routes.insert(path.to_path_buf());
+        }
+    }
+
+    pub(super) fn unobserved_routes_present(&self) -> bool {
+        self.unobserved_routes
+            .iter()
+            .all(|path| self.routes.contains_key(path))
     }
 
     pub(super) fn admits(
@@ -245,6 +329,30 @@ impl<E: JsonlFamilyError> JsonlFamilyMembershipObservation<E> {
         match mode {
             JsonlFamilyInventoryMode::Exact => self.routes.keys().eq(current.routes.keys()),
             JsonlFamilyInventoryMode::FrozenOpeningAllowAdditions => {
+                if !self
+                    .unobserved_routes
+                    .iter()
+                    .all(|path| current.routes.contains_key(path))
+                {
+                    return false;
+                }
+                let deletions_staged = owned_sources
+                    .keys()
+                    .any(|digest| !expected_sources.contains_key(digest));
+                if deletions_staged {
+                    let has_unidentified_addition = current.routes.keys().any(|path| {
+                        !self.routes.contains_key(path)
+                            && !current.source_hints.contains_key(path)
+                            && !current.ignored_non_candidate_routes.contains(path)
+                    });
+                    let has_unidentified_route = current
+                        .unidentified_routes
+                        .iter()
+                        .any(|path| current.routes.contains_key(path));
+                    if has_unidentified_addition || has_unidentified_route {
+                        return false;
+                    }
+                }
                 current.source_hints.values().all(|source| {
                     let digest = source.exact_descriptor_digest();
                     !owned_sources
@@ -272,6 +380,9 @@ impl<E: JsonlFamilyError> Clone for JsonlFamilyMembershipObservation<E> {
             root_missing: self.root_missing,
             routes: self.routes.clone(),
             source_hints: self.source_hints.clone(),
+            ignored_non_candidate_routes: self.ignored_non_candidate_routes.clone(),
+            unidentified_routes: self.unidentified_routes.clone(),
+            unobserved_routes: self.unobserved_routes.clone(),
         }
     }
 }
@@ -292,11 +403,35 @@ impl<E: JsonlFamilyError> Default for JsonlFamilyMembershipState<E> {
     }
 }
 
+fn is_frozen_membership_candidate(source_path: &Path, opening_paths: &BTreeSet<PathBuf>) -> bool {
+    source_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        == Some("jsonl")
+        || source_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".jsonl.zstd") || name.ends_with(".jsonl.zst"))
+        || opening_paths.contains(source_path)
+}
+
+fn is_exact_membership_candidate(source_path: &Path) -> bool {
+    source_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| matches!(extension, "json" | "jsonl"))
+        || source_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".jsonl.zstd") || name.ends_with(".jsonl.zst"))
+}
+
 fn observe_membership_directory<E: JsonlFamilyError>(
     directory: &ProviderSourceDirectory<E>,
     depth: usize,
     state: &mut JsonlFamilyMembershipState<E>,
     unobserved_routes: &UnobservedMembershipRoutes,
+    opening_paths: &BTreeSet<PathBuf>,
     frozen: bool,
 ) -> JsonlResult<(), E> {
     if depth > PROVIDER_JSONL_INVENTORY_MAX_DEPTH {
@@ -355,8 +490,23 @@ fn observe_membership_directory<E: JsonlFamilyError>(
             }
             continue;
         }
+        let is_candidate = if frozen {
+            is_frozen_membership_candidate(&source_path, opening_paths)
+        } else {
+            is_exact_membership_candidate(&source_path)
+        };
         let opened = match directory.open_child(&name) {
             Ok(opened) => opened,
+            // Under frozen snapshots, transient unselected entries (`.tmp`,
+            // lock files, atomic-renamed non-transcript JSON sidecars) may
+            // vanish between enumeration and open. A disappearing candidate
+            // fails closed as retryable `SourceChanged`.
+            Err(error) if frozen && error.is_not_found() => {
+                if is_candidate {
+                    return Err(E::source_changed());
+                }
+                continue;
+            }
             // Admission never admits a link-like or non-regular route (a
             // selected transcript that is a link fails admission), so
             // skipping here only ever drops non-route entries or a route that
@@ -364,6 +514,34 @@ fn observe_membership_directory<E: JsonlFamilyError>(
             // the observed route set and fails the membership comparison as a
             // source change.
             Err(error) if error.is_ignorable_membership_entry() => {
+                continue;
+            }
+            // A newly appearing unreadable candidate file stays in `routes`
+            // without a source hint so staged deletions fail closed while
+            // non-deletion refreshes still publish healthy peers.
+            Err(error)
+                if frozen
+                    && is_candidate
+                    && !opening_paths.contains(&source_path)
+                    && (error.is_source_unavailable() || error.is_permission_denied())
+                    && std::fs::symlink_metadata(&source_path)
+                        .is_ok_and(|metadata| !metadata.is_dir()) =>
+            {
+                if state
+                    .routes
+                    .insert(
+                        source_path,
+                        JsonlFamilyMembershipRoute {
+                            authority: Arc::new(authority),
+                            authority_path,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(E::invalid_payload(
+                        "JSONL membership contains a duplicate authority route".to_owned(),
+                    ));
+                }
                 continue;
             }
             Err(error) => return Err(error),
@@ -375,21 +553,11 @@ fn observe_membership_directory<E: JsonlFamilyError>(
                     depth.saturating_add(1),
                     state,
                     unobserved_routes,
+                    opening_paths,
                     frozen,
                 )?;
             }
-            OpenedProviderSourcePath::File(opened)
-                if source_path
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| matches!(extension, "json" | "jsonl"))
-                    || source_path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| {
-                            name.ends_with(".jsonl.zstd") || name.ends_with(".jsonl.zst")
-                        }) =>
-            {
+            OpenedProviderSourcePath::File(opened) if is_candidate => {
                 opened.revalidate_same_object_leaf()?;
                 if state
                     .routes
@@ -457,11 +625,11 @@ fn observe_unopened_member<E: JsonlFamilyError>(
     })?;
     let parent = authority_path.parent().unwrap_or_else(|| Path::new(""));
     let directory = authority.open_directory(parent)?;
-    let children = directory.entries(PROVIDER_JSONL_INVENTORY_MAX_METADATA_ENTRIES)?;
+    let children = directory.entries_snapshot(PROVIDER_JSONL_INVENTORY_MAX_METADATA_ENTRIES)?;
     if !children.iter().any(|child| child == name) {
         return Err(E::source_changed());
     }
-    directory.revalidate()?;
+    directory.revalidate_same_object()?;
     authority.revalidate_same_object()?;
     Ok(())
 }

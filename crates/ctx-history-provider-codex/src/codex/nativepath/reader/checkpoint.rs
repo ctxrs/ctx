@@ -13,7 +13,7 @@ pub(super) fn observed_opened_file(
     source: &CodexCatalogSource,
     opened: &OpenedProviderSourceFile,
 ) -> Result<CodexFileObservation> {
-    let current = opened_file_observation(&source.source_path, opened.file())?;
+    let current = opened_file_observation_allow_append(&source.source_path, opened.file())?;
     opened.revalidate_same_object()?;
     if !source
         .catalog_observation
@@ -80,9 +80,13 @@ pub(crate) fn revalidate_codex_catalog_source_capability(
     }
 }
 
-pub(crate) fn opened_file_observation(path: &Path, file: &File) -> Result<CodexFileObservation> {
-    let observation = ctx_history_source_io::observe_opened_ordinary_file_v2(path, file)
-        .map_err(map_ordinary_file_observation_error)?;
+pub(crate) fn opened_file_observation_allow_append(
+    path: &Path,
+    file: &File,
+) -> Result<CodexFileObservation> {
+    let observation =
+        ctx_history_source_io::observe_opened_ordinary_file_v2_allow_append(path, file)
+            .map_err(map_ordinary_file_observation_error)?;
     Ok(CodexFileObservation::from_parts(
         observation.len(),
         observation.modified_at(),

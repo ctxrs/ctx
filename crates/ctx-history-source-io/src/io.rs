@@ -205,7 +205,13 @@ pub fn inventory_provider_jsonl_paths(
     root: &Path,
     limits: ProviderJsonlInventoryLimits,
 ) -> Result<ProviderJsonlInventory> {
-    inventory_provider_paths(root, limits, path_is_jsonl, &mut |_, error| Err(error))
+    inventory_provider_paths(
+        root,
+        limits,
+        path_is_jsonl,
+        &mut |_, error| Err(error),
+        false,
+    )
 }
 
 /// Inventories every regular file under one provider source without recursive
@@ -228,7 +234,27 @@ pub fn inventory_provider_regular_paths_with_file_errors(
     limits: ProviderJsonlInventoryLimits,
     file_error: &mut dyn FnMut(&Path, SourceIoError) -> Result<()>,
 ) -> Result<ProviderJsonlInventory> {
-    inventory_provider_paths(root, limits, |_| true, file_error)
+    inventory_provider_paths(root, limits, |_| true, file_error, false)
+}
+
+/// Inventories regular files for non-authoritative telemetry/progress
+/// accounting while tolerating live appends, directory child additions, and
+/// disappearing transient files. Symlink, non-regular, root, and inventory-limit
+/// guards remain enforced.
+pub fn inventory_provider_regular_paths_allow_churn_with_file_errors(
+    root: &Path,
+    limits: ProviderJsonlInventoryLimits,
+    file_error: &mut dyn FnMut(&Path, SourceIoError) -> Result<()>,
+) -> Result<ProviderJsonlInventory> {
+    inventory_provider_paths(root, limits, |_| true, file_error, true)
+}
+
+fn is_not_found_source_io_error(error: &SourceIoError) -> bool {
+    matches!(
+        error,
+        SourceIoError::Io(source) | SourceIoError::SystemIo { source, .. }
+            if source.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 fn inventory_provider_paths(
@@ -236,6 +262,7 @@ fn inventory_provider_paths(
     limits: ProviderJsonlInventoryLimits,
     is_eligible: impl Fn(&Path) -> bool,
     file_error: &mut dyn FnMut(&Path, SourceIoError) -> Result<()>,
+    allow_churn: bool,
 ) -> Result<ProviderJsonlInventory> {
     let mut state = ProviderJsonlInventoryState::new(limits);
     state.admit_metadata_entry()?;
@@ -245,7 +272,11 @@ fn inventory_provider_paths(
         if is_eligible(root) {
             state.admit_eligible_path(root.to_path_buf())?;
         }
-        file.revalidate()?;
+        if allow_churn {
+            file.revalidate_same_object()?;
+        } else {
+            file.revalidate()?;
+        }
         return Ok(state.finish());
     }
     let OpenedProviderSourcePath::Directory(root_directory) = opened_root else {
@@ -261,7 +292,17 @@ fn inventory_provider_paths(
         depth: 0,
     }];
     while let Some(pending) = stack.pop() {
-        let directory = authority.open_directory(&pending.relative_path)?;
+        let directory = match authority.open_directory(&pending.relative_path) {
+            Ok(directory) => directory,
+            Err(error)
+                if allow_churn
+                    && !pending.relative_path.as_os_str().is_empty()
+                    && is_not_found_source_io_error(&error) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let maximum_entries = state.limits.max_metadata_entries.saturating_add(1);
         let children = directory.entries(maximum_entries)?;
 
@@ -274,6 +315,9 @@ fn inventory_provider_paths(
             ensure_inventory_path_bound(&path)?;
             let opened = match directory.open_child(&name) {
                 Ok(opened) => opened,
+                Err(error) if allow_churn && is_not_found_source_io_error(&error) => {
+                    continue;
+                }
                 // Link-like and non-regular entries (sockets, FIFOs, device
                 // nodes) are never followed and hold no provider content, so
                 // they are skipped instead of failing the whole inventory.
@@ -283,11 +327,19 @@ fn inventory_provider_paths(
                 {
                     continue;
                 }
-                Err(error) if fs::symlink_metadata(&path)?.is_file() => {
-                    file_error(&path, error)?;
-                    continue;
-                }
-                Err(error) => return Err(error),
+                Err(error) => match fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.is_file() => {
+                        file_error(&path, error)?;
+                        continue;
+                    }
+                    Err(meta_error)
+                        if allow_churn && meta_error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        continue;
+                    }
+                    Ok(_) => return Err(error),
+                    Err(meta_error) => return Err(meta_error.into()),
+                },
             };
             match opened {
                 OpenedProviderSourcePath::Directory(_) => {
@@ -303,12 +355,20 @@ fn inventory_provider_paths(
                 OpenedProviderSourcePath::File(_) => {}
             }
         }
-        directory.revalidate()?;
+        if allow_churn {
+            directory.revalidate_same_object()?;
+        } else {
+            directory.revalidate()?;
+        }
         for child in child_directories.into_iter().rev() {
             stack.push(child);
         }
     }
-    authority.revalidate()?;
+    if allow_churn {
+        authority.revalidate_same_object()?;
+    } else {
+        authority.revalidate()?;
+    }
     Ok(state.finish())
 }
 
@@ -339,6 +399,15 @@ pub fn provider_regular_file_len(path: &Path) -> Result<u64> {
     let file = open_provider_source_file(path)?;
     let length = file.len();
     file.revalidate()?;
+    Ok(length)
+}
+
+/// Returns the opening length of an ordinary provider file while tolerating
+/// append-only growth on the same object.
+pub fn provider_regular_file_len_allow_append(path: &Path) -> Result<u64> {
+    let file = open_provider_source_file(path)?;
+    let length = file.len();
+    file.revalidate_same_object_leaf()?;
     Ok(length)
 }
 

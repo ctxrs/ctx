@@ -686,3 +686,34 @@ fn source_root_safety_unsupported_platform_fails_closed() {
         Err(SourceIoError::InvalidProviderTranscriptPath { .. })
     ));
 }
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "windows"
+))]
+#[test]
+fn relative_opened_file_revalidation_maps_unlink_to_source_changed() {
+    let temp = crate::test_support_paths::tempdir().unwrap();
+    let root_path = temp.path().join("sessions");
+    fs::create_dir_all(&root_path).unwrap();
+    let leaf_path = root_path.join("leaf.jsonl");
+    fs::write(&leaf_path, b"{\"id\":\"a\"}\n").unwrap();
+
+    let authority = ProviderSourceRoot::open(&root_path).unwrap();
+    let relative = authority
+        .open_file(std::path::Path::new("leaf.jsonl"))
+        .unwrap();
+    let absolute = open_provider_source_file(&leaf_path).unwrap();
+
+    fs::remove_file(&leaf_path).unwrap();
+
+    assert_retained_authority_changed(absolute.revalidate_leaf().unwrap_err());
+    assert_retained_authority_changed(absolute.revalidate_same_object_leaf().unwrap_err());
+    assert_retained_authority_changed(absolute.reopen_same_object().unwrap_err());
+
+    assert_retained_authority_changed(relative.revalidate_leaf().unwrap_err());
+    assert_retained_authority_changed(relative.revalidate_same_object_leaf().unwrap_err());
+    assert_retained_authority_changed(relative.reopen_same_object().unwrap_err());
+}

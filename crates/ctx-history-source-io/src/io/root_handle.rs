@@ -45,7 +45,8 @@ mod relocation;
 mod relocation_tests;
 use diagnostics::{
     changed_path, ensure_absolute_traversal_free, invalid_path, map_changed_open_error,
-    map_open_error, provider_source_io_result, validate_child_name, validate_relative_path,
+    map_changed_source_io_error, map_open_error, provider_source_io_result, validate_child_name,
+    validate_relative_path,
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
@@ -459,7 +460,10 @@ impl OpenedProviderSourceFile {
             ProviderSourceFileRoute::Relative {
                 root,
                 relative_path,
-            } => match root.open_path(relative_path)? {
+            } => match root
+                .open_path(relative_path)
+                .map_err(|error| map_changed_source_io_error(self.display_path(), error))?
+            {
                 OpenedProviderSourcePath::File(reopened)
                     if platform::same_object(&reopened.opened, &self.opened) =>
                 {
@@ -605,7 +609,9 @@ impl OpenedProviderSourceFile {
                 root,
                 relative_path,
             } => {
-                let reopened = root.open_path(relative_path)?;
+                let reopened = root
+                    .open_path(relative_path)
+                    .map_err(|error| map_changed_source_io_error(self.display_path(), error))?;
                 return match reopened {
                     OpenedProviderSourcePath::File(reopened) if reopened.opened == self.opened => {
                         Ok(())
@@ -652,7 +658,9 @@ impl OpenedProviderSourceFile {
                 root,
                 relative_path,
             } => {
-                let reopened = root.open_path(relative_path)?;
+                let reopened = root
+                    .open_path(relative_path)
+                    .map_err(|error| map_changed_source_io_error(self.display_path(), error))?;
                 return match reopened {
                     OpenedProviderSourcePath::File(reopened)
                         if platform::same_object(&reopened.opened, &self.opened) =>

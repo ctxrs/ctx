@@ -163,6 +163,14 @@ impl JsonlFamilyError for CaptureError {
         )
     }
 
+    fn is_permission_denied(&self) -> bool {
+        matches!(
+            self,
+            Self::Io(source) | Self::SystemIo { source, .. }
+                if source.kind() == std::io::ErrorKind::PermissionDenied
+        )
+    }
+
     fn is_resource_unavailable(&self) -> bool {
         matches!(self, Self::Io(_) | Self::SystemIo { .. })
             && !self.is_not_found()

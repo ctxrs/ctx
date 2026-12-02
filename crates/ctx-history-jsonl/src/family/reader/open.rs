@@ -69,6 +69,7 @@ impl<E: JsonlFamilyError> JsonlReader<E> {
         probe: Option<JsonlProbe>,
         physical_encoding: JsonlPhysicalEncoding,
         record_framing: JsonlRecordFraming,
+        frozen_observation: Option<&JsonlFileObservation>,
         logical_eof: Option<u64>,
         route_resources: &ctx_history_capture_runtime::SourceBackedRouteResources,
     ) -> JsonlResult<Self, E> {
@@ -84,7 +85,7 @@ impl<E: JsonlFamilyError> JsonlReader<E> {
                 bind_admitted_eof: logical_eof.is_some(),
                 logical_eof,
                 deferred_append_eof_sha256: None,
-                frozen_observation: None,
+                frozen_observation,
                 direct_append: false,
                 route_resources: Some(route_resources),
             },
