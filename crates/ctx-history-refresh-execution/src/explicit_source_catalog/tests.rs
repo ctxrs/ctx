@@ -661,4 +661,98 @@ mod tests {
         let error = sort_and_validate_entries(&mut entries).unwrap_err();
         assert!(format!("{error:#}").contains("cannot authorize deletion"));
     }
+
+    #[test]
+    fn explicit_pi_paths_with_identical_filenames_and_session_ids_do_not_collide() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_root = temp.path().join("data");
+        let root_a = temp.path().join("pi-explicit-a");
+        let root_b = temp.path().join("pi-explicit-b");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+
+        let write_pi = |dir: &Path, body: &str| {
+            fs::write(
+                dir.join("session.jsonl"),
+                format!(
+                    concat!(
+                        r#"{{"type":"session","version":3,"id":"shared-pi-id","timestamp":"2026-11-16T00:00:00.000Z","cwd":"/tmp/proj"}}"#,
+                        "\n",
+                        r#"{{"type":"message","id":"msg-1","parentId":null,"timestamp":"2026-11-16T00:00:01.000Z","message":{{"role":"user","content":[{{"type":"text","text":"{}"}}],"timestamp":1794787201000}}}}"#,
+                        "\n"
+                    ),
+                    body
+                ),
+            )
+            .unwrap();
+        };
+        write_pi(&root_a, "explicit alpha body");
+        write_pi(&root_b, "explicit beta body");
+
+        let source_a = provider_source_for_path(CaptureProvider::Pi, root_a);
+        let source_b = provider_source_for_path(CaptureProvider::Pi, root_b);
+        let upsert_a = upsert_explicit_source(&data_root, &source_a).unwrap();
+        let upsert_b = upsert_explicit_source(&data_root, &source_b).unwrap();
+        assert_ne!(upsert_a.catalog_lineage, upsert_b.catalog_lineage);
+
+        let mut registry = SourceBackedProviderRegistry::new();
+        register_enabled_catalog_route(
+            &data_root,
+            &mut registry,
+            source_a,
+            upsert_a.catalog_lineage,
+            &[],
+        )
+        .unwrap();
+        register_enabled_catalog_route(
+            &data_root,
+            &mut registry,
+            source_b,
+            upsert_b.catalog_lineage,
+            &[],
+        )
+        .unwrap();
+
+        let index_root = data_root.join("search/lexical");
+        let receipt = ctx_history_capture::refresh_source_backed_generation(
+            &index_root,
+            &registry,
+            ctx_history_index::WriterOptions {
+                indexer_threads: 1,
+                memory_bytes: 32 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+        assert!(receipt.failed_routes.is_empty(), "{receipt:?}");
+        assert!(receipt.logical_source_failures.is_empty(), "{receipt:?}");
+        assert_eq!(receipt.sources.len(), 2);
+
+        let index = ctx_history_index::VerifiedIndex::open_pinned(&index_root).unwrap();
+        let records: Vec<_> = index
+            .try_manifest()
+            .unwrap()
+            .sources
+            .iter()
+            .flat_map(|source| {
+                index
+                    .core_source_event_page(source.observation().source(), None, 64)
+                    .unwrap()
+                    .items
+                    .into_iter()
+                    .map(|item| item.core_record)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(records.len(), 2);
+        let alpha = records
+            .iter()
+            .find(|r| r.content.normalized_body.as_deref() == Some("explicit alpha body"))
+            .expect("explicit alpha session published");
+        let beta = records
+            .iter()
+            .find(|r| r.content.normalized_body.as_deref() == Some("explicit beta body"))
+            .expect("explicit beta session published");
+        assert_ne!(alpha.session_id, beta.session_id);
+        assert_ne!(alpha.source, beta.source);
+    }
 }

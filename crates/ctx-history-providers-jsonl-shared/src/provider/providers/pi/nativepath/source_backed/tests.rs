@@ -336,3 +336,37 @@ fn duplicate_nested_call_ids_preserve_content_without_arbitrary_linkage() {
         None
     );
 }
+
+#[test]
+fn pi_adapter_owns_respects_source_anchor_scope() {
+    let unqualified_source =
+        source_key_scoped("same-session", SourceAnchorScope::Unqualified).unwrap();
+    let lineage_a = [0x11; 32];
+    let lineage_b = [0x22; 32];
+    let source_a =
+        source_key_scoped("same-session", SourceAnchorScope::Lineage(lineage_a)).unwrap();
+    let source_b =
+        source_key_scoped("same-session", SourceAnchorScope::Lineage(lineage_b)).unwrap();
+
+    let adapter_unqualified = PiJsonlAdapter::<()>::default();
+    let adapter_a = PiJsonlAdapter::<()> {
+        source_anchor_scope: SourceAnchorScope::Lineage(lineage_a),
+        ..Default::default()
+    };
+    let adapter_b = PiJsonlAdapter::<()> {
+        source_anchor_scope: SourceAnchorScope::Lineage(lineage_b),
+        ..Default::default()
+    };
+
+    assert!(adapter_unqualified.owns_source(&unqualified_source));
+    assert!(!adapter_unqualified.owns_source(&source_a));
+    assert!(!adapter_unqualified.owns_source(&source_b));
+
+    assert!(adapter_a.owns_source(&source_a));
+    assert!(!adapter_a.owns_source(&source_b));
+    assert!(!adapter_a.owns_source(&unqualified_source));
+
+    assert!(adapter_b.owns_source(&source_b));
+    assert!(!adapter_b.owns_source(&source_a));
+    assert!(!adapter_b.owns_source(&unqualified_source));
+}

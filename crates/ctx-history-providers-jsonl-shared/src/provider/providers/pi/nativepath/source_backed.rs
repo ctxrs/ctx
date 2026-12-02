@@ -17,8 +17,8 @@ use ctx_history_core::{
     admit_optional_metadata_text, admit_optional_provider_call_id, admit_provider_declared_fact,
     derive_event_id, derive_native_session_id, AgentScope, CaptureProvider, CoreRecord,
     EventIdentityInput, EventType, LiteralFactKind, NativeItemKey, PositionStability,
-    ProviderDeclaredFact, ProviderNativeSessionRelationship, SourceAnchorScope, SourceKey,
-    StableEntityId, SubrecordSelector, TypedKey, MAX_CORE_CONTENT_BYTES,
+    ProviderDeclaredFact, ProviderNativeSessionRelationship, SourceAnchor, SourceAnchorScope,
+    SourceKey, StableEntityId, SubrecordSelector, TypedKey, MAX_CORE_CONTENT_BYTES,
 };
 use ctx_history_jsonl::JsonlRecordRejections;
 use serde::{Deserialize, Serialize};
@@ -111,6 +111,37 @@ struct PiJsonlAdapter<R> {
     runtime: PhantomData<fn() -> R>,
 }
 
+impl<R> PiJsonlAdapter<R> {
+    fn owns_source(&self, source: &SourceKey) -> bool {
+        if source.provider() != CaptureProvider::Pi.as_str()
+            || source.source_format() != PI_SOURCE_FORMAT
+            || source.schema_variant() != SOURCE_SCHEMA_VARIANT
+            || source.provider_identity_version() != 1
+        {
+            return false;
+        }
+        match (self.source_anchor_scope, source.anchor()) {
+            (
+                SourceAnchorScope::Lineage(lineage),
+                SourceAnchor::ProviderNative {
+                    key: TypedKey::Composite(parts),
+                    ..
+                },
+            ) => {
+                matches!(parts.first(), Some(TypedKey::Bytes(bytes)) if bytes.as_slice() == lineage)
+            }
+            (
+                SourceAnchorScope::Unqualified,
+                SourceAnchor::ProviderNative {
+                    key: TypedKey::Utf8(_) | TypedKey::Bytes(_),
+                    ..
+                },
+            ) => true,
+            _ => false,
+        }
+    }
+}
+
 impl<R> Default for PiJsonlAdapter<R> {
     fn default() -> Self {
         Self {
@@ -174,6 +205,10 @@ impl<R: JsonlProviderRuntime> JsonlFamilyAdapter for PiJsonlAdapter<R> {
 
     fn append_mode(&self) -> JsonlFamilyAppendMode {
         JsonlFamilyAppendMode::CertifiedSuffix
+    }
+
+    fn owns(&self, source: &SourceKey) -> bool {
+        self.owns_source(source)
     }
 
     fn discover(&self, root: &Path) -> Result<JsonlFamilyInventory> {
