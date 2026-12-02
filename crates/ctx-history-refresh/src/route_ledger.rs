@@ -491,12 +491,16 @@ impl DirtySourceRoutes {
     }
 
     /// Records a retryable failure and returns its bounded backoff delay.
+    ///
+    /// Concurrent watcher events that arrive during a failed attempt (such as
+    /// live SQLite writes triggering `SourceChanged`) remain dirty without
+    /// resetting exponential backoff.
     pub(super) fn retryable_failure(
         &mut self,
         admission: &DirtySourceRouteAdmission,
         now_ms: u64,
     ) -> Option<u64> {
-        self.record_retryable_failure(admission, now_ms, false)
+        self.record_retryable_failure(admission, now_ms)
     }
 
     /// New source bytes do not repair disk/memory pressure. Keep the ordinary
@@ -506,24 +510,19 @@ impl DirtySourceRoutes {
         admission: &DirtySourceRouteAdmission,
         now_ms: u64,
     ) -> Option<u64> {
-        self.record_retryable_failure(admission, now_ms, true)
+        self.record_retryable_failure(admission, now_ms)
     }
 
     fn record_retryable_failure(
         &mut self,
         admission: &DirtySourceRouteAdmission,
         now_ms: u64,
-        resource_unavailable: bool,
     ) -> Option<u64> {
         let state = self.dirty.get_mut(&admission.route)?;
         if !admission_matches(state, admission) {
             return None;
         }
         state.in_flight = None;
-        if !resource_unavailable && state.dirty_revision != admission.dirty_revision {
-            state.reset_retry();
-            return Some(0);
-        }
         state.consecutive_retry_failures = state.consecutive_retry_failures.saturating_add(1);
         let delay_ms = retry_delay_ms(state.consecutive_retry_failures);
         state.retry_not_before_ms = Some(now_ms.saturating_add(delay_ms));
