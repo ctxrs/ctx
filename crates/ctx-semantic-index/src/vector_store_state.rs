@@ -3,11 +3,13 @@ use std::collections::{BTreeMap, HashSet};
 use anyhow::Result;
 use uuid::Uuid;
 
+#[cfg(any(test, feature = "test-support"))]
+use super::vector_store::flat_segments::PinnedFlatGeneration;
 use super::{
     vector_store::{
         flat_segments::{
             FlatActiveEventLookup, FlatChunk, FlatEventMetadataUpdate, FlatEventReplacement,
-            FlatSourceHash, FlatSourcePageOutcome, PinnedFlatGeneration,
+            FlatSourceHash, FlatSourcePageOutcome,
         },
         SemanticChunkDocument, SemanticVectorStore,
     },
