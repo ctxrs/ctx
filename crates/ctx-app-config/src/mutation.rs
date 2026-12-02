@@ -417,9 +417,7 @@ pub fn add_provider_root_with_kind(
         kind,
     };
     if let Some(conflicting) = current.provider_roots.values().find(|existing| {
-        existing.id != id
-            && existing.provider == provider
-            && provider_paths_equivalent(&existing.path, &desired.path)
+        existing.id != id && configured_provider_roots_conflict(existing, &desired)
     }) {
         bail!(
             "{} history root `{id}` resolves to the same physical root as `{}`",

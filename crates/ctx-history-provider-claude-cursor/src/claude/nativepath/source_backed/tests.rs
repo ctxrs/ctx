@@ -20,10 +20,9 @@ use super::{
     ClaudePhysicalLocator, ClaudeSessionKey,
 };
 
-#[cfg(unix)]
 #[allow(
     dead_code,
-    reason = "the shared test runtime includes helpers this discovery-only test does not use"
+    reason = "the shared test runtime includes helpers this test module does not use"
 )]
 #[path = "../../../tests/runtime.rs"]
 mod runtime;
@@ -534,5 +533,98 @@ fn claude_record_ownership_observes_markers_on_calls_and_results() {
         br#"{"agentId":"child","agentId":null,"message":{"content":[{"type":"tool_result","tool_use_id":"call","content":"result"}]}}"#.as_slice(),
     ] {
         assert!(parse_native_record(bytes, 0, &locator(bytes)).is_err());
+    }
+}
+
+#[test]
+fn claude_projector_handles_known_unknown_and_non_append_provider_checkpoints() {
+    use chrono::{DateTime, Utc};
+    use ctx_history_provider_runtime::{CaptureError, JsonlFamilyProjectionMode};
+
+    let temp = tempfile::tempdir().unwrap();
+    let claude_home = temp.path().join(".claude");
+    let transcript = claude_home.join("projects/project/session-checkpoint.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(&transcript, b"{\"type\":\"user\"}\n").unwrap();
+
+    let adapter = super::claude_jsonl_adapter::<runtime::LowerTestRuntimeBinding>();
+    let inventory = adapter.discover(&claude_home).unwrap();
+    let [leaf] = inventory.accepted_leaves().collect::<Vec<_>>()[..] else {
+        panic!("one Claude leaf expected");
+    };
+    let opened = std::sync::Arc::new(
+        ctx_history_provider_runtime::source_io::open_provider_source_file(leaf.source_path())
+            .unwrap(),
+    );
+
+    let v1 = TypedKey::utf8("claude.append-checkpoint.v1").unwrap();
+    let v0 = TypedKey::utf8("claude.append-checkpoint.v0").unwrap();
+    let v2 = TypedKey::utf8("claude.append-checkpoint.v2").unwrap();
+    let bytes = TypedKey::bytes(b"claude.append-checkpoint.v1".to_vec()).unwrap();
+
+    for mode in [
+        JsonlFamilyProjectionMode::Cold,
+        JsonlFamilyProjectionMode::Replacement,
+        JsonlFamilyProjectionMode::CertifiedAppend,
+    ] {
+        let projector = adapter
+            .projector_with_provider_checkpoint(
+                leaf,
+                std::sync::Arc::clone(&opened),
+                DateTime::<Utc>::UNIX_EPOCH,
+                None,
+                None,
+                mode,
+            )
+            .unwrap();
+        let emitted = projector.provider_checkpoint().unwrap().unwrap();
+        assert_eq!(emitted, v1);
+        assert!(adapter.accepts_direct_append_checkpoint(&emitted));
+    }
+
+    assert!(adapter
+        .projector_with_provider_checkpoint(
+            leaf,
+            std::sync::Arc::clone(&opened),
+            DateTime::<Utc>::UNIX_EPOCH,
+            Some(&v1),
+            None,
+            JsonlFamilyProjectionMode::CertifiedAppend,
+        )
+        .is_ok());
+
+    // Unknown/foreign checkpoints in CertifiedAppend must construct a projector
+    // that degrades to replacement instead of wedging the Claude route.
+    for unknown in [&v0, &v2, &bytes] {
+        assert!(!adapter.accepts_direct_append_checkpoint(unknown));
+        let projector = adapter
+            .projector_with_provider_checkpoint(
+                leaf,
+                std::sync::Arc::clone(&opened),
+                DateTime::<Utc>::UNIX_EPOCH,
+                Some(unknown),
+                None,
+                JsonlFamilyProjectionMode::CertifiedAppend,
+            )
+            .expect("unknown checkpoint in CertifiedAppend must degrade, not fail");
+        assert_eq!(projector.provider_checkpoint().unwrap().unwrap(), v1);
+    }
+
+    for mode in [
+        JsonlFamilyProjectionMode::Cold,
+        JsonlFamilyProjectionMode::Replacement,
+    ] {
+        let error = match adapter.projector_with_provider_checkpoint(
+            leaf,
+            std::sync::Arc::clone(&opened),
+            DateTime::<Utc>::UNIX_EPOCH,
+            Some(&v1),
+            None,
+            mode,
+        ) {
+            Ok(_) => panic!("expected checkpoint outside CertifiedAppend to be rejected"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, CaptureError::InvalidPayload(_)));
     }
 }

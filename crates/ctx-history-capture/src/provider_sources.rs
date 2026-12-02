@@ -11,10 +11,11 @@ use ctx_history_source_discovery::{
 };
 
 pub use ctx_history_source_discovery::{
-    configured_root_capabilities, configured_root_capability, path_presence,
-    provider_paths_equivalent, provider_source_belongs_to_configured_root, released_provider_home,
-    ConfiguredRootCapability, ConfiguredRootCapabilityState, ConfiguredRootExpander,
-    ConfiguredRootPathKind, CrushDiscoveredProjectInventory, CrushProjectInventorySelectorError,
+    configured_provider_roots_conflict, configured_root_capabilities, configured_root_capability,
+    path_presence, provider_paths_equivalent, provider_source_belongs_to_configured_root,
+    released_provider_home, ConfiguredRootCapability, ConfiguredRootCapabilityState,
+    ConfiguredRootExpander, ConfiguredRootPathKind, CrushDiscoveredProjectInventory,
+    CrushProjectInventorySelectorError,
 };
 pub use ctx_history_source_discovery::{
     discover_canonical_automatic_provider_sources_with_context,

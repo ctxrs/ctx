@@ -54,6 +54,7 @@ impl StaticProviderProbeCatalog {
 }
 
 pub use configured_roots::{
+    claude_configured_history_path, configured_provider_roots_conflict,
     configured_root_capabilities, configured_root_capability, ConfiguredRootCapability,
     ConfiguredRootCapabilityState, ConfiguredRootExpander, ConfiguredRootPathKind,
 };

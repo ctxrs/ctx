@@ -4,7 +4,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 
 use ctx_history_capture::{
-    discover_provider_sources_for_provider_report,
+    configured_provider_roots_conflict, discover_provider_sources_for_provider_report,
     discover_provider_sources_for_provider_with_context, discover_provider_sources_report,
     discover_provider_sources_with_context, provider_paths_equivalent,
     provider_source_status_reason, DiscoveryContext, DiscoveryIssue, DiscoveryIssueKind,
@@ -431,7 +431,10 @@ pub(crate) fn configured_root_conflict_details(
         if let Some((left, right)) = provider_roots.iter().enumerate().find_map(|(index, left)| {
             provider_roots[index + 1..]
                 .iter()
-                .find(|right| left.openhands_selected_histories_overlap(right))
+                .find(|right| {
+                    configured_provider_roots_conflict(left, right)
+                        || left.openhands_selected_histories_overlap(right)
+                })
                 .map(|right| ((*left).clone(), (*right).clone()))
         }) {
             roots = vec![left, right];

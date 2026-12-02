@@ -65,26 +65,27 @@ pub(super) fn map_open_error(path: &Path, error: AuthorityOpenError) -> SourceIo
     }
 }
 
+pub(super) fn is_loop_or_not_a_directory(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::NotADirectory {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+        return true;
+    }
+    false
+}
+
 pub(super) fn map_changed_open_error(path: &Path, error: AuthorityOpenError) -> SourceIoError {
+    let is_changed_io = |io_error: &io::Error| {
+        matches!(
+            io_error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied
+        ) || is_loop_or_not_a_directory(io_error)
+    };
     match error {
-        AuthorityOpenError::Io(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::InvalidData
-                    | io::ErrorKind::PermissionDenied
-            ) =>
-        {
-            changed_path(path)
-        }
-        AuthorityOpenError::SystemIo { source, .. }
-            if matches!(
-                source.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::InvalidData
-                    | io::ErrorKind::PermissionDenied
-            ) =>
-        {
+        AuthorityOpenError::Io(ref error) if is_changed_io(error) => changed_path(path),
+        AuthorityOpenError::SystemIo { ref source, .. } if is_changed_io(source) => {
             changed_path(path)
         }
         AuthorityOpenError::Rejected(_) => changed_path(path),

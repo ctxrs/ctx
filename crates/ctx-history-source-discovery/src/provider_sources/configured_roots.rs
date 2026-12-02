@@ -196,6 +196,52 @@ const CLINE_ROUTES: &[StaticRouteExpansion] = &[
     },
 ];
 
+/// Returns whether a configured Claude root already points directly at a
+/// `projects` directory rather than a Claude home directory.
+///
+/// Directory structure takes precedence over basename: when a `projects` child
+/// directory exists beneath `root`, `root` is treated as a Claude home even
+/// when `root` itself is named `projects`.
+fn claude_root_is_direct_projects_dir(root: &Path) -> bool {
+    if root.file_name() != Some(std::ffi::OsStr::new("projects")) {
+        return false;
+    }
+    match std::fs::metadata(root.join("projects")) {
+        Ok(metadata) => !metadata.is_dir(),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Returns the physical `claude_projects_jsonl_tree` path selected by a
+/// configured Claude root.
+pub fn claude_configured_history_path(root: &Path) -> PathBuf {
+    if claude_root_is_direct_projects_dir(root) {
+        root.to_path_buf()
+    } else {
+        root.join("projects")
+    }
+}
+
+/// Returns whether two configured roots for the same provider select the same
+/// physical root or expanded history path.
+pub fn configured_provider_roots_conflict(
+    left: &ProviderRootDefinition,
+    right: &ProviderRootDefinition,
+) -> bool {
+    if left.provider != right.provider {
+        return false;
+    }
+    if provider_paths_equivalent(&left.path, &right.path) {
+        return true;
+    }
+    if left.provider == CaptureProvider::Claude {
+        let left_history = claude_configured_history_path(&left.path);
+        let right_history = claude_configured_history_path(&right.path);
+        return provider_paths_equivalent(&left_history, &right_history);
+    }
+    false
+}
+
 pub(super) fn expand_configured_roots_for_provider(
     probes: &StaticProviderProbeCatalog,
     context: &DiscoveryContext,
@@ -221,7 +267,7 @@ pub(super) fn expand_configured_roots_for_provider(
     if let Some(conflicting) = roots.iter().enumerate().find_map(|(index, left)| {
         roots[index + 1..]
             .iter()
-            .find(|right| provider_paths_equivalent(&left.path, &right.path))
+            .find(|right| configured_provider_roots_conflict(left, right))
             .copied()
     }) {
         report.issues.push(issue(
@@ -280,14 +326,30 @@ pub(super) fn expand_configured_roots_for_provider(
                     route_role,
                 }],
             ),
-            ConfiguredRootExpander::ClaudeHomeV1 => add_static_routes(
-                probes,
-                context.data_root(),
-                &mut report,
-                spec,
-                root,
-                CLAUDE_ROUTES,
-            ),
+            ConfiguredRootExpander::ClaudeHomeV1 => {
+                // Accept both the provider home (`.claude`) and its already
+                // expanded `projects` directory while preserving the named
+                // root identity and provenance.
+                let expansions = [StaticRouteExpansion {
+                    relative_path: &[],
+                    expected_path_kind: ConfiguredRootPathKind::Directory,
+                    source_format: "claude_projects_jsonl_tree",
+                    route_role: "claude-projects",
+                }];
+                let expansions = if claude_root_is_direct_projects_dir(&root.path) {
+                    &expansions[..]
+                } else {
+                    CLAUDE_ROUTES
+                };
+                add_static_routes(
+                    probes,
+                    context.data_root(),
+                    &mut report,
+                    spec,
+                    root,
+                    expansions,
+                );
+            }
             ConfiguredRootExpander::CodexHomeV1 => add_static_routes(
                 probes,
                 context.data_root(),
