@@ -210,9 +210,15 @@ pub(super) fn daemon_wait_plan(
                 reason: DaemonWaitReason::SafetyReconcile,
             }
         } else {
+            let reason = match plan.reason {
+                DaemonWaitReason::ScheduledRefresh | DaemonWaitReason::ScheduledImportDeferral => {
+                    DaemonWaitReason::ScheduledImportDeferral
+                }
+                _ => DaemonWaitReason::RetryBackoff,
+            };
             DaemonWaitPlan {
                 duration: base_delay,
-                reason: DaemonWaitReason::RetryBackoff,
+                reason,
             }
         };
     }
@@ -444,6 +450,67 @@ mod tests {
                 duration: StdDuration::ZERO,
                 reason: DaemonWaitReason::ScheduledRefresh,
             }
+        );
+    }
+
+    #[test]
+    fn idle_zero_delay_scheduled_refresh_in_auto_mode_does_not_record_retry_backoff() {
+        let now = Instant::now();
+        let runtime = DaemonRuntime::default();
+        let coordinator = CoreRefreshEngine::new();
+        let route = ctx_history_index::SourceRouteIdentity::from_sha256("a".repeat(64)).unwrap();
+        coordinator
+            .initialize_watch_route_authority(std::collections::BTreeSet::from([route.clone()]));
+        coordinator
+            .record_watch_routes([(route, ctx_history_refresh::EventWatermark::new(1, 1))], 0);
+
+        // An overdue dirty route in `auto` mode produces a zero-delay ScheduledRefresh
+        // plan. When the cycle made no progress (`!did_work`), clamping must preserve a
+        // non-retry deferral reason so healthy daemons never increment retry telemetry.
+        let plan = daemon_wait_plan(
+            &runtime,
+            Some(&coordinator),
+            now + StdDuration::from_secs(300),
+            now,
+            false,
+        );
+        assert_eq!(
+            plan,
+            DaemonWaitPlan {
+                duration: super::super::super::daemon_retry::DaemonRetryBackoff::BASE_DELAY,
+                reason: DaemonWaitReason::ScheduledImportDeferral,
+            }
+        );
+        assert_eq!(
+            classify_daemon_timeout_wakeup(true, plan.reason, false, false, false),
+            DaemonTimeoutClassification {
+                retry_due: false,
+                daemon_refresh_due: false,
+                scheduled_refresh_due: true,
+            }
+        );
+
+        // An actual overdue retry backoff still stays RetryBackoff when idle.
+        let mut retry_runtime = DaemonRuntime::default();
+        retry_runtime.history_retry.consecutive_failures = 1;
+        retry_runtime.history_retry.retry_not_before = Some(now);
+        retry_runtime.history_retry.retry_not_before_at_ms = Some(0);
+        let retry_plan = daemon_wait_plan(
+            &retry_runtime,
+            None,
+            now + StdDuration::from_secs(300),
+            now,
+            false,
+        );
+        assert_eq!(
+            retry_plan,
+            DaemonWaitPlan {
+                duration: super::super::super::daemon_retry::DaemonRetryBackoff::BASE_DELAY,
+                reason: DaemonWaitReason::RetryBackoff,
+            }
+        );
+        assert!(
+            classify_daemon_timeout_wakeup(true, retry_plan.reason, false, false, false).retry_due
         );
     }
 
