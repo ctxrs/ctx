@@ -38,11 +38,14 @@ fn all_scope_admission_race_recovers_without_idle_spin() {
         assert!(coordinator
             .prepare_next_pending_admission(&data_root)
             .unwrap());
-        // A watcher event lands after the All-scope eligibility check but before
-        // execution. Keep its debounce in the future so the race is deterministic.
+        // A watcher event lands after the All-scope eligibility check while the
+        // route has an active bounded post-completion coalescing cooldown (30s),
+        // keeping the race deterministic without relying on an unclamped future
+        // wall-clock timestamp.
+        coordinator.set_route_coalesce_cooldown_for_test(delayed_route.clone(), route_now, 10_000);
         coordinator.record_watch_routes(
             [(delayed_route.clone(), EventWatermark::new(1, 1))],
-            route_now + 60_000,
+            route_now,
         );
         let mut runtime = DaemonRuntime::default();
         runtime.config.daemon.mode = mode;
@@ -106,19 +109,32 @@ fn all_scope_admission_race_recovers_without_idle_spin() {
         assert!(!idle.core_refresh_succeeded);
         assert!(!idle.continue_immediately);
         let now = Instant::now();
+        let idle_wait = crate::daemon::daemon_wait_duration(
+            &runtime,
+            Some(&coordinator),
+            now + Duration::from_secs(30),
+            now,
+            idle.did_work,
+        );
+        assert!(
+            idle_wait > Duration::from_secs(10) && idle_wait <= Duration::from_secs(30),
+            "expected bounded coalescing wait without idle spin, got {idle_wait:?}"
+        );
         assert_eq!(
             crate::daemon::daemon_wait_duration(
                 &runtime,
                 Some(&coordinator),
-                now + Duration::from_secs(30),
+                now + Duration::from_secs(10),
                 now,
                 idle.did_work,
             ),
-            Duration::from_secs(30),
+            Duration::from_secs(10),
         );
 
-        // A later genuine event makes the remaining route admissible. It must
-        // publish normally; the earlier failed logical request stays terminal.
+        // Once the cooldown ends, a later genuine event makes the remaining
+        // route admissible. It must publish normally; the earlier failed
+        // logical request stays terminal.
+        coordinator.clear_route_coalesce_cooldown_for_test(&delayed_route);
         coordinator.record_watch_routes(
             [(delayed_route.clone(), EventWatermark::new(1, 2))],
             super::super::super::source_route_ledger_now_ms().saturating_sub(1_000),

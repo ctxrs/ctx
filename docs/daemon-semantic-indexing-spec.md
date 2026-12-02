@@ -26,11 +26,14 @@ The canonical config is `[indexing] mode = "auto"|"manual"|"scheduled"` (with
 optional `[indexing] interval_minutes = 1..1440` for `scheduled` mode).
 
 After an automatic Core publication, the daemon advances opted-in semantic
-indexing through bounded durable turns until that Core generation is ready
-before running an already queued Core successor. Yielding between turns keeps
-deadline, resource, and foreground-query checks active while preventing
-continuously changing Core generations from restarting semantic work forever.
-Foreground query activity and semantic deferral or failure still let Core run.
+indexing through bounded durable turns before yielding to waiting Core work.
+Short incremental catch-ups finish within one fair turn so continuously
+changing Core generations do not restart semantic work forever, while long
+corpus-wide re-embeds yield between turns so queued and dirty Core refreshes
+still admit and publish new history promptly. Active unchanged-source staging
+carries forward across Core generation advances so semantic never discards
+completed pages. Foreground query activity and semantic deferral or failure
+still let Core run.
 
 Search is an interactive read path and never becomes a duplicate importer.
 Automatic background search may start or signal the persistent daemon. Manual

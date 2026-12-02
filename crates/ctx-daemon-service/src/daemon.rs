@@ -666,6 +666,7 @@ where
                         .as_ref()
                         .map(|service| service.activity.as_ref()),
                     source_refresh,
+                    wakeup: Some(wakeup.as_ref()),
                 },
                 DaemonSchedulerPorts {
                     generation_published: ports.generation_published,
@@ -737,44 +738,48 @@ where
                 }
                 continue;
             }
-            if continue_immediately {
-                continue;
-            }
-            let now = Instant::now();
-            let scheduled_wait = scheduled_import.next_wait(
-                runtime.config.daemon.scheduled_import_interval,
-                now,
-                SystemTime::now(),
-            );
-            let wait_plan = daemon_wait_plan(
-                &runtime,
-                refresh_service
-                    .as_ref()
-                    .and(daemon_scheduler_source_refresh(&source_refresh_coordinator)),
-                next_safety_reconcile,
-                now,
-                iteration.did_work,
-            )
-            .with_scheduled_import_wait(scheduled_wait, iteration.did_work);
-            let wait_plan =
-                wait_plan.with_sharing_wait(sharing_workers.wait_duration(wait_plan.duration));
-            let wake = wakeup.wait(wait_plan.duration);
+            let (wake, wait_plan) = if continue_immediately {
+                (wakeup.try_take().unwrap_or_default(), None)
+            } else {
+                let now = Instant::now();
+                let scheduled_wait = scheduled_import.next_wait(
+                    runtime.config.daemon.scheduled_import_interval,
+                    now,
+                    SystemTime::now(),
+                );
+                let wait_plan = daemon_wait_plan(
+                    &runtime,
+                    refresh_service
+                        .as_ref()
+                        .and(daemon_scheduler_source_refresh(&source_refresh_coordinator)),
+                    next_safety_reconcile,
+                    now,
+                    iteration.did_work,
+                )
+                .with_scheduled_import_wait(scheduled_wait, iteration.did_work);
+                let wait_plan =
+                    wait_plan.with_sharing_wait(sharing_workers.wait_duration(wait_plan.duration));
+                (wakeup.wait(wait_plan.duration), Some(wait_plan))
+            };
             if wake.shutdown {
                 break;
             }
-            // Native activity must not starve the safety deadline. A busy or
-            // degraded watcher can keep producing wakes indefinitely.
+            // Native activity and immediate continuations must not starve the
+            // safety deadline. A busy watcher or multi-minute semantic drain
+            // can keep producing cycles indefinitely.
             let safety_due = Instant::now() >= next_safety_reconcile;
             let source_refresh = refresh_service
                 .as_ref()
                 .and(daemon_scheduler_source_refresh(&source_refresh_coordinator));
-            let timeout_class = classify_daemon_timeout_wakeup(
-                wake.timed_out,
-                wait_plan.reason,
-                daemon_retry_due(&runtime),
-                daemon_scheduled_refresh_due(source_refresh, source_route_ledger_now_ms()),
-                safety_due,
-            );
+            let timeout_class = wait_plan.map_or_else(Default::default, |wait_plan| {
+                classify_daemon_timeout_wakeup(
+                    wake.timed_out,
+                    wait_plan.reason,
+                    daemon_retry_due(&runtime),
+                    daemon_scheduled_refresh_due(source_refresh, source_route_ledger_now_ms()),
+                    safety_due,
+                )
+            });
             if timeout_class.retry_due {
                 wakeup.record_scheduled_retry_wakeup();
             }

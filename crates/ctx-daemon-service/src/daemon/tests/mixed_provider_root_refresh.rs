@@ -347,7 +347,10 @@ fn pending_root_replacement_backoff_a_keeps_deadline_while_b_is_due() -> Result<
     let mut fixture = MixedFixture::new()?;
     let failed = fixture.fail_a(1)?;
     assert_eq!(failed["structured_outcome"]["retryable"], true);
-    let deadline = fixture.engine.next_dirty_route_due_in_ms(0).unwrap();
+    let deadline = fixture
+        .engine
+        .next_dirty_route_due_at_ms_for_test()
+        .unwrap();
     fixture.pending_config();
     fixture.wake(&[1], 2);
     let run = fixture.run_scheduled()?;
@@ -355,7 +358,10 @@ fn pending_root_replacement_backoff_a_keeps_deadline_while_b_is_due() -> Result<
         run.scope,
         SourceBackedRefreshScope::exact([fixture.routes[1].clone()])
     );
-    assert_eq!(fixture.engine.next_dirty_route_due_in_ms(0), Some(deadline));
+    assert_eq!(
+        fixture.engine.next_dirty_route_due_at_ms_for_test(),
+        Some(deadline)
+    );
     assert_promoted_retry_backoff(&mut fixture, false)?;
     Ok(())
 }
@@ -559,6 +565,7 @@ fn narrow_selected_routes_refresh_does_not_clear_failed_state_while_automatic_re
                 semantic_enabled: false,
                 query_activity: None,
                 source_refresh: Some(engine),
+                wakeup: None,
             },
             crate::daemon_scheduler::DaemonSchedulerPorts {
                 generation_published: &crate::test_support::GENERATION_PUBLISHED,
@@ -648,6 +655,7 @@ fn paused_automatic_retry_does_not_latch_daemon_failed_forever() -> Result<()> {
                 semantic_enabled: false,
                 query_activity: None,
                 source_refresh: Some(engine),
+                wakeup: None,
             },
             crate::daemon_scheduler::DaemonSchedulerPorts {
                 generation_published: &crate::test_support::GENERATION_PUBLISHED,
@@ -723,6 +731,7 @@ fn narrow_refresh_keeps_failed_state_during_resource_unavailable_dirty_route_bac
                 semantic_enabled: false,
                 query_activity: None,
                 source_refresh: Some(engine),
+                wakeup: None,
             },
             crate::daemon_scheduler::DaemonSchedulerPorts {
                 generation_published: &crate::test_support::GENERATION_PUBLISHED,

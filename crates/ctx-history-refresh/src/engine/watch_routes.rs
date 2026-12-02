@@ -324,10 +324,12 @@ impl CoreRefreshEngine {
     }
 
     pub fn next_dirty_route_due_in_ms(&self, now_ms: u64) -> Option<u64> {
-        self.lock_state()
-            .dirty_routes
-            .next_due_at_ms()
-            .map(|due| due.saturating_sub(now_ms))
+        self.lock_state().dirty_routes.next_due_in_ms(now_ms)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn next_dirty_route_due_at_ms_for_test(&self) -> Option<u64> {
+        self.lock_state().dirty_routes.next_due_at_ms()
     }
 
     pub fn has_scheduled_route_work(&self) -> bool {
@@ -353,6 +355,25 @@ impl CoreRefreshEngine {
         self.lock_state()
             .dirty_routes
             .elapse_retry_backoff_for_test(route, source_route_ledger_now_ms())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_route_coalesce_cooldown_for_test(
+        &self,
+        route: SourceRouteIdentity,
+        completed_at_ms: u64,
+        refresh_duration_ms: u64,
+    ) {
+        self.lock_state()
+            .dirty_routes
+            .set_coalesce_cooldown_for_test(route, completed_at_ms, refresh_duration_ms);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn clear_route_coalesce_cooldown_for_test(&self, route: &SourceRouteIdentity) {
+        self.lock_state()
+            .dirty_routes
+            .clear_coalesce_cooldown_for_test(route);
     }
 
     #[cfg(any(test, feature = "test-support"))]

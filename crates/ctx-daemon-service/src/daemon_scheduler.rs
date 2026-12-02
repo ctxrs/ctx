@@ -1,18 +1,30 @@
+mod job_status;
 #[path = "daemon_scheduler_retry_deferral.rs"]
 mod retry_deferral;
 mod semantic_fairness;
 mod semantic_progress;
 
+use job_status::{
+    core_refresh_completed, core_refresh_failed_job, core_refresh_iteration,
+    core_refresh_retry_backoff_job, daemon_core_cycle_state, daemon_semantic_job_did_work,
+    with_provider_refresh, write_daemon_job_status_unless_deadline_skip,
+};
+pub(super) use job_status::{
+    daemon_deadline_has_min_budget, daemon_job_failed, daemon_job_should_backoff,
+    record_daemon_job_retry,
+};
 pub(super) use retry_deferral::DaemonConsumerRetryDeferral;
 pub(super) use semantic_fairness::{
     restore_daemon_consumer_retries, DaemonSchedulerPorts, DaemonSemanticJobPorts,
-    DaemonSidecarDrain,
+    DaemonSidecarDrain, DAEMON_SEMANTIC_DRAIN_BUDGET,
 };
 use {
-    semantic_fairness::{
-        semantic_turn_continues, DaemonSemanticCatchUpBudget, DaemonSemanticGeneration,
+    semantic_fairness::{DaemonSemanticCatchUpBudget, DaemonSemanticGeneration},
+    semantic_progress::{
+        bind_semantic_generation, prepare_semantic_retry_for_generation,
+        selected_semantic_contract, semantic_catch_up_pending, semantic_generation_needs_catch_up,
+        semantic_page_continuation_pending,
     },
-    semantic_progress::bind_semantic_generation,
 };
 
 pub(super) struct DaemonSchedulerCycleContext<'a> {
@@ -20,54 +32,11 @@ pub(super) struct DaemonSchedulerCycleContext<'a> {
     pub(super) semantic_enabled: bool,
     pub(super) query_activity: Option<&'a DaemonQueryActivity>,
     pub(super) source_refresh: Option<&'a CoreRefreshEngine>,
+    pub(super) wakeup: Option<&'a super::daemon_wakeup::DaemonWakeup>,
 }
 
 fn immediate_follow_up(mut iteration: DaemonIteration) -> DaemonIteration {
     iteration.continue_immediately = true;
-    iteration
-}
-
-fn core_refresh_completed(failed: bool, job: &Value) -> bool {
-    !failed && job.get("status").and_then(Value::as_str) == Some("completed")
-}
-
-fn core_refresh_has_active_automatic_retry(job: &Value) -> bool {
-    matches!(
-        job.get("automatic_retry")
-            .and_then(|retry| retry.get("state"))
-            .and_then(Value::as_str),
-        Some("confirming" | "mixed")
-    )
-}
-
-fn core_refresh_iteration(
-    did_work: bool,
-    failed: bool,
-    cancelled_by_shutdown: bool,
-    coordinator: Option<&CoreRefreshEngine>,
-    job: &Value,
-) -> DaemonIteration {
-    let mut iteration = DaemonIteration::new(did_work, failed, daemon_core_cycle_state(job));
-    iteration.cancelled_by_shutdown = cancelled_by_shutdown;
-    let has_pending_route_retry = core_refresh_has_active_automatic_retry(job)
-        || coordinator.is_some_and(|coordinator| coordinator.has_pending_failed_route_retries());
-    iteration.core_refresh_succeeded =
-        core_refresh_completed(failed, job) && !has_pending_route_retry;
-    iteration
-}
-
-fn with_provider_refresh(
-    mut iteration: DaemonIteration,
-    job: &Value,
-    successor_pending: bool,
-    terminal_persistence_pending: bool,
-    observation: &dyn crate::DaemonObservationPort,
-) -> DaemonIteration {
-    if !terminal_persistence_pending && !iteration.cancelled_by_shutdown {
-        if let Some(event) = observation.provider_refresh_event(job, successor_pending) {
-            iteration.provider_refresh_events.push(event);
-        }
-    }
     iteration
 }
 
@@ -83,9 +52,9 @@ where
 {
     let DaemonSchedulerCycleContext {
         deadline,
-        semantic_enabled,
         query_activity,
         source_refresh,
+        ..
     } = cycle;
     let DaemonSchedulerPorts {
         generation_published,
@@ -129,31 +98,34 @@ where
         )? {
             return Ok(iteration);
         }
-        let iteration = run_dirty_core_refresh(
+        return Ok(run_dirty_core_refresh(
             data_root,
             runtime,
             source_refresh,
             generation_published,
             observation,
-        )?;
-        return Ok(iteration);
+        )?
+        .unwrap_or_else(|| DaemonIteration::new(false, false, DaemonCycleStateV1::unknown())));
     }
     let query_generation = query_activity.map(|activity| activity.snapshot().1);
-    if source_refresh_requested
+    let dirty_core_waiting =
+        daemon_scheduled_refresh_due(source_refresh, source_route_ledger_now_ms());
+    let core_work_due = source_refresh_requested || dirty_core_waiting;
+    if core_work_due
         && runtime.sidecar_drain.semantic_turn_pending
-        && runtime.history_retry.ready()
+        && (!source_refresh_requested || runtime.history_retry.ready())
         && !daemon_foreground_query_preempts(query_activity, query_generation)
     {
         if let Some(iteration) = run_pending_core_semantic_catch_up(
             data_root,
             runtime,
-            deadline,
-            semantic_enabled,
+            &cycle,
             semantic,
             DaemonSemanticCatchUpBudget::OneDurableBoundary,
         )? {
             return Ok(iteration);
         }
+        runtime.sidecar_drain.clear_fair_turn();
     }
     if source_refresh_requested {
         runtime.consumer_retry_deferral.reset();
@@ -163,19 +135,38 @@ where
         if !runtime.history_retry.ready() {
             return Ok(deferred_pending_core_refresh(data_root, runtime));
         }
-        return run_core_refresh(
+        let iteration = run_core_refresh(
             data_root,
             runtime,
             source_refresh,
             generation_published,
             observation,
-        );
+        )?;
+        return Ok(resume_pending_semantic_after_core_refresh(
+            data_root,
+            runtime,
+            &cycle,
+            query_generation,
+            source_refresh,
+            iteration,
+        ));
     }
     if daemon_foreground_query_preempts(query_activity, query_generation) {
         if !daemon_consumer_retry_due(runtime) {
             runtime.consumer_retry_deferral.reset();
             if let Some(activity) = query_activity {
-                activity.cancel_idle_wakeup();
+                if dirty_core_waiting
+                    || semantic_catch_up_pending(
+                        data_root,
+                        runtime,
+                        cycle.semantic_enabled,
+                        cycle.deadline,
+                    )
+                {
+                    activity.wake_daemon_when_idle();
+                } else {
+                    activity.cancel_idle_wakeup();
+                }
             }
             return Ok(DaemonIteration::new(
                 false,
@@ -205,19 +196,42 @@ where
             activity.cancel_idle_wakeup();
         }
     }
+    if dirty_core_waiting
+        && !runtime.sidecar_drain.semantic_turn_pending
+        && daemon_deadline_has_min_budget(deadline, DAEMON_MIN_REMAINING_FOR_JOB_SECS)
+    {
+        if runtime.history_retry.consecutive_failures > 0 {
+            runtime.history_retry.reset();
+        }
+        if let Some(iteration) = run_dirty_core_refresh(
+            data_root,
+            runtime,
+            source_refresh,
+            generation_published,
+            observation,
+        )? {
+            return Ok(resume_pending_semantic_after_core_refresh(
+                data_root,
+                runtime,
+                &cycle,
+                query_generation,
+                source_refresh,
+                iteration,
+            ));
+        }
+    }
     if let Some(iteration) = run_pending_core_semantic_catch_up(
         data_root,
         runtime,
-        deadline,
-        semantic_enabled,
+        &cycle,
         semantic,
         DaemonSemanticCatchUpBudget::Drain,
     )? {
-        runtime.sidecar_drain.semantic_turn_pending = false;
+        runtime.sidecar_drain.clear_fair_turn();
         return Ok(iteration);
     }
     if runtime.sidecar_drain.generation.take().is_some() {
-        runtime.sidecar_drain.semantic_turn_pending = false;
+        runtime.sidecar_drain.clear_fair_turn();
         return Ok(DaemonIteration::new(
             false,
             false,
@@ -238,13 +252,60 @@ where
             DaemonCycleStateV1::unknown(),
         ));
     }
-    run_dirty_core_refresh(
+    Ok(run_dirty_core_refresh(
         data_root,
         runtime,
         source_refresh,
         generation_published,
         observation,
-    )
+    )?
+    .map(|iteration| {
+        resume_pending_semantic_after_core_refresh(
+            data_root,
+            runtime,
+            &cycle,
+            query_generation,
+            source_refresh,
+            iteration,
+        )
+    })
+    .unwrap_or_else(|| DaemonIteration::new(false, false, DaemonCycleStateV1::unknown())))
+}
+
+fn resume_pending_semantic_after_core_refresh(
+    data_root: &Path,
+    runtime: &mut DaemonRuntime,
+    cycle: &DaemonSchedulerCycleContext<'_>,
+    query_generation: Option<u64>,
+    source_refresh: Option<&CoreRefreshEngine>,
+    iteration: DaemonIteration,
+) -> DaemonIteration {
+    if iteration.continue_immediately
+        || iteration.cancelled_by_shutdown
+        || !runtime.history_retry.ready()
+        || source_refresh.is_some_and(CoreRefreshEngine::has_pending_request)
+        || !semantic_catch_up_pending(data_root, runtime, cycle.semantic_enabled, cycle.deadline)
+    {
+        return iteration;
+    }
+    let dirty_core_still_due =
+        daemon_scheduled_refresh_due(source_refresh, source_route_ledger_now_ms());
+    if dirty_core_still_due {
+        if !iteration.did_work {
+            if iteration.failed {
+                runtime.sidecar_drain.semantic_turn_pending = true;
+            }
+            return iteration;
+        }
+        runtime.sidecar_drain.semantic_turn_pending = true;
+    }
+    if daemon_foreground_query_preempts(cycle.query_activity, query_generation) {
+        if let Some(activity) = cycle.query_activity {
+            activity.wake_daemon_when_idle();
+        }
+        return iteration;
+    }
+    immediate_follow_up(iteration)
 }
 
 fn deferred_pending_core_refresh(data_root: &Path, runtime: &DaemonRuntime) -> DaemonIteration {
@@ -255,15 +316,14 @@ fn deferred_pending_core_refresh(data_root: &Path, runtime: &DaemonRuntime) -> D
 fn run_pending_core_semantic_catch_up(
     data_root: &Path,
     runtime: &mut DaemonRuntime,
-    deadline: Option<Instant>,
-    semantic_enabled: bool,
+    cycle: &DaemonSchedulerCycleContext<'_>,
     semantic_ports: DaemonSemanticJobPorts<'_>,
     catch_up_budget: DaemonSemanticCatchUpBudget,
 ) -> Result<Option<DaemonIteration>> {
-    if !semantic_enabled
+    if !cycle.semantic_enabled
         || !daemon_mode_runs_core_semantic_projection(runtime.config.daemon.mode)
         || runtime.semantic_blocked_job.is_some()
-        || !daemon_deadline_has_min_budget(deadline, DAEMON_MIN_REMAINING_FOR_JOB_SECS)
+        || !daemon_deadline_has_min_budget(cycle.deadline, DAEMON_MIN_REMAINING_FOR_JOB_SECS)
     {
         return Ok(None);
     }
@@ -295,22 +355,38 @@ fn run_pending_core_semantic_catch_up(
     if !runtime.semantic_retry.ready() {
         return Ok(None);
     }
-    let job = run_daemon_semantic_job_with_retry(
+    let mut should_yield = || {
+        cycle.source_refresh.is_some_and(|refresh| {
+            refresh.has_pending_request()
+                || refresh.next_dirty_route_due_in_ms(source_route_ledger_now_ms()) == Some(0)
+        }) || cycle
+            .query_activity
+            .is_some_and(|activity| activity.snapshot().0 > 0)
+            || cycle
+                .wakeup
+                .is_some_and(super::daemon_wakeup::DaemonWakeup::shutdown_requested)
+            || cycle.deadline.is_some_and(|limit| Instant::now() >= limit)
+    };
+    let boundary_started = Instant::now();
+    let job = run_daemon_semantic_job_with_retry_and_yield(
         data_root,
         runtime,
-        deadline,
+        cycle.deadline,
         DaemonSemanticGeneration {
             source_generation: &generation,
             contract: &semantic_contract,
         },
         semantic_ports,
         catch_up_budget,
+        &mut should_yield,
     );
     if matches!(
         catch_up_budget,
         DaemonSemanticCatchUpBudget::OneDurableBoundary
     ) {
-        runtime.sidecar_drain.semantic_turn_pending = semantic_turn_continues(&job);
+        runtime
+            .sidecar_drain
+            .record_fair_turn_boundary(&job, boundary_started, Instant::now());
     }
     let did_work = daemon_semantic_job_did_work(&job);
     write_daemon_job_status_unless_deadline_skip(&daemon_semantic_job_path(data_root), &job)?;
@@ -368,30 +444,18 @@ fn run_dirty_core_refresh<N>(
     source_refresh: Option<&CoreRefreshEngine>,
     generation_published: &N,
     observation: &dyn crate::DaemonObservationPort,
-) -> Result<DaemonIteration>
+) -> Result<Option<DaemonIteration>>
 where
     N: crate::CoreGenerationPublishedPort + ?Sized,
 {
     let Some(source_refresh) = source_refresh else {
-        return Ok(DaemonIteration::new(
-            false,
-            false,
-            DaemonCycleStateV1::unknown(),
-        ));
+        return Ok(None);
     };
     if !source_refresh.enqueue_next_scheduled_refresh(data_root, source_route_ledger_now_ms())? {
-        return Ok(DaemonIteration::new(
-            false,
-            false,
-            DaemonCycleStateV1::unknown(),
-        ));
+        return Ok(None);
     }
     let Some(run) = source_refresh.run_next(data_root) else {
-        return Ok(DaemonIteration::new(
-            false,
-            false,
-            DaemonCycleStateV1::unknown(),
-        ));
+        return Ok(None);
     };
     // The refresh coordinator owns scope admission, including complete-catalog
     // schema and route migrations with a still-searchable predecessor.
@@ -435,11 +499,11 @@ where
         // daemon loop once so pending watcher events enter the dirty-route
         // ledger before that successor is admitted.
         if source_refresh.has_pending_request() {
-            return Ok(iteration);
+            return Ok(Some(iteration));
         }
-        return Ok(immediate_follow_up(iteration));
+        return Ok(Some(immediate_follow_up(iteration)));
     }
-    Ok(iteration)
+    Ok(Some(iteration))
 }
 
 fn run_core_refresh<N>(
@@ -572,43 +636,6 @@ fn persist_core_scheduler_status(
     coordinator.persist_scheduler_status(data_root, job)
 }
 
-fn daemon_core_cycle_state(job: &Value) -> DaemonCycleStateV1 {
-    let history_backoff = daemon_job_in_retry_backoff(job);
-    DaemonCycleStateV1::new(
-        daemon_core_freshness(job, history_backoff),
-        DaemonBacklogV1::Unknown,
-        DaemonCoverageV1::Unknown,
-        if history_backoff {
-            DaemonBackoffV1::History
-        } else {
-            DaemonBackoffV1::None
-        },
-    )
-}
-
-fn daemon_job_in_retry_backoff(job: &Value) -> bool {
-    job.get("reason").and_then(Value::as_str) == Some("retry_backoff")
-        || (job.get("retryable").and_then(Value::as_bool) == Some(true)
-            && job
-                .get("consecutive_failures")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                > 0)
-}
-
-fn daemon_core_freshness(job: &Value, backoff: bool) -> DaemonHistoryFreshnessV1 {
-    if daemon_job_failed(job) {
-        return DaemonHistoryFreshnessV1::Failed;
-    }
-    if backoff {
-        return DaemonHistoryFreshnessV1::Backoff;
-    }
-    if job.get("status").and_then(Value::as_str) == Some("completed") {
-        return DaemonHistoryFreshnessV1::Current;
-    }
-    DaemonHistoryFreshnessV1::Unknown
-}
-
 pub(super) fn daemon_foreground_query_preempts(
     activity: Option<&DaemonQueryActivity>,
     observed_generation: Option<u64>,
@@ -654,64 +681,7 @@ pub(super) fn daemon_scheduled_refresh_due(
     source_refresh.and_then(|refresh| refresh.next_dirty_route_due_in_ms(route_now_ms)) == Some(0)
 }
 
-fn core_refresh_failed_job(data_root: &Path, message: String) -> Value {
-    core_scheduler_job(data_root, "failed", None, Some(message))
-}
-
-fn core_refresh_retry_backoff_job(data_root: &Path, backoff: &DaemonRetryBackoff) -> Value {
-    let mut job = core_scheduler_job(
-        data_root,
-        "skipped",
-        Some("retry_backoff"),
-        read_daemon_job_status(&daemon_core_refresh_job_path(data_root)).and_then(|job| {
-            job.get("last_error")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        }),
-    );
-    preserve_daemon_retry_state(&mut job, backoff);
-    job
-}
-
-fn core_scheduler_job(
-    data_root: &Path,
-    status: &str,
-    reason: Option<&str>,
-    last_error: Option<String>,
-) -> Value {
-    let previous = read_daemon_job_status(&daemon_core_refresh_job_path(data_root));
-    compact_json(json!({
-        "mode": "background",
-        "owner": "daemon",
-        "kind": "core_refresh",
-        "status": status,
-        "reason": reason,
-        "last_run_at_ms": utc_now().timestamp_millis(),
-        "previous_generation": previous
-            .as_ref()
-            .and_then(|job| job.get("previous_generation"))
-            .cloned(),
-        "published_generation": previous
-            .as_ref()
-            .and_then(|job| job.get("published_generation"))
-            .cloned(),
-        "daemon_mode": "full",
-        "trigger": "periodic",
-        "trigger_provenance": "daemon_scheduler",
-        "last_error": last_error,
-    }))
-}
-
-pub(super) fn preserve_daemon_retry_state(job: &mut Value, backoff: &DaemonRetryBackoff) {
-    if backoff.ready() {
-        return;
-    }
-    job["retryable"] = Value::Bool(true);
-    job["retry_after_ms"] = json!(backoff.retry_after_ms().unwrap_or(0));
-    job["consecutive_failures"] = json!(backoff.consecutive_failures);
-    job["retry_not_before_at_ms"] = json!(backoff.retry_not_before_at_ms);
-}
-
+#[cfg(test)]
 fn run_daemon_semantic_job_with_retry(
     data_root: &Path,
     runtime: &mut DaemonRuntime,
@@ -720,6 +690,26 @@ fn run_daemon_semantic_job_with_retry(
     ports: DaemonSemanticJobPorts<'_>,
     catch_up_budget: DaemonSemanticCatchUpBudget,
 ) -> Value {
+    run_daemon_semantic_job_with_retry_and_yield(
+        data_root,
+        runtime,
+        deadline,
+        generation,
+        ports,
+        catch_up_budget,
+        &mut || false,
+    )
+}
+
+fn run_daemon_semantic_job_with_retry_and_yield(
+    data_root: &Path,
+    runtime: &mut DaemonRuntime,
+    deadline: Option<Instant>,
+    generation: DaemonSemanticGeneration<'_>,
+    ports: DaemonSemanticJobPorts<'_>,
+    catch_up_budget: DaemonSemanticCatchUpBudget,
+    should_yield: &mut dyn FnMut() -> bool,
+) -> Value {
     if let Some(job) = runtime.semantic_blocked_job.as_ref() {
         return job.clone();
     }
@@ -727,135 +717,35 @@ fn run_daemon_semantic_job_with_retry(
         let job = daemon_semantic_retry_backoff_job(data_root, &runtime.semantic_retry);
         return bind_semantic_generation(data_root, job, generation);
     }
-    let run = match catch_up_budget {
-        DaemonSemanticCatchUpBudget::Drain => run_daemon_semantic_job,
+    let job = match catch_up_budget {
+        DaemonSemanticCatchUpBudget::Drain => run_daemon_semantic_job_with_yield(
+            data_root,
+            generation.source_generation,
+            runtime,
+            deadline,
+            true,
+            ports.artifact_fetcher,
+            ports.config,
+            should_yield,
+        ),
         DaemonSemanticCatchUpBudget::OneDurableBoundary => {
-            run_daemon_semantic_job_one_durable_boundary
+            run_daemon_semantic_job_one_durable_boundary(
+                data_root,
+                generation.source_generation,
+                runtime,
+                deadline,
+                true,
+                ports.artifact_fetcher,
+                ports.config,
+            )
         }
-    };
-    let job = run(
-        data_root,
-        generation.source_generation,
-        runtime,
-        deadline,
-        true,
-        ports.artifact_fetcher,
-        ports.config,
-    )
+    }
     .unwrap_or_else(|error| daemon_semantic_failed_job(data_root, error));
     let job = bind_semantic_generation(data_root, job, generation);
     let job = record_daemon_job_retry(&mut runtime.semantic_retry, job);
     if semantic_failure_class_from_job(&job).is_some_and(SemanticFailureClass::blocks_until_restart)
     {
         runtime.semantic_blocked_job = Some(job.clone());
-    }
-    job
-}
-
-fn semantic_generation_needs_catch_up(
-    data_root: &Path,
-    core_generation_id: &str,
-    semantic_contract: &ctx_semantic_index::SemanticModelContract,
-) -> bool {
-    let Ok(contract_fingerprint) =
-        ctx_semantic_index::source_backed_semantic_contract_fingerprint(semantic_contract)
-    else {
-        return true;
-    };
-    let Some(job) = read_daemon_job_status(&daemon_semantic_job_path(data_root)) else {
-        return true;
-    };
-    job.get("core_generation_id").and_then(Value::as_str) != Some(core_generation_id)
-        || job.get("status").and_then(Value::as_str) != Some("ready")
-        || job
-            .get("source_contract_fingerprint")
-            .and_then(Value::as_str)
-            != Some(contract_fingerprint.as_str())
-}
-
-fn semantic_page_continuation_pending(
-    data_root: &Path,
-    core_generation_id: &str,
-    semantic_contract: &ctx_semantic_index::SemanticModelContract,
-) -> bool {
-    let Ok(contract_fingerprint) =
-        ctx_semantic_index::source_backed_semantic_contract_fingerprint(semantic_contract)
-    else {
-        return false;
-    };
-    read_daemon_job_status(&daemon_semantic_job_path(data_root)).is_some_and(|job| {
-        job.get("core_generation_id").and_then(Value::as_str) == Some(core_generation_id)
-            && job
-                .get("source_contract_fingerprint")
-                .and_then(Value::as_str)
-                == Some(contract_fingerprint.as_str())
-            && job.get("source_generation_ready").and_then(Value::as_bool) == Some(false)
-            && job.get("source_work_remaining").and_then(Value::as_bool) == Some(true)
-            && !daemon_job_should_backoff(&job)
-    })
-}
-
-fn prepare_semantic_retry_for_generation(
-    runtime: &mut DaemonRuntime,
-    data_root: &Path,
-    core_generation_id: &str,
-    semantic_contract: &ctx_semantic_index::SemanticModelContract,
-) {
-    let expected_contract_fingerprint =
-        ctx_semantic_index::source_backed_semantic_contract_fingerprint(semantic_contract).ok();
-    let status_binding = read_daemon_job_status(&daemon_semantic_job_path(data_root)).map(|job| {
-        (
-            job.get("core_generation_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            job.get("source_contract_fingerprint")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        )
-    });
-    let status_matches = expected_contract_fingerprint
-        .as_ref()
-        .is_some_and(|expected| {
-            status_binding.is_some_and(|(generation, contract)| {
-                generation.as_deref() == Some(core_generation_id)
-                    && contract.as_deref() == Some(expected.as_str())
-            })
-        });
-    if !status_matches {
-        runtime.semantic_retry.reset();
-        if !runtime.semantic_blocked_job.as_ref().is_some_and(|job| {
-            semantic_failure_class_from_job(job) == Some(SemanticFailureClass::Permanent)
-        }) {
-            runtime.semantic_blocked_job = None;
-        }
-    }
-}
-
-fn selected_semantic_contract(
-    runtime: &DaemonRuntime,
-) -> Result<ctx_semantic_index::SemanticModelContract> {
-    if let Some(executor) = runtime.semantic_executor.as_ref() {
-        let active = executor.executor().contract();
-        let selected = runtime.config.semantic_executor.contract();
-        if active.fingerprint() != selected.fingerprint() {
-            return Err(anyhow::anyhow!(
-                "active semantic executor contract is stale for the selected configuration"
-            ));
-        }
-        return semantic_index_contract(active);
-    }
-    semantic_index_contract(runtime.config.semantic_executor.contract())
-}
-
-pub(super) fn record_daemon_job_retry(backoff: &mut DaemonRetryBackoff, mut job: Value) -> Value {
-    if daemon_job_should_backoff(&job) {
-        let delay = backoff.record_failure();
-        job["retryable"] = Value::Bool(true);
-        job["retry_after_ms"] = json!(delay.as_millis() as u64);
-        job["consecutive_failures"] = json!(backoff.consecutive_failures);
-        job["retry_not_before_at_ms"] = json!(backoff.retry_not_before_at_ms);
-    } else if job.get("reason").and_then(Value::as_str) != Some("retry_backoff") {
-        backoff.reset();
     }
     job
 }
@@ -891,34 +781,8 @@ fn record_source_refresh_retry(
     Ok(job)
 }
 
-pub(super) fn daemon_job_should_backoff(job: &Value) -> bool {
-    if let Some(class) = semantic_failure_class_from_job(job) {
-        return class.retries_with_backoff();
-    }
-    daemon_job_failed(job)
-        || (job.get("reason").and_then(Value::as_str) != Some("retry_backoff")
-            && (job.get("retryable").and_then(Value::as_bool) == Some(true)
-                || (job.get("status").and_then(Value::as_str) == Some("skipped")
-                    && job.get("last_error").and_then(Value::as_str).is_some())))
-}
-
 pub(super) fn daemon_run_start_mode(args: &DaemonRunArgs) -> DaemonStartModeArg {
     args.start_mode.unwrap_or(DaemonStartModeArg::Manual)
-}
-
-pub(super) fn daemon_job_failed(value: &Value) -> bool {
-    value.get("status").and_then(Value::as_str) == Some("failed")
-}
-
-fn daemon_semantic_job_did_work(value: &Value) -> bool {
-    value
-        .get("indexed_chunks")
-        .and_then(Value::as_u64)
-        .is_some_and(|chunks| chunks > 0)
-        || value
-            .get("source_records_decoded")
-            .and_then(Value::as_u64)
-            .is_some_and(|records| records > 0)
 }
 
 fn source_route_ledger_now_ms() -> u64 {
@@ -927,51 +791,20 @@ fn source_route_ledger_now_ms() -> u64 {
         .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or_default()
 }
-
-fn write_daemon_job_status_unless_deadline_skip(path: &Path, value: &Value) -> Result<()> {
-    if value.get("status").and_then(Value::as_str) == Some("skipped")
-        && value.get("reason").and_then(Value::as_str) == Some("daemon_deadline")
-        && path.exists()
-    {
-        return Ok(());
-    }
-    write_daemon_job_status(path, value)
-}
-
-pub(super) fn daemon_deadline_remaining(deadline: Option<Instant>) -> Option<StdDuration> {
-    deadline.and_then(|deadline| deadline.checked_duration_since(Instant::now()))
-}
-
-pub(super) fn daemon_deadline_has_min_budget(deadline: Option<Instant>, min_secs: u64) -> bool {
-    let Some(remaining) = daemon_deadline_remaining(deadline) else {
-        return deadline.is_none();
-    };
-    remaining >= StdDuration::from_secs(min_secs)
-}
-use std::{
-    path::Path,
-    time::{Duration as StdDuration, Instant},
-};
+use std::{path::Path, time::Instant};
 
 use anyhow::Result;
-use ctx_history_core::utc_now;
 use ctx_history_refresh::{RefreshRequestState, RefreshStatus};
-use serde_json::{json, Value};
+use serde_json::Value;
 
-use crate::{
-    analytics::{
-        DaemonBacklogV1, DaemonBackoffV1, DaemonCoverageV1, DaemonCycleStateV1,
-        DaemonHistoryFreshnessV1,
-    },
-    compact_json, DaemonRunArgs, DaemonStartModeArg,
-};
+use crate::{analytics::DaemonCycleStateV1, DaemonRunArgs, DaemonStartModeArg};
 
 use super::{
     daemon::{DaemonIteration, DaemonRuntime},
     daemon_retry::{semantic_failure_class_from_job, DaemonRetryBackoff, SemanticFailureClass},
     daemon_worker::{
-        daemon_semantic_failed_job, daemon_semantic_retry_backoff_job, run_daemon_semantic_job,
-        run_daemon_semantic_job_one_durable_boundary, semantic_index_contract,
+        daemon_semantic_failed_job, daemon_semantic_retry_backoff_job,
+        run_daemon_semantic_job_one_durable_boundary, run_daemon_semantic_job_with_yield,
     },
     paths_status::{
         daemon_core_refresh_job_path, daemon_semantic_job_path, read_daemon_job_status,
@@ -981,6 +814,9 @@ use super::{
     runtime_limits::DAEMON_MIN_REMAINING_FOR_JOB_SECS,
     source_backed_refresh_coordinator::{pin_published_generation, CoreRefreshEngine},
 };
+
+#[cfg(test)]
+use super::daemon_worker::semantic_index_contract;
 
 #[cfg(test)]
 #[path = "daemon_scheduler_tests.rs"]

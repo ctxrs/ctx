@@ -171,3 +171,56 @@ fn fast_refresh_under_200ms_does_not_add_extra_duration_delay() {
     assert!(!ledger.acknowledge(&second, 5_350));
     assert_eq!(ledger.next_due_at_ms(), Some(7_350));
 }
+
+#[test]
+fn wall_clock_rollback_clamps_debounce_and_coalescing_without_stalling_or_busy_looping() {
+    let mut ledger = DirtySourceRoutes::default();
+    let route = route(61);
+
+    // Debounce rollback: route marked dirty at future time, then clock jumps back.
+    let future_now = 10_000_000;
+    ledger.record_event(route.clone(), watermark(1, 1), future_now);
+    assert_eq!(ledger.next_due_at_ms(), Some(future_now + DEBOUNCE_MS));
+
+    let rolled_back_now = 1_000;
+    assert_eq!(ledger.next_due_in_ms(rolled_back_now), Some(DEBOUNCE_MS));
+    assert!(ledger
+        .admit_next(rolled_back_now + DEBOUNCE_MS - 1)
+        .is_none());
+    let first = ledger.admit_next(rolled_back_now + DEBOUNCE_MS).unwrap();
+
+    // Slow refresh (5s -> 20s cooldown) completed at future time, followed by a rollback.
+    let slow_route = route;
+    let _ = ledger.acknowledge(&first, rolled_back_now + DEBOUNCE_MS);
+    ledger.record_event(slow_route.clone(), watermark(1, 2), future_now);
+    let second = ledger.admit_next(future_now + DEBOUNCE_MS).unwrap();
+    ledger.record_event(slow_route.clone(), watermark(1, 3), future_now + 1_000);
+    assert!(!ledger.acknowledge(&second, future_now + DEBOUNCE_MS + 5_000));
+    assert_eq!(
+        ledger.next_due_at_ms(),
+        Some(future_now + DEBOUNCE_MS + 25_000)
+    );
+
+    // Clock jumps back by ~10,000s: deadline clamps to bounded 20s cooldown, not 0ms or 10,000s.
+    let after_rollback = 5_000;
+    assert_eq!(ledger.next_due_in_ms(after_rollback), Some(20_000));
+    assert!(ledger.due_routes(after_rollback, 4).is_empty());
+    assert!(ledger.admit_next(after_rollback + 19_999).is_none());
+    let third = ledger.admit_next(after_rollback + 20_000).unwrap();
+    assert_eq!(third.route(), &slow_route);
+
+    // Clean route with future coalesce window also clamps on rollback when a new event arrives.
+    assert!(ledger.acknowledge(&third, future_now + 25_000));
+    assert!(ledger.is_empty());
+    ledger.record_event(slow_route.clone(), watermark(1, 4), 2_000);
+    assert_eq!(
+        ledger.next_due_in_ms(2_000),
+        Some(MAX_POST_COMPLETION_COALESCE_MS)
+    );
+    assert!(ledger
+        .admit_next(2_000 + MAX_POST_COMPLETION_COALESCE_MS - 1)
+        .is_none());
+    assert!(ledger
+        .admit_next(2_000 + MAX_POST_COMPLETION_COALESCE_MS)
+        .is_some());
+}
