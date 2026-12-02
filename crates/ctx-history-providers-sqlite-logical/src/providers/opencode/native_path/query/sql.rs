@@ -90,7 +90,8 @@ fn row_event_source_sql(
                     else 0
                 end,
                 null,
-                case when s.id is null then 1 else 0 end
+                case when s.id is null then 1 else 0 end,
+                0
          from {table} x
          left join {session_table} s on s.id = x.session_id",
     )
@@ -133,12 +134,21 @@ pub(super) fn source_backed_fallback_sort_key_sql(schema: &OpenCodeNativeSchema)
 }
 
 fn row_sort_key_sql(schema: &OpenCodeNativeSchema, table: &str, order: &str) -> String {
+    let payload_bytes = if table == "session_message" && schema.has_session_part {
+        format!(
+            "{} + coalesce((select sum({}) from session_part p where p.message_id = x.id), 0)",
+            hydrated_payload_bytes(schema, "x"),
+            original_payload_bytes(schema, "p"),
+        )
+    } else {
+        hydrated_payload_bytes(schema, "x")
+    };
     format!(
         "select x.rowid, {}, {order}, {}, 0, '', {}
            from {table} x",
         bounded_identity("x.session_id"),
         bounded_identity("x.id"),
-        hydrated_payload_bytes(schema, "x"),
+        payload_bytes,
     )
 }
 
@@ -228,7 +238,8 @@ fn part_event_source_sql_with_payload(
                     when s.id is null then 1
                     when cast(m.session_id as text) <> cast(p.session_id as text) then 3
                     else 0
-                end
+                end,
+                0
          from part p
          left join message m on m.id = p.message_id
          left join session s on s.id = p.session_id",
@@ -261,6 +272,17 @@ fn hydrated_payload_bytes(schema: &OpenCodeNativeSchema, alias: &str) -> String 
                     and {bytes} <= {MAX_PROVIDER_SQLITE_VALUE_BYTES}
               then {bytes} else 0 end"
     )
+}
+
+fn original_payload_bytes(schema: &OpenCodeNativeSchema, alias: &str) -> String {
+    if schema.bounded_payloads {
+        format!(
+            "coalesce({alias}.{}, 0)",
+            crate::provider_sources::SqliteSourceColumnBound::BYTES_COLUMN
+        )
+    } else {
+        format!("octet_length({alias}.data)")
+    }
 }
 
 fn oversized_text_disposition(

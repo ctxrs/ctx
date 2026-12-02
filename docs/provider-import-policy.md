@@ -176,7 +176,7 @@ Secondary traits are noted only to guide tests and hardening work.
 | Prime Agent | `prime_agent_session_jsonl` | JSONL transcript stream/tree | Version 3 session headers, Python tool content, custom messages, and native parent relationships. RLM children are separate transcripts under the selected agent directory. Ledgers and caches are excluded. |
 | Pi | `pi_session_jsonl` | JSONL transcript stream/tree | Single-provider JSONL sessions, including OMP-compatible paths. OMP `parentSession` headers retain a direct fork claim from either the native parent ID or the ID encoded in an OMP session filename; the parent file does not need to remain present. |
 | Claude Code | `claude_projects_jsonl_tree` | JSONL transcript stream/tree | Project tree of JSONL transcripts. |
-| OpenCode | `opencode_sqlite` | SQLite message store | Current schemas may split messages and parts. |
+| OpenCode | `opencode_sqlite` | SQLite message store | OpenCode 1.x uses `session`/`message`/`part`. OpenCode 2 uses `session_v2` and `session_message`, with migration state in `kv` and assistant content in `session_part`. After OpenCode records migration completion, the v2 tables are authoritative. |
 | Kilo Code | `kilo_sqlite` | SQLite message store | Current schemas may split messages and parts. |
 | MiMo Code | `mimocode_sqlite` | SQLite message store | OpenCode-family sessions with messages and parts. |
 | Kiro | `kiro_cli_sqlite` | SQLite message store | SQLite conversation key/value rows containing message JSON. |
@@ -308,7 +308,7 @@ contract for that source family:
   size ceiling; copy memory remains bounded and the private family is removed
   when the route finishes.
   For OpenCode, Kilo, and MiMo Code on Linux under a non-root user, ctx instead
-  streams `session`, `message`, `part`, `session_message`, and `session_entry`
+  streams `session`, `session_v2`, `message`, `part`, `session_message`, `session_part`, `session_entry`, and `kv`
   (when present) from one read transaction into one private SQLite snapshot.
   Their indexes and native rowids are retained; unrelated tables such as
   OpenCode's `event` log are not copied. The live read closes before parsing.

@@ -72,6 +72,7 @@ fn bounded_and_full_snapshots_keep_the_same_records_bytes_and_rejections() {
         ("part", "fallback"),
         ("session_message", "indexed"),
         ("session_message", "fallback"),
+        ("session_part", "indexed"),
         ("session_entry", "indexed"),
     ] {
         let temp = tempfile::tempdir().unwrap();
@@ -82,7 +83,32 @@ fn bounded_and_full_snapshots_keep_the_same_records_bytes_and_rejections() {
             temp.path(),
             &json!({"type":"text","text":"valid sibling"}),
         );
-        if table == "message" && mode == "legacy" {
+        if table == "session_part" {
+            source
+                .execute_batch(
+                    "create table session_v2 (
+                         id text primary key,
+                         parent_id text,
+                         directory text,
+                         agent text,
+                         time_created integer not null,
+                         time_updated integer not null
+                     );
+                     insert into session_v2 select id,parent_id,directory,agent,time_created,time_updated from session;
+                     insert into session_message values
+                       ('current-assistant','current-session','assistant',0,1782259201000,1782259201000,'{\"content\":[],\"time\":{\"created\":1782259201000}}'),
+                       ('large-text-assistant','current-session','assistant',1,1782259201001,1782259201001,'{\"content\":[],\"time\":{\"created\":1782259201001}}'),
+                       ('large-blob-assistant','current-session','assistant',2,1782259201002,1782259201002,'{\"content\":[],\"time\":{\"created\":1782259201002}}');
+                     create table kv (
+                         key text primary key,
+                         value text not null,
+                         time_created integer not null,
+                         time_updated integer not null
+                     );
+                     insert into kv values ('migration.v1-v2','{\"phase\":\"completed\"}',1,1);",
+                )
+                .unwrap();
+        } else if table == "message" && mode == "legacy" {
             source.execute_batch("DROP TABLE part;
                 UPDATE message SET data='{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"valid sibling\"}]}';").unwrap();
         } else if table == "session_message" || table == "session_entry" {
@@ -93,6 +119,23 @@ fn bounded_and_full_snapshots_keep_the_same_records_bytes_and_rejections() {
                     1782259200000,1782259200000,'{\"text\":\"valid sibling\"}');",
                 )
                 .unwrap();
+            if table == "session_message" {
+                source
+                    .execute_batch(
+                        "CREATE TABLE session_v2(id TEXT PRIMARY KEY,parent_id TEXT,directory TEXT,agent TEXT,time_created INTEGER,time_updated INTEGER);
+                         INSERT INTO session_v2 SELECT id,parent_id,directory,agent,time_created,time_updated FROM session;
+                         CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT NOT NULL,time_created INTEGER NOT NULL,time_updated INTEGER NOT NULL);
+                         INSERT INTO kv VALUES('migration.v1-v2','{\"phase\":\"completed\"}',1,1);",
+                    )
+                    .unwrap();
+            } else if table == "session_entry" {
+                source
+                    .execute_batch(
+                        "CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT NOT NULL,time_created INTEGER NOT NULL,time_updated INTEGER NOT NULL);
+                         INSERT INTO kv VALUES('migration.v1-v2','{\"phase\":\"completed\"}',1,1);",
+                    )
+                    .unwrap();
+            }
             if table == "session_entry" || mode == "fallback" {
                 source
                     .execute_batch("ALTER TABLE session_message DROP COLUMN seq")
@@ -122,6 +165,12 @@ fn bounded_and_full_snapshots_keep_the_same_records_bytes_and_rejections() {
                 .iter()
                 .map(|column| match column.as_str() {
                     "id" => format!("'{id}'"),
+                    "message_id" if table == "session_part" => {
+                        format!("'{id}-assistant'")
+                    }
+                    "ordinal" => "ordinal+1".into(),
+                    "type" => "'text'".into(),
+                    "call_id" => "null".into(),
                     "data" => payload.into(),
                     "seq" => "seq+1".into(),
                     _ => column.clone(),
@@ -196,7 +245,9 @@ fn bounded_and_full_snapshots_keep_the_same_records_bytes_and_rejections() {
         let expected = capture(full);
         assert!(
             !expected.1.is_empty(),
-            "{table} must retain its valid sibling"
+            "{table}/{mode} must retain its valid sibling, counts={:?} rejections={:?}",
+            expected.0.counts(),
+            expected.2
         );
         if mode.ends_with("collated") {
             assert_eq!(
@@ -217,6 +268,10 @@ fn bounded_and_full_snapshots_keep_the_same_records_bytes_and_rejections() {
             };
             for (revision, replayable) in [
                 (PARSER_REVISION, true),
+                (
+                    "opencode-family-source-backed-v15-canonical-parent-order",
+                    false,
+                ),
                 ("opencode-family-source-backed-v14-proven-v2-overlap", false),
             ] {
                 let certificate = &expected.0;

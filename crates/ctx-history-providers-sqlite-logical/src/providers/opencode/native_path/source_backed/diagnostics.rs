@@ -28,7 +28,9 @@ pub(super) fn projection_rejection_draft(
     let kind = match projection {
         OpenCodeJsonProjection::Rejected(kind)
         | OpenCodeJsonProjection::RejectedWithReason(kind, _) => *kind,
-        OpenCodeJsonProjection::Retained(_) | OpenCodeJsonProjection::Output(_) => return None,
+        OpenCodeJsonProjection::Retained(_)
+        | OpenCodeJsonProjection::NewerSchema(_)
+        | OpenCodeJsonProjection::Output(_) => return None,
     };
     let detail = format!(
         "{} SQLite row {}",
@@ -95,8 +97,7 @@ const fn rejection_class(kind: OpenCodeNativeRejectionKind) -> SourceBackedRecor
             SourceBackedRecordRejectionClass::MalformedRecord
         }
         OpenCodeNativeRejectionKind::UnsupportedStorageClass
-        | OpenCodeNativeRejectionKind::OversizedRetainedContent
-        | OpenCodeNativeRejectionKind::UnknownRecordType => {
+        | OpenCodeNativeRejectionKind::OversizedRetainedContent => {
             SourceBackedRecordRejectionClass::UnsupportedRecord
         }
     }
@@ -117,7 +118,6 @@ const fn rejection_detail(kind: OpenCodeNativeRejectionKind) -> &'static str {
         OpenCodeNativeRejectionKind::SessionRelationshipMismatch => {
             "has inconsistent session relationships"
         }
-        OpenCodeNativeRejectionKind::UnknownRecordType => "has an unsupported record type",
         OpenCodeNativeRejectionKind::InvalidTimestamp => "has an invalid timestamp",
     }
 }
