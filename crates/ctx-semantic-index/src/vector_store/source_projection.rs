@@ -50,12 +50,12 @@ use manifest::{
 use outcome::merge_outcome;
 pub use outcome::SourceBackedSemanticOutcome;
 use progress::SourceBackedReconciliationBoundaryLimit;
-pub use state::SourceBackedGenerationPin;
 use state::{
     advance_frontier_progress, clear_active_source, commit_frontier_after_flat,
     source_projection_states, source_receipt_allows_vector_reuse, source_receipt_matches,
     SourceProjectionStates,
 };
+pub use state::{SourceBackedGenerationPin, SourceBackedGenerationReadiness};
 
 const SEARCH_DIRECTORY: &str = "search";
 const SEMANTIC_DIRECTORY: &str = "semantic";

@@ -4,6 +4,7 @@ use std::{
 };
 
 use anyhow::Result;
+use ctx_history_index::SemanticFilterProjection;
 use uuid::Uuid;
 
 use super::{
@@ -22,13 +23,86 @@ pub(super) const SEMANTIC_EXACT_TOP_K_MAX: usize = 4_096;
 
 static EXACT_QUERY_LIMITER: LazyLock<ExactQueryLimiter> = LazyLock::new(ExactQueryLimiter::default);
 
-pub(super) fn scan_exact_generation(
+pub(super) fn scan_exact_generation_projected(
     reader: &PinnedFlatGeneration,
     query_embeddings: &[Vec<f32>],
     limit: usize,
-    event_identity_digest: &dyn Fn(Uuid) -> Option<[u8; 32]>,
+    projection: &SemanticFilterProjection,
     started: Instant,
 ) -> Result<SemanticVectorSearch> {
+    if projection.len() < reader.active_event_count() / 4 {
+        return scan_exact_generation_by_candidates(
+            reader,
+            query_embeddings,
+            limit,
+            projection,
+            started,
+        );
+    }
+    let event_identity_digest = |event_id| projection.event_identity_digest(event_id);
+    scan_exact_generation(
+        reader,
+        query_embeddings,
+        limit,
+        &event_identity_digest,
+        started,
+    )
+}
+
+fn scan_exact_generation_by_candidates(
+    reader: &PinnedFlatGeneration,
+    query_embeddings: &[Vec<f32>],
+    limit: usize,
+    projection: &SemanticFilterProjection,
+    started: Instant,
+) -> Result<SemanticVectorSearch> {
+    let dimensions = validate_exact_scan_inputs(reader, query_embeddings, limit)?;
+    if limit == 0 {
+        return Ok(SemanticVectorSearch::default());
+    }
+    let _permit = EXACT_QUERY_LIMITER.acquire();
+    let query_vectors = query_embeddings
+        .iter()
+        .map(Vec::as_slice)
+        .collect::<Vec<_>>();
+    let mut scan =
+        ExactFlatF32Scan::new_multi(&query_vectors, FlatScanConfig::new(dimensions, limit))
+            .map_err(|error| SemanticVectorStoreError::unavailable(error.to_string()))?;
+
+    let segments = reader.scan_segments();
+    for (event_id, event_identity_digest) in projection.iter() {
+        let Some(range) = reader.event_chunk_range(event_id) else {
+            continue;
+        };
+        let segment = &segments[range.segment_index];
+        scan.scan_prevalidated_f32(
+            segment
+                .scoring_chunks_slice(range.chunk_start, range.chunk_len)
+                .map(|chunk| {
+                    (
+                        ActiveChunk::at_location(
+                            chunk.event_id,
+                            event_identity_digest,
+                            chunk.chunk_index,
+                            FlatScanLocation {
+                                segment_index: range.segment_index,
+                                segment_ordinal: chunk.ordinal,
+                            },
+                        ),
+                        chunk.vector,
+                    )
+                }),
+        )
+        .map_err(|error| SemanticVectorStoreError::unavailable(error.to_string()))?;
+    }
+    finish_exact_scan(reader, scan, query_embeddings.len(), limit, started)
+}
+
+fn validate_exact_scan_inputs(
+    reader: &PinnedFlatGeneration,
+    query_embeddings: &[Vec<f32>],
+    limit: usize,
+) -> Result<usize> {
     if query_embeddings.is_empty() {
         return Err(SemanticVectorStoreError::unavailable(
             "semantic exact scan requires at least one query vector",
@@ -51,6 +125,17 @@ pub(super) fn scan_exact_generation(
         ))
         .into());
     }
+    Ok(dimensions)
+}
+
+pub(super) fn scan_exact_generation(
+    reader: &PinnedFlatGeneration,
+    query_embeddings: &[Vec<f32>],
+    limit: usize,
+    event_identity_digest: &dyn Fn(Uuid) -> Option<[u8; 32]>,
+    started: Instant,
+) -> Result<SemanticVectorSearch> {
+    let dimensions = validate_exact_scan_inputs(reader, query_embeddings, limit)?;
     if limit == 0 {
         return Ok(SemanticVectorSearch::default());
     }
@@ -63,7 +148,7 @@ pub(super) fn scan_exact_generation(
         ExactFlatF32Scan::new_multi(&query_vectors, FlatScanConfig::new(dimensions, limit))
             .map_err(|error| SemanticVectorStoreError::unavailable(error.to_string()))?;
 
-    for (segment_index, segment) in reader.scan_segments().iter().enumerate() {
+    for (segment_index, segment) in reader.non_empty_scan_segments() {
         let mut chunks = segment.scoring_chunks().peekable();
         while let Some(chunk) = chunks.next() {
             if let Some(event_identity_digest) = event_identity_digest(chunk.event_id) {
@@ -92,6 +177,16 @@ pub(super) fn scan_exact_generation(
                 .map_err(|error| SemanticVectorStoreError::unavailable(error.to_string()))?;
         }
     }
+    finish_exact_scan(reader, scan, query_embeddings.len(), limit, started)
+}
+
+fn finish_exact_scan(
+    reader: &PinnedFlatGeneration,
+    scan: ExactFlatF32Scan<'_>,
+    query_vectors: usize,
+    limit: usize,
+    started: Instant,
+) -> Result<SemanticVectorSearch> {
     let scanned = scan
         .finish()
         .map_err(|error| SemanticVectorStoreError::unavailable(error.to_string()))?;
@@ -132,7 +227,7 @@ pub(super) fn scan_exact_generation(
             chunks_scanned: scanned.counters.chunks_scanned,
             vector_bytes_read: scanned.counters.vector_bytes_read,
             events_scored: scanned.counters.events_scored,
-            query_vectors: query_embeddings.len(),
+            query_vectors,
             vector_passes: 1,
             dot_products: scanned.counters.dot_products,
         },

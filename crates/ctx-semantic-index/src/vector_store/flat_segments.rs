@@ -17,6 +17,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 mod artifacts;
+mod cache;
 mod catalog;
 mod catalog_pages;
 #[cfg(any(test, feature = "test-support"))]
@@ -34,12 +35,12 @@ mod validation;
 pub(crate) use legacy_fixture::seed_filter_unaware_manifest;
 
 use artifacts::*;
+use cache::*;
 use catalog::*;
 use catalog_pages::*;
 pub(crate) use locking::FlatStoreCoordinationGuard;
 use locking::{open_lock, FileLock};
 use manifest::*;
-use pinned::load_pinned_generation;
 pub use pinned::PinnedFlatGeneration;
 #[cfg(test)]
 pub(crate) use pinned::PinnedScanSegment;
@@ -569,6 +570,7 @@ impl FlatSegmentStore {
     pub(crate) fn recovery_report(&self) -> &FlatRecoveryReport {
         &self.recovery
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn pin_generation(&self) -> FlatResult<Option<PinnedFlatGeneration>> {
         let generation = self.source_generation.lock().map_err(|_| {
             FlatStoreError::Corrupt("flat source generation lock is poisoned".to_owned())
@@ -582,7 +584,7 @@ impl FlatSegmentStore {
         }
         drop(generation);
         let _guard = self.lock_shared()?;
-        let Some(selected) = select_manifest(&self.root, &self.contract)? else {
+        let Some(selected) = select_manifest_cached(&self.root, &self.contract)? else {
             self.clear_pinned()?;
             return Ok(None);
         };
@@ -603,8 +605,8 @@ impl FlatSegmentStore {
         }
         drop(generation);
         let _guard = self.lock_shared()?;
-        Ok(select_manifest(&self.root, &self.contract)?
-            .as_ref()
+        Ok(select_manifest_cached(&self.root, &self.contract)?
+            .as_deref()
             .map(manifest_stats)
             .unwrap_or_default())
     }
@@ -630,7 +632,7 @@ impl FlatSegmentStore {
         }
         drop(generation);
         let _guard = self.lock_shared()?;
-        let Some(selected) = select_manifest(&self.root, &self.contract)? else {
+        let Some(selected) = select_manifest_cached(&self.root, &self.contract)? else {
             return Ok(Vec::new());
         };
         Ok(manifest_source_states(&selected.envelope.manifest))
@@ -793,6 +795,7 @@ impl FlatSegmentStore {
         fs::remove_file(&selected.path)
             .map_err(|source| io_error("roll back flat manifest", &selected.path, source))?;
         sync_directory(&manifests_directory(&self.root))?;
+        evict_store_cache(&self.root);
         self.clear_pinned()?;
         Ok(token)
     }
@@ -938,37 +941,6 @@ impl FlatSegmentStore {
 
     fn load_current_locked(&self) -> FlatResult<Option<SelectedManifest>> {
         select_manifest(&self.root, &self.contract)
-    }
-
-    fn load_pinned(&self, selected: &SelectedManifest) -> FlatResult<PinnedFlatGeneration> {
-        {
-            let guard = self.pinned.lock().map_err(|_| {
-                FlatStoreError::Corrupt("flat pinned generation cache lock is poisoned".to_owned())
-            })?;
-            if let Some(pinned) = guard.as_ref().filter(|pinned| {
-                pinned.generation() == selected.envelope.manifest.generation
-                    && pinned.generation_hash() == selected.generation_hash
-            }) {
-                return Ok(pinned.clone());
-            }
-        }
-        #[cfg(test)]
-        self.active_generation_load_count
-            .fetch_add(1, Ordering::Relaxed);
-        let pinned = load_pinned_generation(&self.root, selected)?;
-        let mut guard = self.pinned.lock().map_err(|_| {
-            FlatStoreError::Corrupt("flat pinned generation cache lock is poisoned".to_owned())
-        })?;
-        *guard = Some(pinned.clone());
-        Ok(pinned)
-    }
-
-    fn clear_pinned(&self) -> FlatResult<()> {
-        let mut guard = self.pinned.lock().map_err(|_| {
-            FlatStoreError::Corrupt("flat pinned generation cache lock is poisoned".to_owned())
-        })?;
-        *guard = None;
-        Ok(())
     }
 
     fn require_writable(&self) -> FlatResult<()> {

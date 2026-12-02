@@ -36,6 +36,19 @@ pub enum SourceBackedGenerationPin {
     Ready(PinnedFlatGeneration),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceBackedGenerationReadiness {
+    NotReady,
+    ReadyEmpty,
+    Ready {
+        flat_generation: u64,
+        flat_generation_hash: String,
+        active_events: usize,
+        active_chunks: usize,
+        active_vector_bytes: u64,
+    },
+}
+
 pub(super) type SourceProjectionStates = BTreeMap<String, Option<FlatSourceReceipt>>;
 
 pub(super) fn source_projection_states(states: Vec<FlatSourceState>) -> SourceProjectionStates {
@@ -485,6 +498,38 @@ impl SemanticVectorStore {
         })
     }
 
+    pub fn source_backed_generation_readiness_exact(
+        &self,
+        core_generation_id: &str,
+        semantic_documents: u64,
+    ) -> Result<SourceBackedGenerationReadiness> {
+        self.validate_passive_snapshot_coordination()?;
+        let readiness = semantic_owned_sidecar_result((|| {
+            let Some(projection) = self.acknowledged_source_projection(
+                core_generation_id,
+                Some(semantic_documents),
+                None,
+                None,
+                false,
+            )?
+            else {
+                return Ok(SourceBackedGenerationReadiness::NotReady);
+            };
+            if projection.projected_documents == 0 {
+                return Ok(SourceBackedGenerationReadiness::ReadyEmpty);
+            }
+            Ok(SourceBackedGenerationReadiness::Ready {
+                flat_generation: projection.flat_generation,
+                flat_generation_hash: projection.flat_generation_hash,
+                active_events: projection.active_events,
+                active_chunks: projection.active_chunks,
+                active_vector_bytes: projection.active_vector_bytes,
+            })
+        })())?;
+        self.validate_passive_snapshot_coordination()?;
+        Ok(readiness)
+    }
+
     pub fn source_backed_generation_pin_exact(
         &self,
         core_generation_id: &str,
@@ -562,18 +607,31 @@ impl SemanticVectorStore {
         {
             return Ok(None);
         }
-        let states =
-            source_projection_states(self.flat.source_states().map_err(anyhow::Error::new)?);
-        if states.values().any(Option::is_none) {
-            return Ok(None);
-        }
+        let snapshot = self
+            .flat
+            .source_projection_snapshot()
+            .map_err(anyhow::Error::new)?;
         let (
             receipt_count,
             receipt_hash,
             semantic_documents,
             projected_documents,
             filtered_documents,
-        ) = self.source_receipts_summary(&states)?;
+        ) = match snapshot.as_ref() {
+            Some(snapshot) => {
+                let Some(summary) = snapshot.receipts_summary.as_ref() else {
+                    return Ok(None);
+                };
+                (
+                    summary.receipt_count,
+                    summary.receipts_hash.clone(),
+                    summary.semantic_documents,
+                    summary.projected_documents,
+                    summary.filtered_documents,
+                )
+            }
+            None => self.source_receipts_summary(&BTreeMap::new())?,
+        };
         if acknowledgement.source_receipt_count != receipt_count
             || acknowledgement.source_receipts_hash != receipt_hash
             || acknowledgement.semantic_documents != semantic_documents
@@ -586,7 +644,10 @@ impl SemanticVectorStore {
         {
             return Ok(None);
         }
-        let manifest_stats = self.flat.active_stats().map_err(anyhow::Error::new)?;
+        let manifest_stats = snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.stats.clone())
+            .unwrap_or_default();
         let exact_publication = acknowledgement.flat_generation == manifest_stats.generation
             && acknowledgement.flat_generation_hash
                 == manifest_stats
@@ -605,9 +666,13 @@ impl SemanticVectorStore {
             return Ok(None);
         }
         let flat = if require_pin && acknowledgement.projected_documents != 0 {
-            let Some(pinned) = self.flat_pin_generation()? else {
+            let Some(snapshot) = snapshot.as_ref() else {
                 return Ok(None);
             };
+            let pinned = self
+                .flat
+                .pin_snapshot(snapshot)
+                .map_err(anyhow::Error::new)?;
             if pinned.generation() != manifest_stats.generation
                 || pinned.generation_hash()
                     != manifest_stats
@@ -626,6 +691,11 @@ impl SemanticVectorStore {
         Ok(Some(AcknowledgedSourceProjection {
             flat,
             projected_documents: acknowledgement.projected_documents,
+            flat_generation: manifest_stats.generation,
+            flat_generation_hash: manifest_stats.generation_hash.clone().unwrap_or_default(),
+            active_events: manifest_stats.active_events,
+            active_chunks: manifest_stats.active_chunks,
+            active_vector_bytes: manifest_stats.active_vector_bytes,
         }))
     }
 

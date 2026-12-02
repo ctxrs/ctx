@@ -202,6 +202,7 @@ impl FlatSegmentStore {
         let selected = match select_manifest_any(&self.root) {
             Ok(selected) => selected,
             Err(FlatStoreError::LegacySchema(_)) => {
+                evict_store_cache(&self.root);
                 record_model_contract_reset_pending(&self.root)?;
                 reset_legacy_store(&self.root, &self.contract, &mut report)?;
                 self.clear_pinned()?;
@@ -220,6 +221,7 @@ impl FlatSegmentStore {
                 // A prior reset may have reached immutable segment rename but
                 // not manifest publication. Retire only artifacts not named by
                 // the still-active old manifest before retrying its generation.
+                evict_store_cache(&self.root);
                 merge_recovery_reports(
                     &mut report,
                     cleanup_obsolete_locked(&self.root, &selected)?,
@@ -239,6 +241,7 @@ impl FlatSegmentStore {
                 merge_recovery_reports(&mut report, cleanup_obsolete_locked(&self.root, &reset)?);
             }
         } else {
+            evict_store_cache(&self.root);
             merge_recovery_reports(&mut report, cleanup_without_manifest(&self.root)?);
             self.clear_pinned()?;
         }
