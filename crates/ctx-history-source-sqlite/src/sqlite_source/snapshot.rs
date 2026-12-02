@@ -252,6 +252,17 @@ fn open_root_handle_sqlite_source_snapshot_with_progress_and_hooks<E>(
             },
         ));
     }
+    let mut options = options;
+    if matches!(
+        options.policy,
+        SqliteSourceSnapshotPolicy::SelectivePrivateCopy(_, _)
+    ) && family.database.capture_state()?.length == 0
+    {
+        // A 0-byte database cannot use the pinned live WAL reader without
+        // risking sidecar deletion; fall back to a private copy so empty DBs
+        // keep consistent InvalidSource classification across platforms.
+        options.policy = SqliteSourceSnapshotPolicy::StablePrivateCopy;
+    }
     let native_evidence = match options.policy {
         SqliteSourceSnapshotPolicy::PinnedReadOnlyWal
         | SqliteSourceSnapshotPolicy::SelectivePrivateCopy(_, _) => {

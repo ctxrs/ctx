@@ -194,24 +194,42 @@ impl OutboxState {
         }
     }
 
-    fn enforce_bounds(&mut self) -> Result<()> {
+    fn enforce_bounds(&mut self) -> Result<Vec<u8>> {
         while self.entries.len() > OUTBOX_MAX_ENTRIES {
-            self.drop_oldest_for_bound();
+            let _ = self.drop_oldest_for_bound();
         }
         loop {
             self.trim_root_metadata();
             let body = serde_json::to_vec(self).context("serialize analytics outbox")?;
             if body.len() as u64 <= OUTBOX_MAX_BYTES {
-                return Ok(());
+                return Ok(body);
             }
             if self.entries.is_empty() {
                 bail!("analytics outbox metadata exceeds its size bound");
             }
-            self.drop_oldest_for_bound();
+            // Drop enough oldest entries in one batch so shrinking from many
+            // small entries behind large entries stays linear instead of
+            // re-serializing the entire outbox per entry. Removing one entry
+            // shrinks serialized JSON by strictly less than its own serialized
+            // size plus a conservative upper bound for one root metadata record
+            // and punctuation, so this drops the exact same entries as the
+            // one-at-a-time loop.
+            const MAX_ROOT_RECORD_DELTA_BYTES: usize = 256;
+            let excess = body.len() - OUTBOX_MAX_BYTES as usize;
+            let mut dropped_upper_bound = 0usize;
+            while !self.entries.is_empty() && dropped_upper_bound < excess {
+                let dropped = self.drop_oldest_for_bound();
+                let entry_bytes = serde_json::to_vec(&dropped)
+                    .map(|bytes| bytes.len())
+                    .unwrap_or(dropped.payload.len());
+                dropped_upper_bound = dropped_upper_bound
+                    .saturating_add(entry_bytes)
+                    .saturating_add(MAX_ROOT_RECORD_DELTA_BYTES);
+            }
         }
     }
 
-    fn drop_oldest_for_bound(&mut self) {
+    fn drop_oldest_for_bound(&mut self) -> OutboxEntry {
         // Optional summaries never displace ordinary user-operation receipts.
         let index = self
             .entries
@@ -225,6 +243,7 @@ impl OutboxState {
                 Some(AnalyticsDeliveryFailureReason::OutboxCapacity),
             );
         }
+        entry
     }
 }
 
@@ -409,8 +428,8 @@ impl AnalyticsOutbox {
                     AnalyticsDeliveryFailureClass::LocalIo,
                     Some(AnalyticsDeliveryFailureReason::OutboxOversized),
                 );
-            loaded.state.enforce_bounds()?;
-            self.persist(&loaded.state)?;
+            let body = loaded.state.enforce_bounds()?;
+            self.persist_serialized(&loaded.state, &body)?;
             bail!("analytics payload exceeds the outbox body bound");
         }
         loaded.state.entries.push(OutboxEntry {
@@ -424,8 +443,8 @@ impl AnalyticsOutbox {
             kind: OutboxEntryKind::Ordinary,
             payload,
         });
-        loaded.state.enforce_bounds()?;
-        self.persist(&loaded.state)
+        let body = loaded.state.enforce_bounds()?;
+        self.persist_serialized(&loaded.state, &body)
     }
 
     pub(crate) fn snapshot(&self, endpoint: &str) -> Result<Vec<SnapshotEntry>> {
@@ -548,8 +567,8 @@ impl AnalyticsOutbox {
                 }
             }
         }
-        loaded.state.enforce_bounds()?;
-        self.persist(&loaded.state)
+        let body = loaded.state.enforce_bounds()?;
+        self.persist_serialized(&loaded.state, &body)
     }
 
     pub(crate) fn pending_observation(&self) -> Result<Option<OutboxObservation>> {
@@ -701,7 +720,11 @@ impl AnalyticsOutbox {
         if state.prune_expired(now_epoch_seconds) {
             dirty = true;
         }
-        state.enforce_bounds()?;
+        if dirty {
+            let _ = state.enforce_bounds()?;
+        } else {
+            state.trim_root_metadata();
+        }
         Ok(LoadedState {
             state,
             dirty,
@@ -711,11 +734,15 @@ impl AnalyticsOutbox {
 
     fn persist(&self, state: &OutboxState) -> Result<()> {
         let body = serde_json::to_vec(state).context("serialize analytics outbox")?;
+        self.persist_serialized(state, &body)
+    }
+
+    fn persist_serialized(&self, state: &OutboxState, body: &[u8]) -> Result<()> {
         if body.len() as u64 > OUTBOX_MAX_BYTES {
             bail!("analytics outbox exceeds its size bound");
         }
-        write_private_file_durably(&self.path, &body)?;
-        reason_metadata::save(&self.path, &body, state);
+        write_private_file_durably(&self.path, body)?;
+        reason_metadata::save(&self.path, body, state);
         Ok(())
     }
 }

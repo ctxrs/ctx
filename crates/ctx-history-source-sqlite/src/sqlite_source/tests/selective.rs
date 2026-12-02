@@ -689,3 +689,36 @@ fn bounded_covering_indexes_keep_safe_nonunique_lookup_prefixes() {
     snapshot.finish().unwrap();
     assert_eq!(directory_file_state(temp.path()), before);
 }
+
+#[test]
+fn selective_copy_falls_back_to_stable_private_copy_for_zero_byte_database() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let path = temp.path().join("provider.sqlite");
+    fs::write(&path, b"").unwrap();
+    let before = directory_file_state(temp.path());
+    let authority = retain_parent_in_data_root(data.path(), temp.path());
+
+    let snapshot = selected(&authority);
+    assert_eq!(
+        snapshot.strategy(),
+        SqliteSourceSnapshotStrategy::CopiedFamily
+    );
+    assert_eq!(snapshot.column_bound(), None);
+    let table_count: i64 = snapshot
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(table_count, 0);
+    snapshot.finish().unwrap();
+    assert_eq!(directory_file_state(temp.path()), before);
+    assert_eq!(staging_entries(data.path()), 0);
+}

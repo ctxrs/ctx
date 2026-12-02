@@ -307,3 +307,134 @@ fn unavailable_wal_headers_deny_replay_but_allow_private_capture() {
         .revalidate()
         .unwrap();
 }
+
+#[test]
+fn zero_byte_database_with_wal_never_unlinks_or_modifies_provider_wal() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let database = temp.path().join("provider.sqlite");
+    let wal = temp.path().join("provider.sqlite-wal");
+    fs::write(&database, b"").unwrap();
+    let original_wal = b"provider-owned-wal-sidecar-bytes".to_vec();
+    fs::write(&wal, &original_wal).unwrap();
+    let wal_meta_before = fs::metadata(&wal).unwrap();
+
+    let authority = retain_parent_in_data_root(data.path(), temp.path());
+
+    // Incremental pinned WAL path must reject the 0-byte DB without touching -wal.
+    let inc =
+        authority.open_incremental_snapshot_with_progress(OsStr::new("provider.sqlite"), |_| {
+            Ok::<_, ()>(())
+        });
+    assert!(matches!(
+        inc,
+        Err(SqliteSourceProgressError::Source(
+            SqliteSourceAccessError::SnapshotUnavailable { .. }
+        ))
+    ));
+    assert_eq!(fs::read(&wal).unwrap(), original_wal);
+    assert_eq!(fs::metadata(&wal).unwrap().ino(), wal_meta_before.ino());
+
+    // Exhaustive and selective paths must also leave -wal completely untouched.
+    let _ = authority
+        .open_exhaustive_snapshot_with_progress(OsStr::new("provider.sqlite"), |_| Ok::<_, ()>(()));
+    assert_eq!(fs::read(&wal).unwrap(), original_wal);
+    assert_eq!(fs::metadata(&wal).unwrap().ino(), wal_meta_before.ino());
+
+    let _ = authority.open_selected_tables_snapshot_with_progress(
+        OsStr::new("provider.sqlite"),
+        &["messages"],
+        |_| Ok::<_, ()>(()),
+    );
+    assert_eq!(fs::read(&wal).unwrap(), original_wal);
+    assert_eq!(fs::metadata(&wal).unwrap().ino(), wal_meta_before.ino());
+
+    // Even if a database is truncated to 0 bytes after admission, the ctx-unix-ro
+    // VFS xDelete refusal prevents SQLite's pagerOpenWalIfPresent from unlinking -wal.
+    let encoded_path =
+        url::form_urlencoded::byte_serialize(database.as_os_str().as_encoded_bytes())
+            .collect::<String>();
+    let uri = format!("file:{encoded_path}?mode=ro&readonly_shm=1&vfs=ctx-unix-ro");
+    let conn = Connection::open_with_flags(
+        &uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | rusqlite::OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
+            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .expect("ctx-unix-ro VFS should open the 0-byte database handle");
+    conn.execute_batch("BEGIN DEFERRED; SELECT name FROM sqlite_master;")
+        .expect_err("0-byte database with -wal must fail query when xDelete refuses unlinking");
+    assert!(
+        wal.exists(),
+        "ctx-unix-ro VFS must never unlink provider -wal"
+    );
+    assert_eq!(fs::read(&wal).unwrap(), original_wal);
+    assert_eq!(fs::metadata(&wal).unwrap().ino(), wal_meta_before.ino());
+}
+
+#[test]
+fn pinned_revision_revalidation_detects_main_db_and_sidecar_changes_when_wal_and_shm_start_absent()
+{
+    let temp = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let database = temp.path().join("provider.sqlite");
+    create_database(&database, "initial");
+    assert!(!temp.path().join("provider.sqlite-wal").exists());
+    assert!(!temp.path().join("provider.sqlite-shm").exists());
+
+    let authority = retain_parent_in_data_root(data.path(), temp.path());
+    let family =
+        SqliteSourceFamily::open(&authority, OsStr::new("provider.sqlite"), || {}).unwrap();
+    let evidence = family.capture_evidence().unwrap();
+    assert!(evidence.wal.is_none());
+    family.revalidate_revision_retained(&evidence).unwrap();
+
+    // 1. In-place main DB write while wal and shm remain absent before and after.
+    let writer = Connection::open(&database).unwrap();
+    writer
+        .execute("INSERT INTO messages (body) VALUES ('second')", [])
+        .unwrap();
+    drop(writer);
+    assert!(!temp.path().join("provider.sqlite-wal").exists());
+    assert!(!temp.path().join("provider.sqlite-shm").exists());
+    assert!(matches!(
+        family.revalidate_revision_retained(&evidence),
+        Err(SqliteSourceAccessError::SourceChanged)
+    ));
+
+    // 2. Atomic rename replacement of main DB while wal and shm remain absent before and after.
+    let family =
+        SqliteSourceFamily::open(&authority, OsStr::new("provider.sqlite"), || {}).unwrap();
+    let evidence = family.capture_evidence().unwrap();
+    family.revalidate_revision_retained(&evidence).unwrap();
+    fs::rename(&database, temp.path().join("retired.sqlite")).unwrap();
+    create_database(&database, "initial");
+    assert!(matches!(
+        family.revalidate_revision_retained(&evidence),
+        Err(SqliteSourceAccessError::SourceChanged)
+    ));
+
+    // 3. New -wal or -shm appearing when both were absent at open must fail revalidation.
+    let family =
+        SqliteSourceFamily::open(&authority, OsStr::new("provider.sqlite"), || {}).unwrap();
+    let evidence = family.capture_evidence().unwrap();
+    let wal = temp.path().join("provider.sqlite-wal");
+    fs::write(&wal, b"new-wal").unwrap();
+    assert!(matches!(
+        family.revalidate_revision_retained(&evidence),
+        Err(SqliteSourceAccessError::SourceChanged)
+    ));
+    fs::remove_file(&wal).unwrap();
+
+    let shm = temp.path().join("provider.sqlite-shm");
+    fs::write(&shm, b"new-shm").unwrap();
+    assert!(matches!(
+        family.revalidate_revision_retained(&evidence),
+        Err(SqliteSourceAccessError::SourceChanged)
+    ));
+}

@@ -1243,3 +1243,59 @@ fn openhands_automatic_overlap_suppresses_only_conflicting_configured_root_ids()
     expected_conflict_paths.sort();
     assert_eq!(conflict_paths, expected_conflict_paths);
 }
+
+#[cfg(unix)]
+#[test]
+fn jsonl_configured_root_and_child_symlink_loops_report_symlink_rejection() {
+    use std::os::unix::fs::symlink;
+
+    const CONFIGURED_SOURCE_SYMLINK_REASON: &str =
+        "a configured provider history child uses a symlink or other unsupported component";
+
+    let temp = tempdir();
+    let loop_root = temp.path().join("loop-root");
+    symlink(&loop_root, &loop_root).unwrap();
+
+    for provider in [
+        CaptureProvider::Claude,
+        CaptureProvider::Codex,
+        CaptureProvider::Pi,
+    ] {
+        let report = configured_report(
+            context(&temp),
+            vec![root("looped", provider, loop_root.clone())],
+            provider,
+        );
+        assert!(report.sources.is_empty(), "{provider:?}: {report:?}");
+        assert_eq!(report.issues.len(), 1, "{provider:?}: {:?}", report.issues);
+        assert_eq!(
+            report.issues[0].kind,
+            DiscoveryIssueKind::SelectorUnreconstructible
+        );
+        assert_eq!(report.issues[0].reason, CONFIGURED_ROOT_SYMLINK_REASON);
+    }
+
+    // A Claude root named `projects` whose `projects` child is a symlink loop
+    // must classify the child as an unsafe symlink rather than an ordinary
+    // direct projects dir or generic unknown availability failure.
+    let claude_root = temp.path().join("claude-loop-child/projects");
+    fs::create_dir_all(&claude_root).unwrap();
+    let looped_child = claude_root.join("projects");
+    symlink(&looped_child, &looped_child).unwrap();
+    let report = configured_report(
+        context(&temp),
+        vec![root("claude-loop", CaptureProvider::Claude, claude_root)],
+        CaptureProvider::Claude,
+    );
+    assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
+    assert_eq!(
+        report.issues[0].kind,
+        DiscoveryIssueKind::SelectorUnreconstructible
+    );
+    assert_eq!(report.issues[0].reason, CONFIGURED_SOURCE_SYMLINK_REASON);
+    assert_eq!(report.sources.len(), 1);
+    assert_eq!(
+        report.sources[0].unsupported_reason,
+        Some(CONFIGURED_SOURCE_SYMLINK_REASON)
+    );
+}

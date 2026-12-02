@@ -719,6 +719,13 @@ fn register_enabled_catalog_route(
                 data_root,
                 SourceAnchor::CatalogLineage(lineage),
             )?,
+            CaptureProvider::Pi => register_landed_source_backed_route_with_data_root_and_lineage(
+                registry,
+                source,
+                SourceBackedRouteSelection::ExplicitManual,
+                data_root,
+                Some(lineage),
+            )?,
             _ => register_landed_source_backed_route_with_data_root(
                 registry,
                 source,

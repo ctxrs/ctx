@@ -39,7 +39,7 @@ impl CoreRefreshEngine {
             || full_rebuild_pending
             || (cold_all && observed_generation.is_none());
         let (sampled_routes, observation_routes, catalog, catalog_revision) = {
-            let state = self.lock_state();
+            let mut state = self.lock_state();
             if durable_queue_entry_count(&state) != 0 {
                 return Ok(None);
             }

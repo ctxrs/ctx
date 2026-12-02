@@ -292,6 +292,90 @@ pub(super) fn acquire_sqlite_connection_with_progress<E>(
 }
 
 #[cfg(target_os = "linux")]
+const UNIX_READ_ONLY_VFS_NAME: &std::ffi::CStr = c"ctx-unix-ro";
+
+#[cfg(target_os = "linux")]
+type SqliteVfsOpenFn = unsafe extern "C" fn(
+    *mut ffi::sqlite3_vfs,
+    ffi::sqlite3_filename,
+    *mut ffi::sqlite3_file,
+    std::ffi::c_int,
+    *mut std::ffi::c_int,
+) -> std::ffi::c_int;
+
+#[cfg(target_os = "linux")]
+static UNIX_VFS_OPEN: std::sync::OnceLock<SqliteVfsOpenFn> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn unix_ro_open(
+    vfs: *mut ffi::sqlite3_vfs,
+    z_name: ffi::sqlite3_filename,
+    file: *mut ffi::sqlite3_file,
+    flags: std::ffi::c_int,
+    out_flags: *mut std::ffi::c_int,
+) -> std::ffi::c_int {
+    let Some(&base_open) = UNIX_VFS_OPEN.get() else {
+        return ffi::SQLITE_CANTOPEN;
+    };
+    const PROVIDER_FILE_MASK: std::ffi::c_int =
+        ffi::SQLITE_OPEN_MAIN_DB | ffi::SQLITE_OPEN_MAIN_JOURNAL | ffi::SQLITE_OPEN_WAL;
+    const WRITE_OR_MUTATE_MASK: std::ffi::c_int = ffi::SQLITE_OPEN_READWRITE
+        | ffi::SQLITE_OPEN_CREATE
+        | ffi::SQLITE_OPEN_EXCLUSIVE
+        | ffi::SQLITE_OPEN_DELETEONCLOSE;
+    let effective_flags = if !z_name.is_null() || (flags & PROVIDER_FILE_MASK) != 0 {
+        (flags & !WRITE_OR_MUTATE_MASK) | ffi::SQLITE_OPEN_READONLY
+    } else {
+        flags
+    };
+    // SAFETY: `vfs` clones the stock `unix` VFS (`pAppData` intact) and
+    // `base_open` is its original `xOpen` implementation.
+    unsafe { base_open(vfs, z_name, file, effective_flags, out_flags) }
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn unix_ro_delete(
+    _vfs: *mut ffi::sqlite3_vfs,
+    _z_name: *const std::ffi::c_char,
+    _sync_dir: std::ffi::c_int,
+) -> std::ffi::c_int {
+    // Never unlink provider-owned files (such as `-wal` on a 0-byte DB).
+    ffi::SQLITE_READONLY
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_unix_ro_vfs_registered() -> bool {
+    static REGISTERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REGISTERED.get_or_init(|| {
+        // SAFETY: `sqlite3_vfs_find` returns SQLite's static `"unix"` VFS
+        // descriptor; we leak one wrapper clone for process lifetime before
+        // registering it under `"ctx-unix-ro"`.
+        unsafe {
+            let base = ffi::sqlite3_vfs_find(c"unix".as_ptr());
+            if base.is_null() {
+                return false;
+            }
+            let Some(base_open) = (*base).xOpen else {
+                return false;
+            };
+            let _ = UNIX_VFS_OPEN.set(base_open);
+            let mut wrapper = Box::new(*base);
+            wrapper.pNext = std::ptr::null_mut();
+            wrapper.zName = UNIX_READ_ONLY_VFS_NAME.as_ptr();
+            wrapper.xOpen = Some(unix_ro_open);
+            wrapper.xDelete = Some(unix_ro_delete);
+            let raw = Box::into_raw(wrapper);
+            if ffi::sqlite3_vfs_register(raw, 0) == ffi::SQLITE_OK {
+                true
+            } else {
+                drop(Box::from_raw(raw));
+                false
+            }
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
 pub(in crate::sqlite_source) fn open_pinned_read_only_wal(
     family: &SqliteSourceFamily,
 ) -> SqliteSourceAccessResult<(Connection, File)> {
@@ -299,9 +383,15 @@ pub(in crate::sqlite_source) fn open_pinned_read_only_wal(
     admit_pinned_read_only_wal(
         unsafe { libc::geteuid() },
         unsafe { ffi::sqlite3_libversion_number() },
-        !unsafe { ffi::sqlite3_vfs_find(c"unix".as_ptr()) }.is_null(),
+        ensure_unix_ro_vfs_registered(),
         MINIMUM_READONLY_SHM_SQLITE_VERSION,
     )?;
+    if family.database.capture_state()?.length == 0 {
+        return Err(SqliteSourceAccessError::SnapshotUnavailable {
+            reason: "pinned read-only WAL snapshots require a non-empty SQLite database file"
+                .to_owned(),
+        });
+    }
     let authority_handle = family.retain_parent_handle()?;
     let previous_directory = File::open(".").map_err(|source| SqliteSourceAccessError::Io {
         operation: "retaining the caller directory before a direct SQLite open",
@@ -325,7 +415,7 @@ pub(in crate::sqlite_source) fn open_pinned_read_only_wal(
     }
     let encoded_leaf =
         url::form_urlencoded::byte_serialize(family.database_name().as_bytes()).collect::<String>();
-    let uri = format!("file:{encoded_leaf}?mode=ro&readonly_shm=1&vfs=unix");
+    let uri = format!("file:{encoded_leaf}?mode=ro&readonly_shm=1&vfs=ctx-unix-ro");
     let opened = Connection::open_with_flags(
         &uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY

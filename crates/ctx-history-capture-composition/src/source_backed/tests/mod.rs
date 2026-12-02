@@ -1,5 +1,6 @@
 mod hermes;
 mod inventory;
+mod pi;
 mod registry;
 
 use std::{
