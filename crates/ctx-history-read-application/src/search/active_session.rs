@@ -75,6 +75,11 @@ pub(super) fn excluded_active_session_tree(
     let [active_session] = sessions.as_slice() else {
         return None;
     };
+    // Provider selection also matches trusted archive records. Active-session
+    // exclusion applies only to a session captured from a native source.
+    if active_session.source_format == "ctx_archive_v1" {
+        return None;
+    }
     let active_claims = index
         .session_grouping_claims_by_id(active_session.session_id.as_uuid())
         .ok()

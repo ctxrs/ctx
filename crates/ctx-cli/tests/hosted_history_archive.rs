@@ -426,6 +426,231 @@ impl Drop for WorkerCleanup<'_> {
     }
 }
 
+#[test]
+fn trusted_restore_resolves_only_links_in_its_origin_and_view() {
+    const PARENT: &str = "019fb000-0000-7000-8000-000000000200";
+    const CHILD_TEXT: &str = "meadow observatory child says <keep> & [literal]";
+    let source = Sandbox::new();
+    let projects = source.path("home/.claude/projects");
+    let project = projects.join("example");
+    let children = project.join(PARENT).join("subagents");
+    fs::create_dir_all(&children).unwrap();
+    for (path, id, cwd, message) in [
+        (
+            project.join(format!("{PARENT}.jsonl")),
+            "019fb000-0000-7000-8000-000000000201",
+            "/example/parent",
+            "meadow observatory parent",
+        ),
+        (
+            children.join("agent-example.jsonl"),
+            "019fb000-0000-7000-8000-000000000202",
+            "/example/child",
+            CHILD_TEXT,
+        ),
+    ] {
+        let row = serde_json::json!({
+            "type": "user", "uuid": id, "sessionId": PARENT, "cwd": cwd,
+            "timestamp": "2026-08-17T00:00:00Z",
+            "message": {"role": "user", "content": message}
+        });
+        fs::write(path, format!("{row}\n")).unwrap();
+    }
+    ctx_history_platform::platform_security::create_private_directory_all(&source.path("history"))
+        .unwrap();
+    source.private_file(
+        "history/config.toml",
+        b"[indexing]\nmode = 'manual'\n[sources]\nautomatic = false\n[search]\nsemantic = false\n",
+    );
+    success(
+        source
+            .command()
+            .env_remove("CTX_DAEMON_AUTOSTART_OFF")
+            .args(["import", "--provider", "claude", "--path"])
+            .arg(projects)
+            .arg("--format=json"),
+    );
+
+    let native =
+        success(
+            source
+                .command()
+                .args(["list", "events", "--content", "text", "--format=json"]),
+        );
+    let native_events = native["events"].as_array().unwrap();
+    let native_parent = native_events
+        .iter()
+        .find(|event| event["provider_session_id"] == PARENT)
+        .unwrap();
+    let native_child = native_events
+        .iter()
+        .find(|event| event["text"] == CHILD_TEXT)
+        .unwrap();
+    assert_ne!(
+        native_parent["ctx_source_id"],
+        native_child["ctx_source_id"]
+    );
+    assert_eq!(
+        native_child["parent_ctx_session_id"],
+        native_parent["ctx_session_id"]
+    );
+    assert_eq!(
+        native_child["root_ctx_session_id"],
+        native_parent["ctx_session_id"]
+    );
+
+    for (origin, view, workspace, archive) in [
+        ("laptop", "personal", "/example/child", "child"),
+        ("laptop", "personal", "/example/parent", "parent"),
+        ("desktop", "personal", "/example/parent", "other-parent"),
+        ("laptop", "work", "/example/parent", "other-view"),
+    ] {
+        let exported = success(
+            source
+                .command()
+                .args([
+                    "archive",
+                    "export",
+                    "--origin",
+                    origin,
+                    "--view",
+                    view,
+                    "--workspace",
+                    workspace,
+                    "--output",
+                ])
+                .arg(source.path(archive))
+                .arg("--format=json"),
+        );
+        assert_eq!(exported["manifest"]["members"], 1);
+    }
+
+    let destination = Sandbox::new();
+    let restore = |archive: &str, origin: Option<&str>| {
+        let mut command = destination.command();
+        command
+            .args(["archive", "restore"])
+            .arg(source.path(archive))
+            .arg("--format=json");
+        if let Some(origin) = origin {
+            command.args(["--trusted-origin", origin]);
+        }
+        command
+    };
+    let mismatch = restore("child", Some("desktop")).assert().failure();
+    assert!(String::from_utf8_lossy(&mismatch.get_output().stderr)
+        .contains("trusted origin does not match the archive origin"));
+    assert!(!destination.path("history").exists());
+
+    let load_events = |filter: &[&str]| {
+        success(
+            destination
+                .command()
+                .args(["list", "events", "--content", "text", "--format=json"])
+                .args(filter),
+        )
+    };
+    let child_receipt = success(&mut restore("child", Some("laptop")));
+    assert_eq!(child_receipt["receipt"]["imported_members"], 1);
+    let first = load_events(&["--provider", "claude"]);
+    let child = &first["events"][0];
+    let child_id = &child["ctx_session_id"];
+    let parent_id = child["parent_ctx_session_id"].as_str().unwrap();
+    assert_eq!(child["root_ctx_session_id"], parent_id);
+    assert_ne!(child_id, &native_child["ctx_session_id"]);
+    assert_ne!(parent_id, native_parent["ctx_session_id"].as_str().unwrap());
+    assert_eq!(child["text"], CHILD_TEXT);
+    assert_eq!(child["session_relationship"], "delegated");
+    assert_eq!(child["source_format"], "ctx_archive_v1");
+    assert_eq!(child["archive_provenance"]["origin"], "laptop");
+    assert_eq!(child["archive_provenance"]["view"], "personal");
+    assert_eq!(
+        child["archive_provenance"]["label_authority"],
+        "archive_creator"
+    );
+
+    success(&mut restore("other-parent", Some("desktop")));
+    success(&mut restore("other-view", Some("laptop")));
+    success(&mut restore("parent", None));
+    success(&mut restore("child", None));
+    let before_parent = load_events(&[]);
+    let before_parent = before_parent["events"].as_array().unwrap();
+    assert_eq!(before_parent.len(), 5);
+    assert!(before_parent
+        .iter()
+        .all(|event| event["ctx_session_id"] != parent_id));
+    let untrusted = before_parent
+        .iter()
+        .filter(|event| event["provider"] == "archive");
+    assert_eq!(untrusted.clone().count(), 2);
+    for event in untrusted {
+        assert_eq!(event["archive_provenance"]["origin"], "laptop");
+        assert!(event["parent_ctx_session_id"].is_null());
+        assert!(event["root_ctx_session_id"].is_null());
+        assert!(event["session_relationship"].is_null());
+    }
+
+    let parent_receipt = success(&mut restore("parent", Some("laptop")));
+    let sessions =
+        success(
+            destination
+                .command()
+                .args(["sessions", "--provider", "claude", "--format=json"]),
+        );
+    let sessions = sessions["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 4);
+    let parent = sessions
+        .iter()
+        .find(|session| session["ctx_session_id"] == parent_id)
+        .unwrap();
+    assert_eq!(parent["archive_provenance"]["origin"], "laptop");
+    assert_eq!(parent["provider_session_id"], PARENT);
+
+    let related = load_events(&[
+        "--provider",
+        "claude",
+        "--parent-session",
+        parent_id,
+        "--root-session",
+        parent_id,
+    ]);
+    let related = related["events"].as_array().unwrap();
+    assert_eq!(related.len(), 1);
+    assert_eq!(&related[0]["ctx_session_id"], child_id);
+    assert_eq!(related[0]["text"], CHILD_TEXT);
+
+    let matches = success(
+        destination
+            .command()
+            .env(
+                "CLAUDE_CODE_SESSION_ID",
+                format!("{PARENT}/subagents/agent-example"),
+            )
+            .args([
+                "search",
+                "meadow observatory",
+                "--provider",
+                "claude",
+                "--events",
+                "--backend",
+                "lexical",
+                "--refresh",
+                "off",
+                "--format=json",
+            ]),
+    );
+    assert_eq!(matches["results"].as_array().unwrap().len(), 4);
+    for archive in ["child", "parent"] {
+        let replay = success(&mut restore(archive, Some("laptop")));
+        assert_eq!(replay["receipt"]["imported_members"], 0);
+        assert_eq!(replay["receipt"]["unchanged_members"], 1);
+        assert_eq!(
+            replay["receipt"]["generation_id"],
+            parent_receipt["receipt"]["generation_id"]
+        );
+    }
+}
+
 #[path = "hosted_history/archive_provenance.rs"]
 mod archive_provenance;
 

@@ -47,6 +47,7 @@ pub struct RestoreOptions {
     /// SHA-256 revision. An absent member is never a request to remove anything.
     pub expected_predecessors: BTreeMap<String, String>,
     pub writer: WriterOptions,
+    trusted_origin: Option<String>,
 }
 
 impl RestoreOptions {
@@ -55,6 +56,24 @@ impl RestoreOptions {
             binding,
             expected_predecessors: BTreeMap::new(),
             writer: WriterOptions::default(),
+            trusted_origin: None,
+        }
+    }
+
+    /// Retain relationships and provider selection for an authenticated local archive.
+    /// The caller authenticates the archive independently before supplying its expected
+    /// origin. The manifest label alone grants no authority.
+    pub fn with_trusted_origin(mut self, origin: String) -> Result<Self> {
+        self.trusted_origin = Some(origin);
+        self.trusts_origin()?;
+        Ok(self)
+    }
+
+    fn trusts_origin(&self) -> Result<bool> {
+        match self.trusted_origin.as_deref() {
+            None => Ok(false),
+            Some(origin) if origin == self.binding.identity.origin => Ok(true),
+            Some(_) => Err(invalid("trusted origin does not match the archive origin")),
         }
     }
 }
@@ -73,17 +92,28 @@ pub struct RestoreReceipt {
 /// identity. The original source descriptor remains in the owned JSONL bytes.
 pub fn mapped_source(binding: &ImportBinding, member: &SessionMember) -> Result<SourceKey> {
     member.validate()?;
-    source_for_session(binding, member.session_id)
+    source_for_session(binding, member.session_id, None)
 }
 
-fn source_for_session(binding: &ImportBinding, session: StableEntityId) -> Result<SourceKey> {
+fn source_for_session(
+    binding: &ImportBinding,
+    session: StableEntityId,
+    origin_provider: Option<&str>,
+) -> Result<SourceKey> {
     binding.validate()?;
     session.validate_contract()?;
     if session.entity_kind() != StableEntityKind::Session {
         return Err(invalid("expected a portable session identity"));
     }
     let mut hash = Sha256::new();
-    hash.update(b"ctx-archive-destination-v1\0");
+    // Distinct domains prevent an ordinary restore from supplying a trusted
+    // session or filling a trusted reference with the same portable identity.
+    let domain: &[u8] = if origin_provider.is_some() {
+        b"ctx-trusted-archive-destination-v1\0"
+    } else {
+        b"ctx-archive-destination-v1\0"
+    };
+    hash.update(domain);
     for value in [
         &binding.namespace,
         &binding.identity.origin,
@@ -95,7 +125,7 @@ fn source_for_session(binding: &ImportBinding, session: StableEntityId) -> Resul
     hash.update(session.source_digest());
     hash.update(session.digest());
     Ok(SourceKey::derive(
-        "archive",
+        origin_provider.unwrap_or("archive"),
         "ctx_archive_v1",
         "retained_session",
         1,
@@ -105,7 +135,7 @@ fn source_for_session(binding: &ImportBinding, session: StableEntityId) -> Resul
 
 /// Map a portable session/reference entirely inside the trusted destination.
 pub fn mapped_session(binding: &ImportBinding, session: StableEntityId) -> Result<StableEntityId> {
-    let source = source_for_session(binding, session)?;
+    let source = source_for_session(binding, session, None)?;
     session_for_source(&source, session)
 }
 
@@ -131,22 +161,36 @@ pub fn mapped_event(
     session: StableEntityId,
     event: StableEntityId,
 ) -> Result<StableEntityId> {
+    let source = source_for_session(binding, session, None)?;
+    event_for_source(
+        &source,
+        session,
+        session_for_source(&source, session)?,
+        event,
+    )
+}
+
+fn event_for_source(
+    source: &SourceKey,
+    original_session: StableEntityId,
+    restored_session: StableEntityId,
+    event: StableEntityId,
+) -> Result<StableEntityId> {
     event.validate_contract()?;
     if event.entity_kind() != StableEntityKind::Event
-        || event.source_digest() != session.source_digest()
+        || event.source_digest() != original_session.source_digest()
     {
         return Err(invalid(
             "event does not belong to the portable session source",
         ));
     }
-    let source = source_for_session(binding, session)?;
     let key = NativeItemKey::composite(
         "archive-imported-event",
         vec![TypedKey::bytes(event.digest().to_vec())?],
     )?;
     Ok(derive_event_id(EventIdentityInput {
-        source: &source,
-        session_id: mapped_session(binding, session)?,
+        source,
+        session_id: restored_session,
         logical_item_kind: "archive_event",
         native_item_key: &key,
         subrecord_selector: None,
@@ -160,21 +204,44 @@ pub fn mapped_event(
 pub fn map_record(
     binding: &ImportBinding,
     member: &SessionMember,
+    record: CoreRecord,
+) -> Result<CoreRecord> {
+    let source = mapped_source(binding, member)?;
+    project_record(binding, member, &source, None, record)
+}
+
+fn project_record(
+    binding: &ImportBinding,
+    member: &SessionMember,
+    source: &SourceKey,
+    origin_provider: Option<&str>,
     mut record: CoreRecord,
 ) -> Result<CoreRecord> {
-    member.validate()?;
     record.validate_contract()?;
     if !record.source.exact_descriptor_eq(&member.source)
         || record.session_id.encode_canonical()? != member.session_id.encode_canonical()?
     {
         return Err(invalid("record is outside the bound archive member"));
     }
-    record.event_id = mapped_event(binding, record.session_id, record.event_id)?;
-    record.session_id = mapped_session(binding, record.session_id)?;
-    record.source = mapped_source(binding, member)?;
-    record.parent_session_id = None;
-    record.root_session_id = None;
-    record.session_relationship = None;
+    let original_session = record.session_id;
+    record.session_id = session_for_source(source, original_session)?;
+    record.event_id =
+        event_for_source(source, original_session, record.session_id, record.event_id)?;
+    record.source = source.clone();
+    if let Some(provider) = origin_provider {
+        // Native relationships stay within a provider. The referenced session's
+        // full ID supplies its source digest even when its member arrives later.
+        let map_reference = |session| {
+            let source = source_for_session(binding, session, Some(provider))?;
+            session_for_source(&source, session)
+        };
+        record.parent_session_id = record.parent_session_id.map(map_reference).transpose()?;
+        record.root_session_id = record.root_session_id.map(map_reference).transpose()?;
+    } else {
+        record.parent_session_id = None;
+        record.root_session_id = None;
+        record.session_relationship = None;
+    }
     record.event_copy = None;
     record.validate_contract()?;
     Ok(record)
@@ -194,6 +261,7 @@ pub fn restore(
     options.binding.validate()?;
     let manifest = io::verify(archive)?;
     manifest.require_identity(&options.binding.identity)?;
+    let trusted = options.trusts_origin()?;
     for (path, revision) in &options.expected_predecessors {
         if !crate::is_digest(revision) || !path.starts_with("members/") {
             return Err(invalid("invalid expected predecessor"));
@@ -234,7 +302,8 @@ pub fn restore(
     let (mut imported_members, mut unchanged_members) = (0, 0);
     let mut used_predecessors = 0;
     io::visit_members(&owned, |member| {
-        let source = mapped_source(&options.binding, &member)?;
+        let origin_provider = trusted.then(|| member.source.provider());
+        let source = source_for_session(&options.binding, member.session_id, origin_provider)?;
         let prior = writer.base_manifest().and_then(|manifest| {
             manifest
                 .sources
@@ -273,7 +342,13 @@ pub fn restore(
         }
         writer.begin_source(source.clone())?;
         io::visit_records(&owned, &member, |record| {
-            writer.add_core_record(map_record(&options.binding, &member, record)?)?;
+            writer.add_core_record(project_record(
+                &options.binding,
+                &member,
+                &source,
+                origin_provider,
+                record,
+            )?)?;
             Ok(())
         })?;
         let digest = digest_bytes(&member.sha256)?;

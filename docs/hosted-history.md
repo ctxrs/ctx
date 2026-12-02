@@ -69,6 +69,14 @@ is a no-op. A corrected session requires `--expected-predecessors FILE`, a JSON
 object mapping that member's inventory path to its currently imported SHA-256.
 Missing sessions in a later archive do not delete earlier imports.
 
+When you have independently authenticated a snapshot, use
+`archive restore <archive> --trusted-origin <origin>` with its expected origin.
+This restores provider-native parent and root links within that origin and view
+and lets you select the records with `--provider`. Trusted restores use distinct
+session IDs and can resolve links as further members arrive. To index the same
+history once under the trusted namespace, restore it into a new archive-owned
+root.
+
 To preview or reclaim superseded owned archive payloads:
 
 ```sh

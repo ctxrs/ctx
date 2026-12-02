@@ -1280,7 +1280,7 @@ ctx archive export --origin <origin> [--view <view>] --output <dir>
 ctx archive export --origin <origin> [--view <view>] --preview --format json
 ctx archive export --origin <origin> --preview --limit <N> [--after <core-session-digest>]
 ctx archive verify <archive>
-ctx archive restore <archive>
+ctx archive restore <archive> [--trusted-origin <origin>]
 ctx archive prune [--apply] --format json
 ```
 

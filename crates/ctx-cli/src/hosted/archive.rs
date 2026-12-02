@@ -60,6 +60,9 @@ enum ArchiveCommand {
     /// Restore retained history into a new or archive-owned local data root.
     Restore {
         archive: PathBuf,
+        /// Match an independently authenticated origin and retain its provider and session links.
+        #[arg(long)]
+        trusted_origin: Option<String>,
         /// JSON object mapping member paths to exact old digests, for explicit corrections.
         #[arg(long)]
         expected_predecessors: Option<PathBuf>,
@@ -87,6 +90,7 @@ pub(super) fn run(args: &ArchiveArgs, root: Option<&Path>, ui: &mut Ui) -> Resul
         }
         ArchiveCommand::Restore {
             archive,
+            trusted_origin,
             expected_predecessors,
         } => {
             let root = super::data_root(root)?;
@@ -95,6 +99,9 @@ pub(super) fn run(args: &ArchiveArgs, root: Option<&Path>, ui: &mut Ui) -> Resul
                 namespace: "personal".to_owned(),
                 identity: manifest.identity,
             });
+            if let Some(origin) = trusted_origin {
+                options = options.with_trusted_origin(origin.clone())?;
+            }
             if let Some(path) = expected_predecessors {
                 options.expected_predecessors = serde_json::from_reader(
                     std::fs::File::open(path).context("open expected-predecessor file")?,
