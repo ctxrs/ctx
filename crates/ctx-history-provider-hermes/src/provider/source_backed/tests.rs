@@ -729,6 +729,14 @@ fn fresh_exhaustive_capture_succeeds_with_a_live_wal_writer() {
             .unwrap();
         ready_tx.send(()).unwrap();
         checkpoint_rx.recv().unwrap();
+        writer
+            .execute(
+                "update messages
+                 set content = 'overwritten after pin'
+                 where id = 99",
+                [],
+            )
+            .unwrap();
         let checkpoint = writer
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
@@ -769,10 +777,13 @@ fn fresh_exhaustive_capture_succeeds_with_a_live_wal_writer() {
     #[cfg(target_os = "linux")]
     assert!(proc_locks_contains_shm_read_lock(&database));
     checkpoint_tx.send(()).unwrap();
-    let (_busy, _log_frames) = checkpoint_done_rx.recv().unwrap();
+    let (busy, _log_frames) = checkpoint_done_rx.recv().unwrap();
+    assert_eq!(
+        busy, 1,
+        "pinned WAL read mark must prevent TRUNCATE checkpoint past the pinned frame"
+    );
     let bodies = projected_bodies(&candidate, &snapshot, PARENT);
-    assert!(!bodies.is_empty());
-    assert_eq!(bodies[0], "parent stable needle");
+    assert_eq!(bodies, vec!["parent stable needle", "seed wal frame"]);
     snapshot.finish().unwrap();
 
     stop.store(true, Ordering::Release);

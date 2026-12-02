@@ -39,14 +39,15 @@ impl SqliteSourceFamily {
 
     pub(super) fn database_uses_wal_journal(&self) -> SqliteSourceAccessResult<bool> {
         let mut header = [0_u8; 2];
-        read_at_exact(self.database.file(), 18, &mut header).map_err(|source| {
-            SqliteSourceAccessError::Io {
+        match read_at_exact(self.database.file(), 18, &mut header) {
+            Ok(()) => Ok(header == [2, 2]),
+            Err(source) if source.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(source) => Err(SqliteSourceAccessError::Io {
                 operation: "reading the SQLite database journal-mode header",
                 path: self.database.path.clone(),
                 source,
-            }
-        })?;
-        Ok(header == [2, 2])
+            }),
+        }
     }
 
     #[cfg(target_os = "linux")]
