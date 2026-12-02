@@ -580,6 +580,9 @@ pub(super) fn route_error(error: OpenCodeSourceBackedError) -> SourceBackedRoute
         OpenCodeSourceBackedError::SqliteSource(error) if error.is_source_changed() => {
             SourceBackedRouteErrorKind::SourceChanged
         }
+        OpenCodeSourceBackedError::SqliteSource(error) if error.is_busy_or_locked() => {
+            SourceBackedRouteErrorKind::ResourceUnavailable
+        }
         OpenCodeSourceBackedError::Capture(CaptureError::Io(error))
             if crate::provider_sources::resource_exhaustion_io_error(error) =>
         {

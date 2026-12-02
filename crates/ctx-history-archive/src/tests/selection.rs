@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use super::*;
 use ctx_history_index::{CoreEventRangeFilters, CoreEventRangeSelection};
 
@@ -231,4 +233,94 @@ fn mixed_origin_selection_preserves_declared_identity() {
         archive_records(&output),
         archive_records(&temp.path().join("a"))
     );
+}
+
+#[test]
+fn preview_exposes_exact_member_bytes_and_identity_digests() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("native");
+    let records = vec![event("one", 1, Some(150), Some("/workspace/alpha"))];
+    publish(&root.join("search/lexical"), &records, 1);
+    let plan = plan_export(&root, identity(), &Selection::default(), &query()).unwrap();
+    let conversation = &plan.preview().conversations[0];
+    assert_eq!(conversation.core_session_digest.len(), 64);
+    assert_eq!(conversation.core_source_digest.len(), 64);
+    let output = temp.path().join("export");
+    plan.export(&output).unwrap();
+    let member = std::fs::read_dir(output.join("members"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(member.path()).unwrap().len(),
+        conversation.member_bytes
+    );
+
+    let paged = plan_export_with_pagination(
+        &root,
+        identity(),
+        &Selection::default(),
+        &query(),
+        1,
+        Some(&conversation.core_session_digest),
+    )
+    .unwrap();
+    assert!(paged.preview().conversations.is_empty());
+    assert_eq!(paged.preview().member_bytes, conversation.member_bytes);
+}
+
+#[test]
+fn preview_pagination_partitions_deterministically_without_changing_aggregates() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("root");
+    let records: Vec<_> = (0..5)
+        .map(|index| {
+            event(
+                &format!("page-{index}"),
+                index,
+                Some(150),
+                Some("/workspace/ALPHA"),
+            )
+        })
+        .collect();
+    publish(&root.join("search/lexical"), &records, 1);
+    let all = CoreEventRangeSelection::all(Default::default()).unwrap();
+    let complete = plan_export(&root, identity(), &Selection::default(), &all)
+        .unwrap()
+        .preview()
+        .clone();
+    let mut after = None;
+    let mut seen = BTreeSet::new();
+    let mut pages = 0;
+    loop {
+        let page = plan_export_with_pagination(
+            &root,
+            identity(),
+            &Selection::default(),
+            &all,
+            2,
+            after.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(
+            page.preview().selected_conversations,
+            complete.selected_conversations
+        );
+        assert_eq!(page.preview().member_bytes, complete.member_bytes);
+        assert_eq!(
+            page.preview().scope.matched_records,
+            complete.scope.matched_records
+        );
+        for conversation in &page.preview().conversations {
+            assert!(seen.insert(conversation.core_session_digest.clone()));
+        }
+        pages += 1;
+        match page.preview().next_after.clone() {
+            Some(cursor) => after = Some(cursor),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(seen.len(), complete.selected_conversations as usize);
 }

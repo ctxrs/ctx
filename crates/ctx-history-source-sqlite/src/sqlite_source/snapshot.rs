@@ -112,11 +112,24 @@ impl Default for SqliteSourceSnapshotLimits {
 struct SqliteSourceSnapshotOptions {
     policy: SqliteSourceSnapshotPolicy,
     limits: SqliteSourceSnapshotLimits,
+    require_wal: bool,
 }
 
 impl SqliteSourceSnapshotOptions {
     const fn new(policy: SqliteSourceSnapshotPolicy, limits: SqliteSourceSnapshotLimits) -> Self {
-        Self { policy, limits }
+        Self {
+            policy,
+            limits,
+            require_wal: false,
+        }
+    }
+
+    const fn exhaustive_wal(limits: SqliteSourceSnapshotLimits) -> Self {
+        Self {
+            policy: SqliteSourceSnapshotPolicy::PinnedReadOnlyWal,
+            limits,
+            require_wal: true,
+        }
     }
 }
 
@@ -195,6 +208,23 @@ pub(super) fn open_root_handle_sqlite_source_snapshot_with_progress<E>(
     )
 }
 
+pub(super) fn open_exhaustive_sqlite_source_snapshot_with_progress<E>(
+    authority: &SqliteSourceDirectoryAuthority,
+    database_name: &OsStr,
+    limits: SqliteSourceSnapshotLimits,
+    report_progress: &mut impl FnMut(SqliteSourceProgress) -> Result<(), E>,
+) -> Result<SqliteSourceReadSnapshot, SqliteSourceProgressError<E>> {
+    open_root_handle_sqlite_source_snapshot_with_progress_and_hooks(
+        authority,
+        database_name,
+        SqliteSourceSnapshotOptions::exhaustive_wal(limits),
+        || {},
+        || {},
+        || {},
+        report_progress,
+    )
+}
+
 fn open_root_handle_sqlite_source_snapshot_with_progress_and_hooks<E>(
     authority: &SqliteSourceDirectoryAuthority,
     database_name: &OsStr,
@@ -215,6 +245,13 @@ fn open_root_handle_sqlite_source_snapshot_with_progress_and_hooks<E>(
                 SqliteCleanupStatus::NotRequired,
             ))
         })?;
+    if options.require_wal && !family.database_uses_wal_journal()? {
+        return Err(SqliteSourceProgressError::Source(
+            SqliteSourceAccessError::SnapshotUnavailable {
+                reason: "live-writer SQLite capture requires WAL journal mode; rollback-journal mode uses the stable-copy fallback".to_owned(),
+            },
+        ));
+    }
     let native_evidence = match options.policy {
         SqliteSourceSnapshotPolicy::PinnedReadOnlyWal
         | SqliteSourceSnapshotPolicy::SelectivePrivateCopy(_, _) => {
@@ -243,7 +280,7 @@ fn open_root_handle_sqlite_source_snapshot_with_progress_and_hooks<E>(
         match options.policy {
             SqliteSourceSnapshotPolicy::PinnedReadOnlyWal
             | SqliteSourceSnapshotPolicy::SelectivePrivateCopy(_, _) => {
-                family.revalidate_database_identity(&native_evidence)?
+                family.revalidate_database_identity_retained(&native_evidence)?
             }
             SqliteSourceSnapshotPolicy::ExactRevision
             | SqliteSourceSnapshotPolicy::StablePrivateCopy => {
@@ -254,7 +291,7 @@ fn open_root_handle_sqlite_source_snapshot_with_progress_and_hooks<E>(
         match options.policy {
             SqliteSourceSnapshotPolicy::PinnedReadOnlyWal
             | SqliteSourceSnapshotPolicy::SelectivePrivateCopy(_, _) => {
-                family.revalidate_database_identity(&native_evidence)?
+                family.revalidate_database_identity_retained(&native_evidence)?
             }
             SqliteSourceSnapshotPolicy::ExactRevision
             | SqliteSourceSnapshotPolicy::StablePrivateCopy => {
@@ -286,9 +323,9 @@ fn open_root_handle_sqlite_source_snapshot_with_progress_and_hooks<E>(
     // additionally recover exactly that commit, not later unpublished frames.
     let replay_safe = match options.policy {
         SqliteSourceSnapshotPolicy::PinnedReadOnlyWal
-        | SqliteSourceSnapshotPolicy::SelectivePrivateCopy(_, _) => {
-            family.revalidate_revision(&native_evidence).is_ok()
-        }
+        | SqliteSourceSnapshotPolicy::SelectivePrivateCopy(_, _) => family
+            .revalidate_revision_retained(&native_evidence)
+            .is_ok(),
         _ => {
             native_evidence.copied_commit_matches(acquired.snapshot_directory.as_ref())
                 && family.revalidate_revision(&native_evidence).is_ok()

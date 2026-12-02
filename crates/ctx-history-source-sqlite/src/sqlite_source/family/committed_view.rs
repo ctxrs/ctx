@@ -55,18 +55,13 @@ fn read_header(file: &File) -> std::io::Result<Option<WalIndexHeader>> {
 
 #[cfg(not(windows))]
 fn read_copies(file: &File) -> std::io::Result<(WalIndexHeader, WalIndexHeader)> {
-    let mut file = file.try_clone()?;
     let mut first = [0; HEADER_BYTES];
     let mut second = [0; HEADER_BYTES];
     // SQLite writes copy 1 before copy 0; read in the opposite order, as
     // walIndexTryHdr does. Separate reads preserve that ordering. File reads
     // observe the same shared page cache as the producer's mmap on Linux.
-    let read = (|| {
-        file.seek(SeekFrom::Start(0))?;
-        file.read_exact(&mut first)?;
-        file.read_exact(&mut second)
-    })();
-    read?;
+    read_at_exact(file, 0, &mut first)?;
+    read_at_exact(file, HEADER_BYTES as u64, &mut second)?;
     Ok((first, second))
 }
 

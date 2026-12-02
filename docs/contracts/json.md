@@ -1638,13 +1638,17 @@ does not return a successful partial plan or become an unrestricted export.
 `selection` contains the pinned `generation_id`, creator-supplied `identity` and
 `excluded_identities`, `label_authority: "archive_creator"`, normalized `workspace`,
 `since_unix_ms`, `until_unix_ms`,
-`selection_complete`, `selected_conversations`, aggregate `scope`, bounded
-`conversations`, and `conversations_truncated`. Time bounds are inclusive/exclusive.
+`selection_complete`, `selected_conversations`, aggregate `member_bytes`, aggregate
+`scope`, bounded `conversations`, `conversations_truncated`, and nullable
+`next_after`. Time bounds are inclusive/exclusive.
 Each invocation selects against its own generation; a previous preview does not
 lock a later export.
 
-Each conversation includes `ctx_session_id`, provider identity, an inspection
-command, its full observed timestamp span, scope counts, and workspace evidence.
+Each conversation includes `ctx_session_id`, `core_session_digest`,
+`core_source_digest`, exact serialized `member_bytes`, provider identity, an
+inspection command, its full observed timestamp span, scope counts, and workspace
+evidence. `core_session_digest` and `core_source_digest` are 64-character
+lowercase Core identity digests accepted by the corresponding export selectors.
 Scope counts cover matched and retained records, records before/at-or-after the
 time bounds, untimed records, records without workspace metadata, records without
 a matching workspace value, and records containing other workspace values. An
@@ -1655,10 +1659,21 @@ filter, all observed workspace values match.
 Counts describe selected local conversations before identical original members
 from multiple import namespaces coalesce on export. Manifest counts describe the
 written archive. `conversations_truncated` and each conversation's
-`workspace_values_truncated` describe presentation only: at most 100 conversations
-and eight distinct workspace values per displayed conversation. A successful
+`workspace_values_truncated` describe presentation only: at most 100
+conversations by default, or the requested preview page limit up to 1000, and
+eight distinct workspace values per displayed conversation. A successful
 plan always has `selection_complete: true`; all selected conversations are exported
 regardless of presentation limits.
+
+## Archive prune receipt
+
+`archive prune --format=json` reports `schema_version: 1`,
+`operation: "archive_prune"`, and a `receipt`. The receipt contains sorted
+`eligible_snapshot_ids` and `reclaimed_snapshot_ids`, their corresponding
+counts, byte totals, and `deferred_generations`. A snapshot staged in
+`archives/.prune/` is included in preview eligibility and in the reclaimed IDs
+when `--apply` completes recovery. Native roots fail instead of producing a
+receipt.
 
 ## ATIF v1.8 export
 

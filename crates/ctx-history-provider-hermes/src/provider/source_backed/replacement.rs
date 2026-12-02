@@ -743,6 +743,9 @@ pub(super) fn hermes_route_error(error: HermesSourceBackedError) -> SourceBacked
         HermesSourceBackedError::SqliteSource(error) if error.is_ctx_owned_corruption() => {
             SourceBackedRouteErrorKind::Internal
         }
+        HermesSourceBackedError::SqliteSource(error) if error.is_busy_or_locked() => {
+            SourceBackedRouteErrorKind::ResourceUnavailable
+        }
         HermesSourceBackedError::Capture(CaptureError::Io(error))
             if crate::provider_sources::resource_exhaustion_io_error(error) =>
         {

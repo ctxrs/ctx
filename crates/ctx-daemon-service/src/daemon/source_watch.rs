@@ -4,10 +4,10 @@ use std::{
 };
 
 use super::super::{
-    daemon_wakeup::{DaemonWakeup, SourceWatchBatch},
+    daemon_wakeup::{DaemonWake, DaemonWakeup, SourceWatchBatch},
     source_backed_refresh_coordinator::CoreRefreshEngine,
 };
-use super::DaemonRuntime;
+use super::{watch_runtime::WatchCatalogReconcileTrigger, DaemonRuntime};
 
 /// Scheduler callers borrow the stable owner retained outside the daemon loop;
 /// selecting an active refresh engine must not clone its `Arc` per cycle.
@@ -55,6 +55,161 @@ pub(super) fn source_route_ledger_now_ms() -> u64 {
         .unwrap_or_default()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DaemonWaitReason {
+    SafetyReconcile,
+    RetryBackoff,
+    ScheduledRefresh,
+    SharingDiscovery,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct DaemonWaitPlan {
+    pub(super) duration: StdDuration,
+    pub(super) reason: DaemonWaitReason,
+}
+
+impl DaemonWaitPlan {
+    pub(super) fn with_scheduled_import_wait(
+        self,
+        scheduled_wait: Option<StdDuration>,
+        did_work: bool,
+    ) -> Self {
+        let Some(scheduled_wait) = scheduled_wait else {
+            return self;
+        };
+        let (duration, reason) = if !did_work && scheduled_wait.is_zero() {
+            // An overdue scheduled tick that was not admitted during an idle
+            // cycle (for example, when no refresh service is active) must not
+            // spin at zero delay.
+            (
+                super::super::daemon_retry::DaemonRetryBackoff::BASE_DELAY,
+                DaemonWaitReason::RetryBackoff,
+            )
+        } else {
+            (scheduled_wait, DaemonWaitReason::ScheduledRefresh)
+        };
+        if duration < self.duration {
+            Self { duration, reason }
+        } else {
+            self
+        }
+    }
+
+    pub(super) fn with_sharing_wait(self, sharing_wait: StdDuration) -> Self {
+        if sharing_wait < self.duration {
+            Self {
+                duration: sharing_wait,
+                reason: DaemonWaitReason::SharingDiscovery,
+            }
+        } else {
+            self
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct DaemonTimeoutClassification {
+    pub(super) retry_due: bool,
+    pub(super) daemon_refresh_due: bool,
+    pub(super) scheduled_refresh_due: bool,
+}
+
+pub(super) fn classify_daemon_timeout_wakeup(
+    timed_out: bool,
+    reason: DaemonWaitReason,
+    retry_due: bool,
+    scheduled_refresh_due: bool,
+    safety_due: bool,
+) -> DaemonTimeoutClassification {
+    if !timed_out {
+        return DaemonTimeoutClassification::default();
+    }
+    let retry_due = retry_due || reason == DaemonWaitReason::RetryBackoff;
+    let daemon_refresh_due =
+        !retry_due && (scheduled_refresh_due || reason == DaemonWaitReason::ScheduledRefresh);
+    let scheduled_refresh_due = !retry_due
+        && (daemon_refresh_due
+            || safety_due
+            || matches!(
+                reason,
+                DaemonWaitReason::SafetyReconcile | DaemonWaitReason::SharingDiscovery
+            ));
+    DaemonTimeoutClassification {
+        retry_due,
+        daemon_refresh_due,
+        scheduled_refresh_due,
+    }
+}
+
+pub(super) fn watch_reconcile_trigger_for_wake(
+    wake: &DaemonWake,
+) -> Option<WatchCatalogReconcileTrigger> {
+    wake.source_watch
+        .reconcile
+        .map(WatchCatalogReconcileTrigger::CatalogControl)
+        .or_else(|| {
+            wake.source_watch
+                .rearm
+                .then_some(WatchCatalogReconcileTrigger::WatcherRecovery)
+        })
+        .or_else(|| {
+            wake.filesystem
+                .then_some(WatchCatalogReconcileTrigger::Filesystem)
+        })
+}
+
+pub(super) fn update_daemon_failure_state(
+    failed: bool,
+    iteration: &super::DaemonIteration,
+) -> bool {
+    (failed && !iteration.core_refresh_succeeded) || iteration.failed
+}
+
+pub(super) fn should_write_active_watch_receipt(
+    wake: &DaemonWake,
+    safety_due: bool,
+    source_retry_due: bool,
+    timeout_class: DaemonTimeoutClassification,
+) -> bool {
+    let source_watch_activity = wake.filesystem
+        || wake.source_watch.reconcile.is_some()
+        || wake.source_watch.rearm
+        || !wake.source_watch.routes.is_empty();
+    safety_due || source_watch_activity || source_retry_due || timeout_class.daemon_refresh_due
+}
+
+pub(super) fn daemon_wait_plan(
+    runtime: &DaemonRuntime,
+    source_refresh: Option<&CoreRefreshEngine>,
+    next_safety_reconcile: Instant,
+    now: Instant,
+    did_work: bool,
+) -> DaemonWaitPlan {
+    let plan = daemon_next_work_wait_plan(runtime, source_refresh, next_safety_reconcile, now);
+    if !did_work && plan.duration.is_zero() {
+        // An overdue deadline is not proof that work can be admitted. After a
+        // no-progress cycle, bound timeout retries while still letting real
+        // filesystem/IPC signals wake the daemon immediately. A due safety
+        // reconciliation retains its own deadline and advances it on wake.
+        let safety_wait = next_safety_reconcile.saturating_duration_since(now);
+        let base_delay = super::super::daemon_retry::DaemonRetryBackoff::BASE_DELAY;
+        return if safety_wait <= base_delay {
+            DaemonWaitPlan {
+                duration: safety_wait,
+                reason: DaemonWaitReason::SafetyReconcile,
+            }
+        } else {
+            DaemonWaitPlan {
+                duration: base_delay,
+                reason: DaemonWaitReason::RetryBackoff,
+            }
+        };
+    }
+    plan
+}
+
+#[cfg(test)]
 pub(crate) fn daemon_wait_duration(
     runtime: &DaemonRuntime,
     source_refresh: Option<&CoreRefreshEngine>,
@@ -62,59 +217,295 @@ pub(crate) fn daemon_wait_duration(
     now: Instant,
     did_work: bool,
 ) -> StdDuration {
-    let wait = daemon_next_work_wait_duration(runtime, source_refresh, next_safety_reconcile, now);
-    if !did_work && wait.is_zero() {
-        // An overdue deadline is not proof that work can be admitted. After a
-        // no-progress cycle, bound timeout retries while still letting real
-        // filesystem/IPC signals wake the daemon immediately. A due safety
-        // reconciliation retains its own deadline and advances it on wake.
-        return super::super::daemon_retry::DaemonRetryBackoff::BASE_DELAY
-            .min(next_safety_reconcile.saturating_duration_since(now));
-    }
-    wait
+    daemon_wait_plan(
+        runtime,
+        source_refresh,
+        next_safety_reconcile,
+        now,
+        did_work,
+    )
+    .duration
 }
 
-fn daemon_next_work_wait_duration(
+fn daemon_next_work_wait_plan(
     runtime: &DaemonRuntime,
     source_refresh: Option<&CoreRefreshEngine>,
     next_safety_reconcile: Instant,
     now: Instant,
-) -> StdDuration {
+) -> DaemonWaitPlan {
     let pending_source_refresh = source_refresh.is_some_and(CoreRefreshEngine::has_pending_request);
-    let mut wait_for = next_safety_reconcile.saturating_duration_since(now);
+    let mut plan = DaemonWaitPlan {
+        duration: next_safety_reconcile.saturating_duration_since(now),
+        reason: DaemonWaitReason::SafetyReconcile,
+    };
+    let mut prefer = |candidate: StdDuration, reason: DaemonWaitReason| {
+        if candidate < plan.duration {
+            plan = DaemonWaitPlan {
+                duration: candidate,
+                reason,
+            };
+        }
+    };
     if pending_source_refresh {
         if runtime.history_retry.ready()
             && source_refresh.is_none_or(|refresh| !refresh.watch_uncertainty_pending())
         {
-            return StdDuration::ZERO;
+            return DaemonWaitPlan {
+                duration: StdDuration::ZERO,
+                reason: DaemonWaitReason::ScheduledRefresh,
+            };
         }
         // A retained Core request owns the scheduler while its control-plane
         // retry is backed off. The scheduler returns before dirty routes and
         // every optional consumer/sidecar, so only the owning retry deadline
         // can usefully wake it in this state.
         if let Some(retry_after_ms) = runtime.history_retry.retry_after_ms() {
-            wait_for = wait_for.min(StdDuration::from_millis(retry_after_ms));
+            prefer(
+                StdDuration::from_millis(retry_after_ms),
+                DaemonWaitReason::RetryBackoff,
+            );
         }
-        return wait_for;
+        return plan;
     }
     if let Some(remaining) = runtime.consumer_retry_deferral.remaining(now) {
-        wait_for = wait_for.min(remaining);
+        prefer(remaining, DaemonWaitReason::RetryBackoff);
     } else {
-        if let Some(retry_after_ms) = runtime.history_retry.retry_after_ms() {
-            wait_for = wait_for.min(StdDuration::from_millis(retry_after_ms));
-        }
-        if let Some(retry_after_ms) = runtime.semantic_retry.retry_after_ms() {
-            wait_for = wait_for.min(StdDuration::from_millis(retry_after_ms));
-        }
-        if let Some(retry_after_ms) = runtime.semantic_activation_retry.retry_after_ms() {
-            wait_for = wait_for.min(StdDuration::from_millis(retry_after_ms));
+        for retry_after_ms in [
+            runtime.history_retry.retry_after_ms(),
+            runtime.semantic_retry.retry_after_ms(),
+            runtime.semantic_activation_retry.retry_after_ms(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            prefer(
+                StdDuration::from_millis(retry_after_ms),
+                DaemonWaitReason::RetryBackoff,
+            );
         }
     }
     if let Some(route_due_ms) = source_refresh
         .and_then(|refresh| refresh.next_dirty_route_due_in_ms(source_route_ledger_now_ms()))
     {
-        let route_wait = StdDuration::from_millis(route_due_ms);
-        wait_for = wait_for.min(route_wait);
+        prefer(
+            StdDuration::from_millis(route_due_ms),
+            DaemonWaitReason::ScheduledRefresh,
+        );
     }
-    wait_for
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_plan_and_timeout_classification_cover_all_scheduled_reasons() {
+        let now = Instant::now();
+        let runtime = DaemonRuntime::default();
+        let safety_plan =
+            daemon_wait_plan(&runtime, None, now + StdDuration::from_secs(300), now, true);
+        assert_eq!(safety_plan.reason, DaemonWaitReason::SafetyReconcile);
+        assert_eq!(
+            classify_daemon_timeout_wakeup(true, safety_plan.reason, false, false, true),
+            DaemonTimeoutClassification {
+                retry_due: false,
+                daemon_refresh_due: false,
+                scheduled_refresh_due: true,
+            }
+        );
+
+        let sharing_plan = safety_plan.with_sharing_wait(StdDuration::from_secs(30));
+        assert_eq!(sharing_plan.reason, DaemonWaitReason::SharingDiscovery);
+        assert_eq!(sharing_plan.duration, StdDuration::from_secs(30));
+        assert_eq!(
+            classify_daemon_timeout_wakeup(true, sharing_plan.reason, false, false, false),
+            DaemonTimeoutClassification {
+                retry_due: false,
+                daemon_refresh_due: false,
+                scheduled_refresh_due: true,
+            }
+        );
+
+        assert_eq!(
+            classify_daemon_timeout_wakeup(
+                true,
+                DaemonWaitReason::ScheduledRefresh,
+                false,
+                false,
+                false
+            ),
+            DaemonTimeoutClassification {
+                retry_due: false,
+                daemon_refresh_due: true,
+                scheduled_refresh_due: true,
+            }
+        );
+
+        assert_eq!(
+            classify_daemon_timeout_wakeup(
+                true,
+                DaemonWaitReason::RetryBackoff,
+                false,
+                false,
+                false
+            ),
+            DaemonTimeoutClassification {
+                retry_due: true,
+                daemon_refresh_due: false,
+                scheduled_refresh_due: false,
+            }
+        );
+
+        assert_eq!(
+            classify_daemon_timeout_wakeup(
+                false,
+                DaemonWaitReason::SharingDiscovery,
+                true,
+                true,
+                true
+            ),
+            DaemonTimeoutClassification::default()
+        );
+    }
+
+    #[test]
+    fn scheduled_import_wait_classifies_shorter_tick_and_clamps_idle_zero_wait() {
+        let retry_plan = DaemonWaitPlan {
+            duration: StdDuration::from_secs(120),
+            reason: DaemonWaitReason::RetryBackoff,
+        };
+        let scheduled_wins =
+            retry_plan.with_scheduled_import_wait(Some(StdDuration::from_secs(60)), false);
+        assert_eq!(scheduled_wins.duration, StdDuration::from_secs(60));
+        assert_eq!(scheduled_wins.reason, DaemonWaitReason::ScheduledRefresh);
+        assert_eq!(
+            classify_daemon_timeout_wakeup(true, scheduled_wins.reason, false, false, false),
+            DaemonTimeoutClassification {
+                retry_due: false,
+                daemon_refresh_due: true,
+                scheduled_refresh_due: true,
+            }
+        );
+
+        let sharing_wins = scheduled_wins.with_sharing_wait(StdDuration::from_secs(30));
+        assert_eq!(sharing_wins.duration, StdDuration::from_secs(30));
+        assert_eq!(sharing_wins.reason, DaemonWaitReason::SharingDiscovery);
+
+        let retry_wins =
+            retry_plan.with_scheduled_import_wait(Some(StdDuration::from_secs(300)), false);
+        assert_eq!(retry_wins, retry_plan);
+        assert_eq!(
+            retry_plan.with_scheduled_import_wait(None, false),
+            retry_plan
+        );
+
+        let idle_zero_clamped =
+            retry_plan.with_scheduled_import_wait(Some(StdDuration::ZERO), false);
+        assert_eq!(
+            idle_zero_clamped,
+            DaemonWaitPlan {
+                duration: super::super::super::daemon_retry::DaemonRetryBackoff::BASE_DELAY,
+                reason: DaemonWaitReason::RetryBackoff,
+            }
+        );
+
+        let short_safety = DaemonWaitPlan {
+            duration: StdDuration::from_secs(5),
+            reason: DaemonWaitReason::SafetyReconcile,
+        };
+        assert_eq!(
+            short_safety.with_scheduled_import_wait(Some(StdDuration::ZERO), false),
+            short_safety
+        );
+
+        let active_zero = retry_plan.with_scheduled_import_wait(Some(StdDuration::ZERO), true);
+        assert_eq!(
+            active_zero,
+            DaemonWaitPlan {
+                duration: StdDuration::ZERO,
+                reason: DaemonWaitReason::ScheduledRefresh,
+            }
+        );
+    }
+
+    #[test]
+    fn active_watch_receipt_skips_control_and_sharing_wakeups() {
+        let idle_wake = DaemonWake::default();
+        assert!(!should_write_active_watch_receipt(
+            &idle_wake,
+            false,
+            false,
+            DaemonTimeoutClassification::default()
+        ));
+        let sharing_timeout = classify_daemon_timeout_wakeup(
+            true,
+            DaemonWaitReason::SharingDiscovery,
+            false,
+            false,
+            false,
+        );
+        assert!(!should_write_active_watch_receipt(
+            &idle_wake,
+            false,
+            false,
+            sharing_timeout
+        ));
+        let fs_wake = DaemonWake {
+            filesystem: true,
+            ..DaemonWake::default()
+        };
+        assert!(should_write_active_watch_receipt(
+            &fs_wake,
+            false,
+            false,
+            DaemonTimeoutClassification::default()
+        ));
+        let refresh_timeout = classify_daemon_timeout_wakeup(
+            true,
+            DaemonWaitReason::ScheduledRefresh,
+            false,
+            false,
+            false,
+        );
+        assert!(should_write_active_watch_receipt(
+            &idle_wake,
+            false,
+            false,
+            refresh_timeout
+        ));
+    }
+
+    #[test]
+    fn failure_state_clears_only_after_core_refresh_recovers() {
+        let idle = super::super::DaemonIteration::new(
+            false,
+            false,
+            crate::analytics::DaemonCycleStateV1::unknown(),
+        );
+        let failed = super::super::DaemonIteration::new(
+            false,
+            true,
+            crate::analytics::DaemonCycleStateV1::unknown(),
+        );
+        let mut recovered = super::super::DaemonIteration::new(
+            false,
+            false,
+            crate::analytics::DaemonCycleStateV1::unknown(),
+        );
+        recovered.core_refresh_succeeded = true;
+
+        let mut state = false;
+        state = update_daemon_failure_state(state, &idle);
+        assert!(!state);
+        state = update_daemon_failure_state(state, &failed);
+        assert!(state);
+        state = update_daemon_failure_state(state, &idle);
+        assert!(state, "idle cycles must not clear an unrecovered failure");
+        state = update_daemon_failure_state(state, &recovered);
+        assert!(
+            !state,
+            "a completed Core refresh must clear a prior transient failure"
+        );
+    }
 }

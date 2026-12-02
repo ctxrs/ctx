@@ -1273,6 +1273,30 @@ credible estimate through verification and activation; otherwise it is
 `null`. It is not promised for every provider mix or refresh mode, and the
 legacy `eta_seconds` field remains unchanged.
 
+## Archive
+
+```bash
+ctx archive export --origin <origin> [--view <view>] --output <dir>
+ctx archive export --origin <origin> [--view <view>] --preview --format json
+ctx archive export --origin <origin> --preview --limit <N> [--after <core-session-digest>]
+ctx archive verify <archive>
+ctx archive restore <archive>
+ctx archive prune [--apply] --format json
+```
+
+`archive export --preview` reports the complete selection while displaying at
+most 100 conversations by default. `--limit` accepts 1 through 1000 and
+`--after` continues from an ascending 64-character lowercase Core session
+digest. Both options require `--preview`. Preview conversation rows include
+the session and source digests accepted by `--session` and `--source`, plus the
+exact serialized `member_bytes` that export will write. The selection also
+reports aggregate `member_bytes` and `next_after` when another page exists.
+
+`archive prune` operates only on an archive-owned root. Without `--apply` it
+reports verified eligible snapshot IDs and bytes. `--apply` reclaims those
+snapshots and reports the reclaimed IDs and counts. A staged `.prune` payload
+left by an interrupted apply is included in preview and recovery accounting.
+
 ## JSON Contract
 
 JSON output is intended for local scripts, harnesses, and exact field

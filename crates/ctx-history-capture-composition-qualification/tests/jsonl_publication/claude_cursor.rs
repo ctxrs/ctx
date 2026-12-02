@@ -1211,3 +1211,6 @@ mod active_file_race;
 
 #[path = "claude_ownership.rs"]
 mod ownership;
+
+#[path = "claude_direct_append.rs"]
+mod direct_append;

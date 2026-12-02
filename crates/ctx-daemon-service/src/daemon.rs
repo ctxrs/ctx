@@ -64,9 +64,12 @@ pub(super) use lifecycle::{
     daemon_iteration_events_without_telemetry, daemon_test_job, install_daemon_test_job_hooks,
     DaemonTestJobHookGuard, DaemonTestJobHooks,
 };
+#[cfg(test)]
 pub(super) use source_watch::daemon_wait_duration;
 use source_watch::{
-    daemon_scheduler_source_refresh, install_source_watch_ingress, source_route_ledger_now_ms,
+    classify_daemon_timeout_wakeup, daemon_scheduler_source_refresh, daemon_wait_plan,
+    install_source_watch_ingress, should_write_active_watch_receipt, source_route_ledger_now_ms,
+    update_daemon_failure_state, watch_reconcile_trigger_for_wake,
 };
 use telemetry::{daemon_safety_reconcile_interval, DaemonTelemetry};
 use watch_runtime::{DaemonWatchRuntime, WatchCatalogReconcileTrigger};
@@ -85,6 +88,7 @@ use telemetry::{
 pub(super) struct DaemonIteration {
     pub(super) did_work: bool,
     pub(super) failed: bool,
+    pub(super) core_refresh_succeeded: bool,
     pub(super) telemetry_state: DaemonCycleStateV1,
     pub(super) continue_immediately: bool,
     pub(super) provider_refresh_events: Vec<PublicEventV1>,
@@ -95,6 +99,7 @@ impl DaemonIteration {
         Self {
             did_work,
             failed,
+            core_refresh_succeeded: false,
             telemetry_state,
             continue_immediately: false,
             provider_refresh_events: Vec::new(),
@@ -283,7 +288,7 @@ where
     let mut auto_upgrade_handoff = None;
     let wakeup = Arc::new(DaemonWakeup::default());
     let lifecycle_state = Arc::new(DaemonLifecycleState::starting());
-    install_daemon_shutdown_handlers(&args, &wakeup, &lifecycle_state)?;
+    let shutdown_signal_guard = install_daemon_shutdown_handlers(&args, &wakeup, &lifecycle_state)?;
     let active_result = (|| -> Result<bool> {
         let mut failed = false;
         let mut runtime = DaemonRuntime {
@@ -682,7 +687,7 @@ where
                 daemon_semantic_runtime_active(&runtime, query_service.as_ref()),
                 &config_reload.to_json(),
             )?;
-            failed |= iteration.failed;
+            failed = update_daemon_failure_state(failed, &iteration);
             if wakeup.shutdown_requested() {
                 break;
             }
@@ -729,7 +734,12 @@ where
                 continue;
             }
             let now = Instant::now();
-            let wait_for = daemon_wait_duration(
+            let scheduled_wait = scheduled_import.next_wait(
+                runtime.config.daemon.scheduled_import_interval,
+                now,
+                SystemTime::now(),
+            );
+            let wait_plan = daemon_wait_plan(
                 &runtime,
                 refresh_service
                     .as_ref()
@@ -737,34 +747,34 @@ where
                 next_safety_reconcile,
                 now,
                 iteration.did_work,
-            );
-            let wait_for = scheduled_import.bound_wait(
-                wait_for,
-                runtime.config.daemon.scheduled_import_interval,
-                now,
-                SystemTime::now(),
-            );
-            let wake = wakeup.wait(sharing_workers.wait_duration(wait_for));
+            )
+            .with_scheduled_import_wait(scheduled_wait, iteration.did_work);
+            let wait_plan =
+                wait_plan.with_sharing_wait(sharing_workers.wait_duration(wait_plan.duration));
+            let wake = wakeup.wait(wait_plan.duration);
             if wake.shutdown {
                 break;
             }
             // Native activity must not starve the safety deadline. A busy or
             // degraded watcher can keep producing wakes indefinitely.
             let safety_due = Instant::now() >= next_safety_reconcile;
-            let retry_wakeup_due = wake.timed_out && daemon_retry_due(&runtime);
-            if retry_wakeup_due {
-                wakeup.record_scheduled_retry_wakeup();
-            }
             let source_refresh = refresh_service
                 .as_ref()
                 .and(daemon_scheduler_source_refresh(&source_refresh_coordinator));
-            let scheduled_refresh_wakeup_due = wake.timed_out
-                && !retry_wakeup_due
-                && daemon_scheduled_refresh_due(source_refresh, source_route_ledger_now_ms());
-            if scheduled_refresh_wakeup_due {
+            let timeout_class = classify_daemon_timeout_wakeup(
+                wake.timed_out,
+                wait_plan.reason,
+                daemon_retry_due(&runtime),
+                daemon_scheduled_refresh_due(source_refresh, source_route_ledger_now_ms()),
+                safety_due,
+            );
+            if timeout_class.retry_due {
+                wakeup.record_scheduled_retry_wakeup();
+            }
+            if timeout_class.scheduled_refresh_due {
                 wakeup.record_scheduled_refresh_wakeup();
             }
-            let source_retry_due = retry_wakeup_due
+            let source_retry_due = timeout_class.retry_due
                 && runtime.history_retry.consecutive_failures > 0
                 && runtime.history_retry.ready();
             if let Some(watch_runtime) = watch_runtime.as_mut() {
@@ -794,20 +804,7 @@ where
                         }
                     }
                 }
-                let watch_reconcile_trigger = wake
-                    .source_watch
-                    .reconcile
-                    .map(WatchCatalogReconcileTrigger::CatalogControl)
-                    .or_else(|| {
-                        wake.source_watch
-                            .rearm
-                            .then_some(WatchCatalogReconcileTrigger::WatcherRecovery)
-                    })
-                    .or_else(|| {
-                        wake.filesystem
-                            .then_some(WatchCatalogReconcileTrigger::Filesystem)
-                    });
-                if let Some(trigger) = watch_reconcile_trigger {
+                if let Some(trigger) = watch_reconcile_trigger_for_wake(&wake) {
                     watch_runtime.reconcile_catalog_and_route_authority(
                         data_root,
                         source_refresh,
@@ -815,6 +812,12 @@ where
                         wake.source_watch.rearm,
                     );
                 }
+                let write_active_receipt = should_write_active_watch_receipt(
+                    &wake,
+                    safety_due,
+                    source_retry_due,
+                    timeout_class,
+                );
                 if let Some(source_refresh) = source_refresh {
                     source_refresh.record_watch_routes_with_members(
                         wake.source_watch.routes,
@@ -822,18 +825,10 @@ where
                         source_route_ledger_now_ms(),
                     );
                 }
-                if let Some(watcher) = watch_runtime.file_watcher.as_ref() {
-                    let _ = watcher.write_receipt(
-                        if safety_due
-                            || wake.filesystem
-                            || source_retry_due
-                            || scheduled_refresh_wakeup_due
-                        {
-                            "active"
-                        } else {
-                            "idle"
-                        },
-                    );
+                if write_active_receipt {
+                    if let Some(watcher) = watch_runtime.file_watcher.as_ref() {
+                        let _ = watcher.write_receipt("active");
+                    }
                 }
             }
             let automatic_recovery_allowed =
@@ -940,6 +935,7 @@ where
         ));
     }
     drop(lock);
+    drop(shutdown_signal_guard);
     if let Some(handoff) = auto_upgrade_handoff.as_ref() {
         if let Err(error) = handoff.wait_for_installation_quiescence() {
             return Err(abort_prepared_automatic_upgrade(

@@ -55,6 +55,22 @@ fn pi_requires_captured_parent_absence_and_native_source_ownership() -> TestResu
             ProducerAuthorityDisposition::AbstainUnknown
         );
     }
+    record.parser_revision = "pi-shared-jsonl-v14-agent-scope".to_owned();
+    record.content.structured_content = Some(serde_json::json!({
+        "session_parent_claim_present": false
+    }));
+    for scope in [Some(AgentScope::Subagent), None] {
+        record.agent_scope = scope;
+        assert_eq!(
+            producer_authority_disposition(&record),
+            ProducerAuthorityDisposition::AbstainUnknown
+        );
+    }
+    record.agent_scope = Some(AgentScope::Primary);
+    assert_eq!(
+        producer_authority_disposition(&record),
+        ProducerAuthorityDisposition::EligibleUnique
+    );
     record.parser_revision = "pi-shared-jsonl-v13-nested-tool-parent-evidence".to_owned();
     record.source = SourceKey::derive(
         "pi",

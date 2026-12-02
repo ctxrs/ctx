@@ -27,6 +27,13 @@ fn immediate_follow_up(mut iteration: DaemonIteration) -> DaemonIteration {
     iteration
 }
 
+fn core_refresh_iteration(did_work: bool, failed: bool, job: &Value) -> DaemonIteration {
+    let mut iteration = DaemonIteration::new(did_work, failed, daemon_core_cycle_state(job));
+    iteration.core_refresh_succeeded =
+        !failed && job.get("status").and_then(Value::as_str) == Some("completed");
+    iteration
+}
+
 fn with_provider_refresh(
     mut iteration: DaemonIteration,
     job: &Value,
@@ -322,7 +329,7 @@ where
     if notify_generation_published && !run.terminal_persistence_pending {
         notify_core_generation_published(data_root, &job, generation_published);
     }
-    let iteration = DaemonIteration::new(run.did_work, failed, daemon_core_cycle_state(&job));
+    let iteration = core_refresh_iteration(run.did_work, failed, &job);
     Ok(Some(with_provider_refresh(
         iteration,
         &job,
@@ -385,10 +392,10 @@ where
             .map(str::to_owned)
     })
     .flatten();
-    let iteration = DaemonIteration::new(
+    let iteration = core_refresh_iteration(
         run.did_work,
         run.failed || terminal_persistence_pending,
-        daemon_core_cycle_state(&job),
+        &job,
     );
     let iteration = with_provider_refresh(
         iteration,
@@ -454,15 +461,15 @@ where
         notify_core_generation_published(data_root, &job, generation_published);
     }
     let failed = run.failed || terminal_persistence_pending;
-    let state = daemon_core_cycle_state(&job);
-    if !failed && job.get("status").and_then(Value::as_str) == Some("completed") {
+    let iteration = core_refresh_iteration(run.did_work, failed, &job);
+    if iteration.core_refresh_succeeded {
         if let Some(generation) = job.get("published_generation").and_then(Value::as_str) {
             runtime
                 .sidecar_drain
                 .record_core_publication(generation.to_owned());
         }
         let iteration = with_provider_refresh(
-            DaemonIteration::new(run.did_work, false, state),
+            iteration,
             &job,
             coordinator.has_pending_request(),
             terminal_persistence_pending,
@@ -471,7 +478,7 @@ where
         return Ok(immediate_follow_up(iteration));
     }
     Ok(with_provider_refresh(
-        DaemonIteration::new(run.did_work, failed, state),
+        iteration,
         &job,
         coordinator.has_pending_request(),
         terminal_persistence_pending,
@@ -498,22 +505,20 @@ where
     let job = persist_core_scheduler_status(data_root, coordinator, job)?;
     notify_core_generation_published(data_root, &job, generation_published);
     let failed = daemon_job_failed(&job);
-    let state = daemon_core_cycle_state(&job);
-    let published_generation = (!failed
-        && job.get("status").and_then(Value::as_str) == Some("completed"))
-    .then(|| {
-        job.get("published_generation")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    })
-    .flatten();
+    let iteration = core_refresh_iteration(did_work, failed, &job);
+    let published_generation = iteration
+        .core_refresh_succeeded
+        .then(|| {
+            job.get("published_generation")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .flatten();
     if let Some(generation) = published_generation {
         runtime.sidecar_drain.record_core_publication(generation);
-        Ok(immediate_follow_up(DaemonIteration::new(
-            did_work, false, state,
-        )))
+        Ok(immediate_follow_up(iteration))
     } else {
-        Ok(DaemonIteration::new(did_work, failed, state))
+        Ok(iteration)
     }
 }
 

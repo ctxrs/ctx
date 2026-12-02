@@ -219,6 +219,10 @@ impl<E: JsonlFamilyError> JsonlFamilyInventory<E> {
         self.pending_leaves().count()
     }
 
+    pub fn exact_dependencies(&self) -> &[JsonlFamilyTerminalProof<E>] {
+        &self.exact_dependencies
+    }
+
     pub(super) fn rebuild_observation(&mut self) -> JsonlResult<(), E> {
         validate_unique_members(&self.members)?;
         self.observation = inventory_observation(

@@ -28,6 +28,7 @@ _UPGRADE_SUPPORT_DEPS = [
 def daemon_cli_binary_contract(
         name,
         src,
+        binary = "//crates/ctx-cli:ctx",
         extra_deps = [],
         extra_env = {},
         extra_data = [],
@@ -54,7 +55,7 @@ def daemon_cli_binary_contract(
     ctx_binary_contract_test(
         name = name,
         src = src,
-        binary = "//crates/ctx-cli:ctx",
+        binary = binary,
         cargo_manifest_dir = "crates/ctx-daemon-cli",
         support_deps = support_deps,
         support_srcs = support_srcs,

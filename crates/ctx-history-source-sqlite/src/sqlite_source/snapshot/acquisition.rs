@@ -151,6 +151,13 @@ pub(super) fn acquire_sqlite_connection_with_progress<E>(
     let scratch_limit = options.limits.maximum_scratch_limit();
     let scratch = SqliteRouteScratch::new(snapshot_context, scratch_limit);
     if options.policy == SqliteSourceSnapshotPolicy::PinnedReadOnlyWal {
+        if options.require_wal && (family.wal.is_none() || family.shared_memory.is_none()) {
+            return Err(SqliteSourceAccessError::SnapshotUnavailable {
+                reason: "pinned read-only WAL snapshots require existing WAL and SHM sidecars"
+                    .to_owned(),
+            }
+            .into());
+        }
         #[cfg(any(test, feature = "test-support"))]
         if take_forced_pinned_wal_unavailable_for_test() {
             return Err(SqliteSourceAccessError::SnapshotUnavailable {

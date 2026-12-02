@@ -264,6 +264,7 @@ def validate(
                 "macos_sdk_authority",
                 "macos_sdk_sha256",
                 "zig_version",
+                "windows_task_launcher_sha256",
             }
             or release_factory.get("authority")
             != target.get("public_construction_authority")
@@ -273,6 +274,14 @@ def validate(
             or release_factory.get("macos_sdk_sha256") != expected_sdk_sha256
             or release_factory.get("macos_sdk_authority")
             != expected_sdk_authority
+            or (
+                target.get("os") == "windows"
+                and not lower_hex(release_factory.get("windows_task_launcher_sha256"), 64)
+            )
+            or (
+                target.get("os") != "windows"
+                and release_factory.get("windows_task_launcher_sha256") is not None
+            )
             or not rust_version_matches(value.get("rust_version"), pins)
         ):
             raise ValueError(

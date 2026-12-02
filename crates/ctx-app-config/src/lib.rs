@@ -14,7 +14,7 @@ use ctx_history_platform::platform_security::{
     establish_private_data_root, validate_provider_source_outside_data_root,
     verify_private_directory,
 };
-use ctx_history_source_discovery::provider_paths_equivalent;
+use ctx_history_source_discovery::configured_provider_roots_conflict;
 
 mod durable_write;
 mod loading;
@@ -589,10 +589,7 @@ impl AppConfig {
         if let Some((left, right)) = roots.iter().enumerate().find_map(|(index, left)| {
             roots[index + 1..]
                 .iter()
-                .find(|right| {
-                    left.provider == right.provider
-                        && provider_paths_equivalent(&left.path, &right.path)
-                })
+                .find(|right| configured_provider_roots_conflict(left, right))
                 .map(|right| (*left, *right))
         }) {
             // Use the same physical-file identity authority as the safe editor

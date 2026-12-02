@@ -119,10 +119,23 @@ fn quiet_long_phases_wait_for_the_authoritative_terminal_result() -> Result<()> 
             ctx_history_refresh::explicit_source_for_path(data_root.path(), &path, None, true)?;
         let authority =
             ctx_history_refresh::upsert_explicit_source(data_root.path(), &source)?.authority;
+        let engine = if publish {
+            let publication = prebuilt_selected_import_publication(
+                data_root.path(),
+                &authority,
+                ctx_history_refresh::SourceBackedReconciliationDemand::Exhaustive,
+            )?;
+            CoreRefreshEngine::with_executor(Arc::new(
+                move |_: ctx_history_refresh::SourceBackedRefreshExecution<'_>| {
+                    Ok(publication.clone())
+                },
+            ))
+        } else {
+            CoreRefreshEngine::new()
+        };
         let intent = exhaustive_import_intent(RefreshSelection::ExactSource(authority));
         let request_id = Uuid::new_v4().to_string();
         let server_root = data_root.path().to_owned();
-        let engine = CoreRefreshEngine::new();
         let mut polls = 0_u64;
         let availability = AdvancingAvailability::default();
         let start = StdInstant::now();

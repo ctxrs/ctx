@@ -177,7 +177,19 @@ impl ScheduledImport {
         }
     }
 
+    /// Remaining wait until the next scheduled tick, if scheduled mode is active.
+    pub(super) fn next_wait(
+        &mut self,
+        interval: Option<Duration>,
+        now: Instant,
+        now_wall: SystemTime,
+    ) -> Option<Duration> {
+        self.reconcile_interval(interval, now, now_wall);
+        interval.map(|_| self.remaining_until_due(now, now_wall))
+    }
+
     /// Bounds the daemon's idle wait so the next tick is not missed.
+    #[cfg(test)]
     pub(super) fn bound_wait(
         &mut self,
         wait_for: Duration,
@@ -185,11 +197,8 @@ impl ScheduledImport {
         now: Instant,
         now_wall: SystemTime,
     ) -> Duration {
-        self.reconcile_interval(interval, now, now_wall);
-        match interval {
-            Some(_) => wait_for.min(self.remaining_until_due(now, now_wall)),
-            None => wait_for,
-        }
+        self.next_wait(interval, now, now_wall)
+            .map_or(wait_for, |remaining| wait_for.min(remaining))
     }
 }
 

@@ -1,9 +1,18 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    thread,
+};
 
 use ctx_history_capture_model::{
     ProviderCatalogSupport, ProviderImportSupport, ProviderSourceKind,
 };
 use ctx_history_core::CaptureProvider;
+use ctx_history_source_sqlite::SqliteSourceSnapshotStrategy;
 use rusqlite::Connection;
 
 use super::*;
@@ -627,6 +636,33 @@ fn projected_bodies(
     bodies
 }
 
+#[cfg(target_os = "linux")]
+fn proc_locks_contains_shm_read_lock(database: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let shm = database.with_file_name(format!(
+        "{}-shm",
+        database.file_name().unwrap().to_string_lossy()
+    ));
+    let Ok(inode) = fs::metadata(shm).map(|metadata| metadata.ino()) else {
+        return false;
+    };
+    let Ok(locks) = fs::read_to_string("/proc/locks") else {
+        return false;
+    };
+    locks.lines().any(|line| {
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        fields.len() >= 8
+            && fields[1] == "POSIX"
+            && fields[3] == "READ"
+            && fields[5].split(':').nth(2) == Some(&inode.to_string())
+            // SQLite's WAL_READ_LOCK byte 123 is reported as the one-byte
+            // range beginning at 124 by Linux /proc/locks on this VFS.
+            && matches!(fields[6], "123" | "124" | "128")
+            && fields[7] == fields[6]
+    })
+}
+
 #[test]
 fn concurrent_commit_cannot_mix_hermes_inventory_and_body_observations() {
     let temp = crate::test_support_paths::tempdir().unwrap();
@@ -663,4 +699,109 @@ fn concurrent_commit_cannot_mix_hermes_inventory_and_body_observations() {
         vec!["parent stable needle", "racing append"]
     );
     snapshot.finish().unwrap();
+}
+
+#[test]
+fn fresh_exhaustive_capture_succeeds_with_a_live_wal_writer() {
+    let temp = crate::test_support_paths::tempdir().unwrap();
+    let data_root = temp.path().join("data-root");
+    let database = temp.path().join("source/state.db");
+    create_fixture(&database);
+    let candidate = candidate(&data_root, &database);
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel(0);
+    let (checkpoint_tx, checkpoint_rx) = mpsc::sync_channel(0);
+    let (checkpoint_done_tx, checkpoint_done_rx) = mpsc::sync_channel(0);
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_stop = Arc::clone(&stop);
+    let writer_database = database.clone();
+    let writer = thread::spawn(move || {
+        let writer = Connection::open(writer_database).unwrap();
+        writer.pragma_update(None, "journal_mode", "wal").unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer
+            .execute(
+                "insert into messages
+                 (id, session_id, role, content, timestamp)
+                 values (99, 'parent-session', 'assistant', 'seed wal frame', 1782259299.0)",
+                [],
+            )
+            .unwrap();
+        ready_tx.send(()).unwrap();
+        checkpoint_rx.recv().unwrap();
+        writer
+            .execute(
+                "update messages
+                 set content = 'overwritten after pin'
+                 where id = 99",
+                [],
+            )
+            .unwrap();
+        let checkpoint = writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
+            .unwrap();
+        checkpoint_done_tx.send(checkpoint).unwrap();
+        let mut id = 100_i64;
+        while !writer_stop.load(Ordering::Acquire) {
+            writer
+                .execute(
+                    "insert or replace into messages
+                     (id, session_id, role, content, timestamp)
+                     values (?1, 'parent-session', 'assistant', ?2, ?3)",
+                    (
+                        id,
+                        format!("live writer {id}"),
+                        1_782_259_300_f64 + id as f64,
+                    ),
+                )
+                .unwrap();
+            id += 1;
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
+    ready_rx.recv().unwrap();
+
+    let (_authority, snapshot) = open_root_authorized_snapshot(&data_root, &database).unwrap();
+    assert_eq!(
+        snapshot.strategy(),
+        SqliteSourceSnapshotStrategy::PinnedReadOnlyWal
+    );
+    #[cfg(target_os = "linux")]
+    assert!(
+        proc_locks_contains_shm_read_lock(&database),
+        "the pinned SQLite reader must retain its SHM read lock during projection"
+    );
+    snapshot.revalidate().unwrap();
+    #[cfg(target_os = "linux")]
+    assert!(proc_locks_contains_shm_read_lock(&database));
+    checkpoint_tx.send(()).unwrap();
+    let (busy, _log_frames) = checkpoint_done_rx.recv().unwrap();
+    assert_eq!(
+        busy, 1,
+        "pinned WAL read mark must prevent TRUNCATE checkpoint past the pinned frame"
+    );
+    let bodies = projected_bodies(&candidate, &snapshot, PARENT);
+    assert_eq!(bodies, vec!["parent stable needle", "seed wal frame"]);
+    snapshot.finish().unwrap();
+
+    stop.store(true, Ordering::Release);
+    writer.join().unwrap();
+}
+
+#[test]
+fn live_database_busy_or_locked_is_retryable_not_invalid() {
+    for code in [rusqlite::ffi::SQLITE_BUSY, rusqlite::ffi::SQLITE_LOCKED] {
+        let error = HermesSourceBackedError::SqliteSource(
+            ctx_history_source_sqlite::SqliteSourceAccessError::SqliteControl {
+                operation: "pinning a Hermes SQLite snapshot",
+                code,
+            },
+        );
+        assert_eq!(
+            replacement::hermes_route_error(error).kind,
+            SourceBackedRouteErrorKind::ResourceUnavailable
+        );
+    }
 }

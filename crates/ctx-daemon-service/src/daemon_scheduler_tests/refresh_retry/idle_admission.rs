@@ -48,6 +48,7 @@ fn all_scope_admission_race_recovers_without_idle_spin() {
         runtime.config.daemon.mode = mode;
         let failed = run_source_refresh_cycle(&data_root, &mut runtime, &coordinator);
         assert!(failed.failed);
+        assert!(!failed.core_refresh_succeeded);
         assert!(!failed.did_work);
         let terminal = read_daemon_job_status(&daemon_core_refresh_job_path(&data_root)).unwrap();
         assert_eq!(terminal["refresh_scope"]["kind"], "all");
@@ -80,6 +81,7 @@ fn all_scope_admission_race_recovers_without_idle_spin() {
         let ready = run_source_refresh_cycle(&data_root, &mut runtime, &coordinator);
         assert!(ready.did_work, "the due route must recover without restart");
         assert!(!ready.failed);
+        assert!(ready.core_refresh_succeeded);
         assert_eq!(runtime.history_retry.consecutive_failures, 0);
         assert_eq!(
             scopes.lock().unwrap().as_slice(),
@@ -100,6 +102,8 @@ fn all_scope_admission_race_recovers_without_idle_spin() {
         );
         let idle = run_source_refresh_cycle(&data_root, &mut runtime, &coordinator);
         assert!(!idle.did_work);
+        assert!(!idle.failed);
+        assert!(!idle.core_refresh_succeeded);
         assert!(!idle.continue_immediately);
         let now = Instant::now();
         assert_eq!(

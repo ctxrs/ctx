@@ -37,6 +37,12 @@ use crate::{Result, SourceIoError};
 
 #[path = "root_handle/diagnostics.rs"]
 mod diagnostics;
+#[cfg(any(not(target_os = "linux"), test))]
+#[path = "root_handle/relocation.rs"]
+mod relocation;
+#[cfg(test)]
+#[path = "root_handle/relocation_tests.rs"]
+mod relocation_tests;
 use diagnostics::{
     changed_path, ensure_absolute_traversal_free, invalid_path, map_changed_open_error,
     map_open_error, provider_source_io_result, validate_child_name, validate_relative_path,
@@ -331,6 +337,15 @@ impl ProviderSourceRoot {
     /// children being added, removed, or updated. Inventory owners use
     /// [`Self::revalidate`] separately when they require an exact tree fence.
     pub fn revalidate_same_object(&self) -> Result<()> {
+        // macOS F_GETPATH is deliberately not used to replace the named-route
+        // check below. It reports a kernel-cached path for the retained
+        // descriptor, which does not prove that the current directory entry at
+        // `named_path` still resolves to this directory after a rename,
+        // replacement, or symlink retargeting. Keep the fstat plus
+        // `open_named_source` check: ordinary paths reopen without following
+        // symlinks, while macOS relocated directory links resolve the link
+        // chain, open the target without following symlinks, and recheck both
+        // the resolved path and object stamp against `named_path`.
         let current_metadata = provider_source_io_result(
             &self.inner.named_path,
             "provider source retained-directory metadata query",
@@ -770,13 +785,10 @@ pub(crate) fn retained_ordinary_file_v2_identity(
     )
 }
 
-/// Open a directory relocation without admitting descriptor links or file links.
-/// Keep the named route in the retained authority so retargeting is detected by
-/// the same object checks used for ordinary directory replacement.
+/// Open a named provider source, admitting directory symlinks while rejecting
+/// descriptor links and file symlinks. Keep the named route in the retained
+/// authority so retargeting is detected on revalidation.
 fn open_named_source(path: &Path) -> std::result::Result<platform::OpenedPath, AuthorityOpenError> {
-    #[cfg(not(target_os = "linux"))]
-    use ctx_history_platform::platform_security::resolve_provider_source_path;
-
     match platform::open_absolute(path) {
         Ok(opened) => Ok(opened),
         #[cfg(target_os = "linux")]
@@ -802,30 +814,7 @@ fn open_named_source(path: &Path) -> std::result::Result<platform::OpenedPath, A
         }
         #[cfg(not(target_os = "linux"))]
         Err(AuthorityOpenError::Rejected(reason)) if reason == SYMLINK_PROVIDER_SOURCE_REASON => {
-            // Keep the existing platform storage checks before resolving links.
-            for ancestor in path.ancestors() {
-                if std::fs::symlink_metadata(ancestor)
-                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
-                {
-                    if let Some(parent) = ancestor.parent() {
-                        platform::open_absolute(&resolve_provider_source_path(parent)?)?;
-                    }
-                }
-            }
-            let resolved = resolve_provider_source_path(path).map_err(|error| {
-                if error.raw_os_error().is_some() || error.kind() == io::ErrorKind::NotFound {
-                    AuthorityOpenError::Io(error)
-                } else {
-                    AuthorityOpenError::Rejected(reason)
-                }
-            })?;
-            let opened = platform::open_absolute(&resolved)?;
-            if resolve_provider_source_path(path)? != resolved {
-                return Err(AuthorityOpenError::Rejected(
-                    "provider source directory route changed during open",
-                ));
-            }
-            Ok(opened)
+            relocation::open_relocated_named_source(path, reason)
         }
         Err(error) => Err(error),
     }
