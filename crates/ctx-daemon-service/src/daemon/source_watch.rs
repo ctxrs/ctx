@@ -165,8 +165,11 @@ pub(super) fn watch_reconcile_trigger_for_wake(
 pub(super) fn update_daemon_failure_state(
     failed: bool,
     iteration: &super::DaemonIteration,
+    shutdown_requested: bool,
 ) -> bool {
-    (failed && !iteration.core_refresh_succeeded) || iteration.failed
+    let iteration_failed =
+        iteration.failed && !(shutdown_requested && iteration.cancelled_by_shutdown);
+    (failed && !iteration.core_refresh_succeeded) || iteration_failed
 }
 
 pub(super) fn should_write_active_watch_receipt(
@@ -533,16 +536,39 @@ mod tests {
         recovered.core_refresh_succeeded = true;
 
         let mut state = false;
-        state = update_daemon_failure_state(state, &idle);
+        state = update_daemon_failure_state(state, &idle, false);
         assert!(!state);
-        state = update_daemon_failure_state(state, &failed);
+        state = update_daemon_failure_state(state, &failed, false);
         assert!(state);
-        state = update_daemon_failure_state(state, &idle);
+        state = update_daemon_failure_state(state, &idle, false);
         assert!(state, "idle cycles must not clear an unrecovered failure");
-        state = update_daemon_failure_state(state, &recovered);
+        state = update_daemon_failure_state(state, &recovered, false);
         assert!(
             !state,
             "a completed Core refresh must clear a prior transient failure"
+        );
+
+        let mut shutdown_cancelled = super::super::DaemonIteration::new(
+            false,
+            true,
+            super::super::DaemonCycleStateV1::unknown(),
+        );
+        shutdown_cancelled.cancelled_by_shutdown = true;
+        assert!(
+            !update_daemon_failure_state(false, &shutdown_cancelled, true),
+            "cooperative shutdown cancellation must not mark a clean daemon stop failed"
+        );
+        assert!(
+            update_daemon_failure_state(true, &shutdown_cancelled, true),
+            "cooperative shutdown cancellation must not erase a prior real failure"
+        );
+        assert!(
+            update_daemon_failure_state(false, &shutdown_cancelled, false),
+            "shutdown-cancelled marker without shutdown request must remain a failure"
+        );
+        assert!(
+            update_daemon_failure_state(false, &failed, true),
+            "a real refresh failure right before shutdown must still mark the daemon failed"
         );
     }
 }

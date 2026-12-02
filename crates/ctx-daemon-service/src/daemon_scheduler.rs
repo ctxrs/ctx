@@ -27,8 +27,28 @@ fn immediate_follow_up(mut iteration: DaemonIteration) -> DaemonIteration {
     iteration
 }
 
-fn core_refresh_iteration(did_work: bool, failed: bool, job: &Value) -> DaemonIteration {
+fn core_refresh_cancelled_by_shutdown(
+    failed: bool,
+    terminal_persistence_pending: bool,
+    job: &Value,
+) -> bool {
+    failed
+        && !terminal_persistence_pending
+        && job
+            .get("last_error")
+            .and_then(Value::as_str)
+            .is_some_and(|error| error.contains("daemon shutdown requested"))
+}
+
+fn core_refresh_iteration(
+    did_work: bool,
+    failed: bool,
+    terminal_persistence_pending: bool,
+    job: &Value,
+) -> DaemonIteration {
     let mut iteration = DaemonIteration::new(did_work, failed, daemon_core_cycle_state(job));
+    iteration.cancelled_by_shutdown =
+        core_refresh_cancelled_by_shutdown(failed, terminal_persistence_pending, job);
     iteration.core_refresh_succeeded =
         !failed && job.get("status").and_then(Value::as_str) == Some("completed");
     iteration
@@ -329,7 +349,8 @@ where
     if notify_generation_published && !run.terminal_persistence_pending {
         notify_core_generation_published(data_root, &job, generation_published);
     }
-    let iteration = core_refresh_iteration(run.did_work, failed, &job);
+    let iteration =
+        core_refresh_iteration(run.did_work, failed, run.terminal_persistence_pending, &job);
     Ok(Some(with_provider_refresh(
         iteration,
         &job,
@@ -395,6 +416,7 @@ where
     let iteration = core_refresh_iteration(
         run.did_work,
         run.failed || terminal_persistence_pending,
+        terminal_persistence_pending,
         &job,
     );
     let iteration = with_provider_refresh(
@@ -461,7 +483,8 @@ where
         notify_core_generation_published(data_root, &job, generation_published);
     }
     let failed = run.failed || terminal_persistence_pending;
-    let iteration = core_refresh_iteration(run.did_work, failed, &job);
+    let iteration =
+        core_refresh_iteration(run.did_work, failed, terminal_persistence_pending, &job);
     if iteration.core_refresh_succeeded {
         if let Some(generation) = job.get("published_generation").and_then(Value::as_str) {
             runtime
@@ -505,7 +528,7 @@ where
     let job = persist_core_scheduler_status(data_root, coordinator, job)?;
     notify_core_generation_published(data_root, &job, generation_published);
     let failed = daemon_job_failed(&job);
-    let iteration = core_refresh_iteration(did_work, failed, &job);
+    let iteration = core_refresh_iteration(did_work, failed, false, &job);
     let published_generation = iteration
         .core_refresh_succeeded
         .then(|| {

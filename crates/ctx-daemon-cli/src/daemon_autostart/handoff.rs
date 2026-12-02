@@ -437,23 +437,19 @@ fn begin_daemon_upgrade_handoff_with(
         persisted_loop_interval_seconds: None,
     };
     let deadline = Instant::now() + DAEMON_UPGRADE_STOP_TIMEOUT;
-    while daemon_lock_is_active(&data_root) {
-        if Instant::now() >= deadline {
-            #[cfg(any(unix, windows))]
-            {
-                terminate_identity_verified_residual_daemon(
-                    &data_root,
-                    &expected_process.executable,
-                )
-                .context("stop residual ctx daemon before upgrade")?;
-                break;
-            }
-            #[cfg(not(any(unix, windows)))]
-            return Err(anyhow!(
-                "timed out waiting for the ctx daemon to stop before upgrade"
-            ));
-        }
-        std::thread::sleep(DAEMON_UPGRADE_POLL_INTERVAL);
+    if !wait_for_cooperative_stop(
+        &data_root,
+        deadline,
+        DAEMON_UPGRADE_POLL_INTERVAL,
+        cooperative_stop.as_mut(),
+    ) {
+        #[cfg(any(unix, windows))]
+        terminate_identity_verified_residual_daemon(&data_root, &expected_process.executable)
+            .context("stop residual ctx daemon before upgrade")?;
+        #[cfg(not(any(unix, windows)))]
+        return Err(anyhow!(
+            "timed out waiting for the ctx daemon to stop before upgrade"
+        ));
     }
     wait_for_daemon_lifecycle_release(&data_root)?;
     write_daemon_upgrade_handoff_at(&handoff_path, handoff.fence.handoff_id(), "ready", None)?;
@@ -466,6 +462,26 @@ fn begin_daemon_upgrade_handoff_with(
     .find(|restart| restart.data_root == handoff.data_root)
     .and_then(|restart| restart.loop_interval_seconds);
     Ok(handoff)
+}
+
+fn wait_for_cooperative_stop(
+    data_root: &Path,
+    deadline: Instant,
+    poll_interval: StdDuration,
+    cooperative_stop: &mut dyn CooperativeStopPort,
+) -> bool {
+    while daemon_lock_is_active(data_root) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(poll_interval);
+        if daemon_lock_is_active(data_root) {
+            // Re-send cooperative stop while waiting: an initial IPC request
+            // can race with daemon endpoint binding or time out under load.
+            cooperative_stop.request_stop();
+        }
+    }
+    true
 }
 
 fn persist_handoff_before_cooperative_stop(
@@ -940,6 +956,37 @@ mod seam_tests {
             Some("000-first.json")
         );
         assert_eq!(trigger.as_str(), DaemonTriggerCommandArg::Search.as_str());
+        Ok(())
+    }
+
+    #[test]
+    fn cooperative_stop_wait_retries_until_active_daemon_releases_lock() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let lock = ctx_daemon_runtime::DaemonLock::acquire(temp.path())?
+            .ok_or_else(|| anyhow!("acquire test daemon lock"))?;
+        struct RetryingStop {
+            lock: Option<ctx_daemon_runtime::DaemonLock>,
+            calls: usize,
+        }
+        impl CooperativeStopPort for RetryingStop {
+            fn request_stop(&mut self) {
+                self.calls += 1;
+                if self.calls >= 2 {
+                    self.lock.take();
+                }
+            }
+        }
+        let mut stop = RetryingStop {
+            lock: Some(lock),
+            calls: 0,
+        };
+        assert!(wait_for_cooperative_stop(
+            temp.path(),
+            Instant::now() + StdDuration::from_secs(2),
+            StdDuration::from_millis(5),
+            &mut stop,
+        ));
+        assert_eq!(stop.calls, 2);
         Ok(())
     }
 }

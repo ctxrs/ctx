@@ -158,12 +158,32 @@ pub(super) fn wait_for_installation_daemon_quiescence_for(
     let (lock_path, registration_root) =
         ctx_upgrade_engine::installation_daemon_coordination_paths_for(executable)?;
     create_installation_daemon_coordination_parent(&lock_path)?;
+    wake_registered_installation_daemons(&registration_root);
     wait_for_installation_daemon_quiescence_at(
         &lock_path,
         &registration_root,
         attempt_id,
         DAEMON_INSTALLATION_QUIESCE_TIMEOUT,
     )
+}
+
+fn wake_registered_installation_daemons(registration_root: &Path) {
+    let Ok(roots) = registered_installation_daemon_roots_from(registration_root) else {
+        return;
+    };
+    for root in roots {
+        if daemon_lock_is_active(&root) {
+            let _ = ctx_daemon_service::daemon_source_refresh_request(
+                &root,
+                compact_json(json!({
+                    "schema_version": 1,
+                    "op": "lifecycle_wakeup",
+                })),
+                DAEMON_HEALTH_TIMEOUT,
+                DAEMON_HEALTH_RESPONSE_MAX_BYTES,
+            );
+        }
+    }
 }
 
 pub(super) fn wait_for_installation_daemon_quiescence_at(

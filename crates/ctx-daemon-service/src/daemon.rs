@@ -88,6 +88,7 @@ use telemetry::{
 pub(super) struct DaemonIteration {
     pub(super) did_work: bool,
     pub(super) failed: bool,
+    pub(super) cancelled_by_shutdown: bool,
     pub(super) core_refresh_succeeded: bool,
     pub(super) telemetry_state: DaemonCycleStateV1,
     pub(super) continue_immediately: bool,
@@ -99,6 +100,7 @@ impl DaemonIteration {
         Self {
             did_work,
             failed,
+            cancelled_by_shutdown: false,
             core_refresh_succeeded: false,
             telemetry_state,
             continue_immediately: false,
@@ -691,8 +693,9 @@ where
                 daemon_semantic_runtime_active(&runtime, query_service.as_ref()),
                 &config_reload.to_json(),
             )?;
-            failed = update_daemon_failure_state(failed, &iteration);
-            if wakeup.shutdown_requested() {
+            let shutdown_requested = wakeup.shutdown_requested();
+            failed = update_daemon_failure_state(failed, &iteration, shutdown_requested);
+            if shutdown_requested {
                 break;
             }
             if finite_worker {

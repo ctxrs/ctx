@@ -205,3 +205,31 @@ fn no_work_timeout_wakeups_are_bounded_while_foreground_queries_block_admission(
         "the safety deadline must still be serviced"
     );
 }
+
+#[test]
+fn shutdown_cancelled_core_refresh_is_marked_cancelled_by_shutdown() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_root = temp.path().join("data");
+    ctx_history_platform::platform_security::establish_private_data_root(&data_root).unwrap();
+    publish_empty_core_generation(&data_root);
+    let route = route_identity(0xb9);
+    let observations = BTreeMap::from([(route.clone(), Some("b9".repeat(32)))]);
+    let coordinator = CoreRefreshEngine::with_runtime_for_test(
+        Arc::new(move |_execution: SourceBackedRefreshExecution<'_>| {
+            anyhow::bail!("daemon shutdown requested")
+        }),
+        Arc::new(move |_, _| Ok(observations.clone())),
+        Arc::new(write_daemon_job_status),
+    );
+    coordinator.initialize_watch_route_authority(BTreeSet::from([route.clone()]));
+    coordinator.record_watch_routes([(route, EventWatermark::new(1, 1))], 0);
+    let mut runtime = DaemonRuntime::default();
+    runtime.config.daemon.mode = DaemonMode::SourceRefreshOnly;
+    let iteration = run_source_refresh_cycle(&data_root, &mut runtime, &coordinator);
+    assert!(iteration.failed);
+    assert!(
+        iteration.cancelled_by_shutdown,
+        "shutdown-cancelled Core refresh must be flagged so clean shutdown does not exit 1"
+    );
+    assert!(!iteration.core_refresh_succeeded);
+}
