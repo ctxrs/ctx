@@ -773,12 +773,10 @@ impl SqliteSourceReadSnapshot {
             .ok_or(SqliteSourceAccessError::SnapshotNotActive)?;
         match self.policy {
             SqliteSourceSnapshotPolicy::ExactRevision => family.revalidate(&self.native_evidence),
-            SqliteSourceSnapshotPolicy::PinnedReadOnlyWal => {
-                family.revalidate_database_identity_retained(&self.native_evidence)
-            }
-            SqliteSourceSnapshotPolicy::StablePrivateCopy
+            SqliteSourceSnapshotPolicy::PinnedReadOnlyWal
+            | SqliteSourceSnapshotPolicy::StablePrivateCopy
             | SqliteSourceSnapshotPolicy::SelectivePrivateCopy(_, _) => {
-                family.revalidate_database_identity(&self.native_evidence)
+                family.revalidate_database_identity_retained(&self.native_evidence)
             }
         }
     }

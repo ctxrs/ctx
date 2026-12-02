@@ -95,7 +95,7 @@ pub(super) fn acquire<E>(
         let operation = (|| {
             verify_connection_read_only(&source)?;
             configure_and_pin_snapshot(&source)?;
-            family.revalidate_database_identity(evidence)?;
+            family.revalidate_database_identity_retained(evidence)?;
             copy_tables(context, &source, limits, tables, bound, report)
         })();
         // Close the live transaction before any adapter query. A failed close
