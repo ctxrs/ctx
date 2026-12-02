@@ -959,6 +959,22 @@ fn active_source_family_contract_document_logical_snapshot_noop_and_parallel_rep
 }
 
 #[test]
+fn active_source_family_contract_non_replayable_replacement_streams_without_a_logical_spool() {
+    super::FORBID_NO_IO_DOCUMENT_SPOOL.with(|forbid| forbid.set(true));
+    let adapter = LifecycleAdapter::new(vec![leaf(9)]);
+    adapter.state.lock().unwrap().durable_replay = false;
+
+    let cold = run(&adapter, &[], 1);
+
+    adapter.touch(9, 2);
+    adapter.reset_work();
+    let refreshed = run(&adapter, &sources(&cold), 1);
+    super::FORBID_NO_IO_DOCUMENT_SPOOL.with(|forbid| forbid.set(false));
+    assert_eq!(refreshed.writer.records.len(), 1);
+    assert_eq!(sources(&refreshed).len(), 1);
+}
+
+#[test]
 fn active_source_family_contract_document_races_duplicates_and_terminal_inventory_mutation_fail_closed(
 ) {
     let adapter = LifecycleAdapter::new(vec![leaf(1)]);

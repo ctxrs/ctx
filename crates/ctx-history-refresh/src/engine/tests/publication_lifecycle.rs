@@ -688,6 +688,12 @@ fn missing_pin_retries_exact_route_and_reopens_without_stale_authority() {
         .persist_retry_status(&data_root, failed.job.clone())
         .expect("complete failed-root scheduler status handoff");
 
+    assert!(!coordinator
+        .enqueue_next_dirty_route(&data_root, ledger_now_ms())
+        .unwrap());
+    assert!(coordinator
+        .elapse_route_retry_backoff_for_test(&route)
+        .is_some());
     assert!(coordinator
         .enqueue_next_dirty_route(&data_root, ledger_now_ms())
         .unwrap());

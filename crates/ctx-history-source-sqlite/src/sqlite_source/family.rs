@@ -1,8 +1,15 @@
 use super::*;
 
 mod committed_view;
+mod connection_guard;
 mod native_file;
 
+pub(super) use connection_guard::{
+    capture_sqlite_evidence, clear_snapshot_authorizer, configure_and_pin_snapshot, sqlite_error,
+    verify_connection_read_only, verify_snapshot_active,
+};
+
+use native_file::read_at_exact;
 pub(super) use native_file::{
     validate_approved_parent_path, ExpectedObjectKind, NativeFileIdentity, NativeFileState,
 };
@@ -34,6 +41,19 @@ impl SqliteSourceFamily {
 
     pub(super) fn database_name(&self) -> &OsStr {
         &self.database.name
+    }
+
+    pub(super) fn database_uses_wal_journal(&self) -> SqliteSourceAccessResult<bool> {
+        let mut header = [0_u8; 2];
+        match read_at_exact(self.database.file(), 18, &mut header) {
+            Ok(()) => Ok(header == [2, 2]),
+            Err(source) if source.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(source) => Err(SqliteSourceAccessError::Io {
+                operation: "reading the SQLite database journal-mode header",
+                path: self.database.path.clone(),
+                source,
+            }),
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -233,6 +253,94 @@ impl SqliteSourceFamily {
             .revalidate_identity(&self.authority, &expected.database.identity)
     }
 
+    /// Revalidates a pinned connection without opening, cloning, or closing
+    /// any database-family member. POSIX SQLite locks are process-wide per
+    /// pathname, so every such temporary handle could release the pinned
+    /// reader's lock.
+    pub(super) fn revalidate_database_identity_retained(
+        &self,
+        expected: &SqliteFamilyEvidence,
+    ) -> SqliteSourceAccessResult<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _ =
+            self.revalidation_count
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    Some(count.saturating_add(1))
+                });
+        self.authority.revalidate()?;
+        if self.authority.identity != expected.parent_identity {
+            return Err(SqliteSourceAccessError::SourceChanged);
+        }
+        self.database
+            .revalidate_identity_retained(&expected.database.identity)?;
+        let named =
+            NativeFileState::read_named(&self.database.path, ExpectedObjectKind::RegularFile)
+                .map_err(map_revalidation_error)?;
+        if named.identity != expected.database.identity {
+            return Err(SqliteSourceAccessError::SourceChanged);
+        }
+        Ok(())
+    }
+
+    /// The revision fence used while a pinned connection is active. Every
+    /// observation is an fstat or positioned read on this family's retained
+    /// handles. Pathname reopens are deliberately deferred until after the
+    /// connection has released its SQLite locks.
+    pub(super) fn revalidate_revision_retained(
+        &self,
+        expected: &SqliteFamilyEvidence,
+    ) -> SqliteSourceAccessResult<()> {
+        self.authority.revalidate()?;
+        if self.authority.identity != expected.parent_identity {
+            return Err(SqliteSourceAccessError::SourceChanged);
+        }
+        self.database.revalidate_retained(&expected.database)?;
+        if self.database.bounded_revision_token()? != expected.database_token {
+            return Err(SqliteSourceAccessError::SourceChanged);
+        }
+        match (&self.wal, &expected.wal) {
+            (Some(wal), Some(expected_state)) => {
+                wal.revalidate_retained(expected_state)?;
+                revalidate_named_member_identity(&self.wal_path, &expected_state.identity)?;
+                if wal.bounded_revision_token()?
+                    != expected
+                        .wal_token
+                        .ok_or(SqliteSourceAccessError::SourceChanged)?
+                {
+                    return Err(SqliteSourceAccessError::SourceChanged);
+                }
+            }
+            (None, None) => {}
+            _ => return Err(SqliteSourceAccessError::SourceChanged),
+        }
+        match (&self.shared_memory, &expected.shared_memory) {
+            (Some(shared_memory), Some(expected_state)) => {
+                shared_memory.revalidate_retained(expected_state)?;
+                revalidate_named_member_identity(
+                    &self.shared_memory_path,
+                    &expected_state.identity,
+                )?;
+                if expected.shared_memory_token.is_some()
+                    && shared_memory.content_digest()? != expected.shared_memory_token.unwrap()
+                {
+                    return Err(SqliteSourceAccessError::SourceChanged);
+                }
+            }
+            (None, None) => {}
+            _ => return Err(SqliteSourceAccessError::SourceChanged),
+        }
+        if std::fs::symlink_metadata(&self.journal_path).is_ok() {
+            return Err(SqliteSourceAccessError::SourceChanged);
+        }
+        if expected.has_wal()
+            && (expected.committed_wal_view.is_none()
+                || self.committed_wal_view()? != expected.committed_wal_view)
+        {
+            return Err(SqliteSourceAccessError::SourceChanged);
+        }
+        Ok(())
+    }
+
     pub(super) fn revalidate(
         &self,
         expected: &SqliteFamilyEvidence,
@@ -334,6 +442,19 @@ impl SqliteSourceFamily {
     }
 }
 
+fn revalidate_named_member_identity(
+    path: &Path,
+    expected: &NativeFileIdentity,
+) -> SqliteSourceAccessResult<()> {
+    let named = NativeFileState::read_named(path, ExpectedObjectKind::RegularFile)
+        .map_err(map_revalidation_error)?;
+    if named.identity == *expected {
+        Ok(())
+    } else {
+        Err(SqliteSourceAccessError::SourceChanged)
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct SqliteFamilyMember {
     opened: OpenedProviderSourceFile,
@@ -432,49 +553,55 @@ impl SqliteFamilyMember {
         }
     }
 
+    fn revalidate_retained(&self, expected: &NativeFileState) -> SqliteSourceAccessResult<()> {
+        if self.capture_state().map_err(map_revalidation_error)? == *expected {
+            Ok(())
+        } else {
+            Err(SqliteSourceAccessError::SourceChanged)
+        }
+    }
+
+    fn revalidate_identity_retained(
+        &self,
+        expected: &NativeFileIdentity,
+    ) -> SqliteSourceAccessResult<()> {
+        if self
+            .capture_state()
+            .map_err(map_revalidation_error)?
+            .identity
+            == *expected
+        {
+            Ok(())
+        } else {
+            Err(SqliteSourceAccessError::SourceChanged)
+        }
+    }
+
     fn bounded_revision_token(&self) -> SqliteSourceAccessResult<[u8; 32]> {
         let state = self.capture_state()?;
-        let mut file =
-            self.opened
-                .file()
-                .try_clone()
-                .map_err(|source| SqliteSourceAccessError::Io {
-                    operation: "retaining a SQLite source component for bounded revision evidence",
-                    path: self.path.clone(),
-                    source,
-                })?;
-        file.seek(SeekFrom::Start(0))
-            .map_err(|source| SqliteSourceAccessError::Io {
-                operation: "seeking a SQLite source component for bounded revision evidence",
-                path: self.path.clone(),
-                source,
-            })?;
         let prefix_len = usize::try_from(state.length.min(SQLITE_REVISION_TOKEN_BYTES as u64))
             .map_err(|_| SqliteSourceAccessError::SourceChanged)?;
         let mut prefix = vec![0_u8; prefix_len];
-        file.read_exact(&mut prefix)
-            .map_err(|source| SqliteSourceAccessError::Io {
+        read_at_exact(self.opened.file(), 0, &mut prefix).map_err(|source| {
+            SqliteSourceAccessError::Io {
                 operation: "reading a SQLite source component prefix for bounded revision evidence",
                 path: self.path.clone(),
                 source,
-            })?;
+            }
+        })?;
         let suffix_len = prefix_len;
         let mut suffix = vec![0_u8; suffix_len];
         if suffix_len > 0 {
-            file.seek(SeekFrom::Start(state.length - suffix_len as u64))
-                .map_err(|source| SqliteSourceAccessError::Io {
-                    operation:
-                        "seeking a SQLite source component suffix for bounded revision evidence",
-                    path: self.path.clone(),
-                    source,
-                })?;
-            file.read_exact(&mut suffix)
-                .map_err(|source| SqliteSourceAccessError::Io {
-                    operation:
-                        "reading a SQLite source component suffix for bounded revision evidence",
-                    path: self.path.clone(),
-                    source,
-                })?;
+            read_at_exact(
+                self.opened.file(),
+                state.length - suffix_len as u64,
+                &mut suffix,
+            )
+            .map_err(|source| SqliteSourceAccessError::Io {
+                operation: "reading a SQLite source component suffix for bounded revision evidence",
+                path: self.path.clone(),
+                source,
+            })?;
         }
         let mut digest = Sha256::new();
         digest.update(state.length.to_le_bytes());
@@ -486,36 +613,24 @@ impl SqliteFamilyMember {
     fn content_digest(&self) -> SqliteSourceAccessResult<[u8; 32]> {
         let state = self.capture_state()?;
         enforce_member_length_bound(&self.path, state.length, SQLITE_SHM_MAX_BYTES)?;
-        let mut file =
-            self.opened
-                .file()
-                .try_clone()
-                .map_err(|source| SqliteSourceAccessError::Io {
-                    operation: "retaining SQLite SHM for bounded content evidence",
-                    path: self.path.clone(),
-                    source,
-                })?;
-        file.seek(SeekFrom::Start(0))
-            .map_err(|source| SqliteSourceAccessError::Io {
-                operation: "seeking SQLite SHM for bounded content evidence",
-                path: self.path.clone(),
-                source,
-            })?;
         let mut remaining = state.length;
+        let mut offset = 0_u64;
         let mut buffer = vec![0_u8; SQLITE_COPY_BUFFER_BYTES];
         let mut digest = Sha256::new();
         digest.update(state.length.to_le_bytes());
         while remaining > 0 {
             let requested = usize::try_from(remaining.min(buffer.len() as u64))
                 .map_err(|_| SqliteSourceAccessError::SourceChanged)?;
-            file.read_exact(&mut buffer[..requested])
-                .map_err(|source| SqliteSourceAccessError::Io {
+            read_at_exact(self.opened.file(), offset, &mut buffer[..requested]).map_err(
+                |source| SqliteSourceAccessError::Io {
                     operation: "reading SQLite SHM for bounded content evidence",
                     path: self.path.clone(),
                     source,
-                })?;
+                },
+            )?;
             digest.update(&buffer[..requested]);
             remaining -= requested as u64;
+            offset += requested as u64;
         }
         Ok(digest.finalize().into())
     }
@@ -822,145 +937,4 @@ pub(super) fn map_revalidation_error(error: SqliteSourceAccessError) -> SqliteSo
         error if error.is_systemic_resource_failure() => error,
         _ => SqliteSourceAccessError::SourceChanged,
     }
-}
-
-pub(super) fn configure_and_pin_snapshot(connection: &Connection) -> SqliteSourceAccessResult<()> {
-    connection
-        .set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
-        .map_err(|source| sqlite_error("disabling trusted provider schemas", source))?;
-    connection
-        .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)
-        .map_err(|source| sqlite_error("disabling provider triggers", source))?;
-    connection
-        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-        .map_err(|source| sqlite_error("disabling provider WAL checkpoint-on-close", source))?;
-    connection
-        .pragma_update(None, "query_only", true)
-        .map_err(|source| sqlite_error("enabling provider query-only mode", source))?;
-    // SQLite has no connection-local filesystem temp-directory authority.
-    // Shared snapshots therefore permit only memory temp state for their
-    // bounded/indexed queries. The one unindexed OpenCode corpus ordering path
-    // uses its own size-capped ordinary database under the ctx data root.
-    connection
-        .pragma_update(None, "temp_store", "MEMORY")
-        .map_err(|source| sqlite_error("disabling provider SQLite temporary files", source))?;
-    connection
-        .pragma_update(None, "mmap_size", 0_i64)
-        .map_err(|source| sqlite_error("disabling provider database mmap", source))?;
-    let query_only: i64 = connection
-        .pragma_query_value(None, "query_only", |row| row.get(0))
-        .map_err(|source| sqlite_error("verifying provider query-only mode", source))?;
-    if query_only != 1 {
-        return Err(SqliteSourceAccessError::ConnectionNotQueryOnly);
-    }
-    let temp_store: i64 = connection
-        .pragma_query_value(None, "temp_store", |row| row.get(0))
-        .map_err(|source| sqlite_error("verifying provider temporary storage", source))?;
-    if temp_store != 2 {
-        return Err(SqliteSourceAccessError::SnapshotUnavailable {
-            reason: "provider SQLite temporary storage is not memory-only".to_owned(),
-        });
-    }
-    connection
-        .execute_batch("BEGIN DEFERRED")
-        .map_err(|source| sqlite_error("starting the provider read snapshot", source))?;
-    connection
-        .query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .map(|_| ())
-        .map_err(|source| sqlite_error("pinning the provider read snapshot", source))?;
-    install_snapshot_authorizer(connection)
-}
-
-pub(super) fn capture_sqlite_evidence(
-    connection: &Connection,
-) -> SqliteSourceAccessResult<SqliteSnapshotEvidence> {
-    Ok(SqliteSnapshotEvidence {
-        schema: SqliteSchemaEvidence {
-            schema_version: pragma_i64(connection, "schema_version")?,
-            user_version: pragma_i64(connection, "user_version")?,
-            application_id: pragma_i64(connection, "application_id")?,
-        },
-        source: SqliteConnectionEvidence {
-            data_version: pragma_i64(connection, "data_version")?,
-            page_count: pragma_i64(connection, "page_count")?,
-            freelist_count: pragma_i64(connection, "freelist_count")?,
-        },
-    })
-}
-
-fn pragma_i64(connection: &Connection, name: &'static str) -> SqliteSourceAccessResult<i64> {
-    connection
-        .pragma_query_value(None, name, |row| row.get(0))
-        .map_err(|source| sqlite_error("capturing provider SQLite evidence", source))
-}
-
-unsafe extern "C" fn deny_snapshot_transaction_control(
-    _context: *mut c_void,
-    action: i32,
-    _argument_one: *const c_char,
-    _argument_two: *const c_char,
-    _database: *const c_char,
-    _trigger: *const c_char,
-) -> i32 {
-    if matches!(action, ffi::SQLITE_TRANSACTION | ffi::SQLITE_SAVEPOINT) {
-        ffi::SQLITE_DENY
-    } else {
-        ffi::SQLITE_OK
-    }
-}
-
-fn install_snapshot_authorizer(connection: &Connection) -> SqliteSourceAccessResult<()> {
-    let code = unsafe {
-        ffi::sqlite3_set_authorizer(
-            connection.handle(),
-            Some(deny_snapshot_transaction_control),
-            ptr::null_mut(),
-        )
-    };
-    if code == ffi::SQLITE_OK {
-        Ok(())
-    } else {
-        Err(SqliteSourceAccessError::SqliteControl {
-            operation: "installing the provider snapshot transaction guard",
-            code,
-        })
-    }
-}
-
-pub(super) fn clear_snapshot_authorizer(connection: &Connection) -> SqliteSourceAccessResult<()> {
-    let code = unsafe { ffi::sqlite3_set_authorizer(connection.handle(), None, ptr::null_mut()) };
-    if code == ffi::SQLITE_OK {
-        Ok(())
-    } else {
-        Err(SqliteSourceAccessError::SqliteControl {
-            operation: "clearing the provider snapshot transaction guard",
-            code,
-        })
-    }
-}
-
-pub(super) fn verify_snapshot_active(connection: &Connection) -> SqliteSourceAccessResult<()> {
-    if unsafe { ffi::sqlite3_get_autocommit(connection.handle()) } == 0 {
-        Ok(())
-    } else {
-        Err(SqliteSourceAccessError::SnapshotNotActive)
-    }
-}
-
-pub(super) fn verify_connection_read_only(connection: &Connection) -> SqliteSourceAccessResult<()> {
-    let readonly = unsafe { ffi::sqlite3_db_readonly(connection.handle(), c"main".as_ptr()) };
-    if readonly == 1 {
-        Ok(())
-    } else {
-        Err(SqliteSourceAccessError::ConnectionNotReadOnly)
-    }
-}
-
-pub(super) fn sqlite_error(
-    operation: &'static str,
-    source: rusqlite::Error,
-) -> SqliteSourceAccessError {
-    SqliteSourceAccessError::Sqlite { operation, source }
 }

@@ -475,7 +475,7 @@ fn open_root_authorized_snapshot_with_hook_and_progress(
     } else {
         retained
             .sqlite_authority
-            .open_stable_snapshot_with_progress(&retained.database_leaf, |progress| {
+            .open_exhaustive_snapshot_with_progress(&retained.database_leaf, |progress| {
                 report_progress(sqlite_source_progress(progress))
             })
     }
