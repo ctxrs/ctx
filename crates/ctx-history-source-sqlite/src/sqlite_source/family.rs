@@ -254,9 +254,10 @@ impl SqliteSourceFamily {
     }
 
     /// Revalidates a pinned connection without opening, cloning, or closing
-    /// any database-family member. POSIX SQLite locks are process-wide per
-    /// pathname, so every such temporary handle could release the pinned
-    /// reader's lock.
+    /// any database-family member on Unix. POSIX SQLite locks are process-wide
+    /// per pathname, so every such temporary handle could release the pinned
+    /// reader's lock. On non-Unix platforms, file locks are per-handle, so
+    /// reopening through the retained directory authority is safe.
     pub(super) fn revalidate_database_identity_retained(
         &self,
         expected: &SqliteFamilyEvidence,
@@ -273,19 +274,20 @@ impl SqliteSourceFamily {
         }
         self.database
             .revalidate_identity_retained(&expected.database.identity)?;
-        let named =
-            NativeFileState::read_named(&self.database.path, ExpectedObjectKind::RegularFile)
-                .map_err(map_revalidation_error)?;
-        if named.identity != expected.database.identity {
-            return Err(SqliteSourceAccessError::SourceChanged);
-        }
+        revalidate_named_member_identity(
+            &self.authority,
+            &self.database.name,
+            &self.database.path,
+            &expected.database.identity,
+        )?;
         Ok(())
     }
 
-    /// The revision fence used while a pinned connection is active. Every
-    /// observation is an fstat or positioned read on this family's retained
-    /// handles. Pathname reopens are deliberately deferred until after the
-    /// connection has released its SQLite locks.
+    /// The revision fence used while a pinned connection is active. On Unix,
+    /// every observation is an fstat/lstat or positioned read so pathname
+    /// reopens never release POSIX process-wide locks. On non-Unix platforms,
+    /// locks are per-handle, so named identity revalidation opens through the
+    /// retained directory authority.
     pub(super) fn revalidate_revision_retained(
         &self,
         expected: &SqliteFamilyEvidence,
@@ -295,14 +297,24 @@ impl SqliteSourceFamily {
             return Err(SqliteSourceAccessError::SourceChanged);
         }
         self.database.revalidate_retained(&expected.database)?;
-        revalidate_named_member_identity(&self.database.path, &expected.database.identity)?;
+        revalidate_named_member_identity(
+            &self.authority,
+            &self.database.name,
+            &self.database.path,
+            &expected.database.identity,
+        )?;
         if self.database.bounded_revision_token()? != expected.database_token {
             return Err(SqliteSourceAccessError::SourceChanged);
         }
         match (&self.wal, &expected.wal) {
             (Some(wal), Some(expected_state)) => {
                 wal.revalidate_retained(expected_state)?;
-                revalidate_named_member_identity(&self.wal_path, &expected_state.identity)?;
+                revalidate_named_member_identity(
+                    &self.authority,
+                    &self.wal_name,
+                    &self.wal_path,
+                    &expected_state.identity,
+                )?;
                 if wal.bounded_revision_token()?
                     != expected
                         .wal_token
@@ -318,6 +330,8 @@ impl SqliteSourceFamily {
             (Some(shared_memory), Some(expected_state)) => {
                 shared_memory.revalidate_retained(expected_state)?;
                 revalidate_named_member_identity(
+                    &self.authority,
+                    &self.shared_memory_name,
                     &self.shared_memory_path,
                     &expected_state.identity,
                 )?;
@@ -442,11 +456,23 @@ impl SqliteSourceFamily {
 }
 
 fn revalidate_named_member_identity(
+    authority: &SqliteSourceDirectoryAuthority,
+    name: &OsStr,
     path: &Path,
     expected: &NativeFileIdentity,
 ) -> SqliteSourceAccessResult<()> {
-    let named = NativeFileState::read_named(path, ExpectedObjectKind::RegularFile)
-        .map_err(map_revalidation_error)?;
+    #[cfg(unix)]
+    let named = {
+        let _ = (authority, name);
+        NativeFileState::read_named(path, ExpectedObjectKind::RegularFile)
+            .map_err(map_revalidation_error)?
+    };
+    #[cfg(not(unix))]
+    let named = {
+        let member = SqliteFamilyMember::open(authority, name.to_os_string(), path.to_path_buf())
+            .map_err(map_revalidation_error)?;
+        member.capture_state().map_err(map_revalidation_error)?
+    };
     if named.identity == *expected {
         Ok(())
     } else {

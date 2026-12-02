@@ -358,16 +358,17 @@ fn zero_byte_database_with_wal_never_unlinks_or_modifies_provider_wal() {
         url::form_urlencoded::byte_serialize(database.as_os_str().as_encoded_bytes())
             .collect::<String>();
     let uri = format!("file:{encoded_path}?mode=ro&readonly_shm=1&vfs=ctx-unix-ro");
-    if let Ok(conn) = Connection::open_with_flags(
+    let conn = Connection::open_with_flags(
         &uri,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
             | rusqlite::OpenFlags::SQLITE_OPEN_URI
             | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
             | rusqlite::OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
             | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    ) {
-        let _ = conn.execute_batch("BEGIN DEFERRED; SELECT name FROM sqlite_master;");
-    }
+    )
+    .expect("ctx-unix-ro VFS should open the 0-byte database handle");
+    conn.execute_batch("BEGIN DEFERRED; SELECT name FROM sqlite_master;")
+        .expect_err("0-byte database with -wal must fail query when xDelete refuses unlinking");
     assert!(
         wal.exists(),
         "ctx-unix-ro VFS must never unlink provider -wal"
