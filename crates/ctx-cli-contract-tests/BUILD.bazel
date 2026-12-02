@@ -25,6 +25,7 @@ filegroup(
         "tests/contracts/support/history_plugins.rs",
         "tests/contracts/support/runner.rs",
         "//crates/ctx-agent-application:tests/contracts/support/mcp.rs",
+        "//crates/ctx-daemon-cli:tests/contracts/support/tempdir_cleanup.rs",
     ],
 )
 

@@ -362,7 +362,7 @@ fn probe_pid_advisory_guard(path: &Path) -> Option<(fs::File, bool)> {
     Some((guard, held))
 }
 
-fn pid_lock_error_is_contended(error: &std::io::Error) -> bool {
+pub fn pid_lock_error_is_contended(error: &std::io::Error) -> bool {
     pid_lock_error_is_contended_on(error, cfg!(windows))
 }
 

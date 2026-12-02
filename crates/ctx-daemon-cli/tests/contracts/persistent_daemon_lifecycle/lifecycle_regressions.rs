@@ -570,6 +570,12 @@ fn active_daemon_work_exits_within_the_process_signal_deadline() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("forced exit after shutdown signal exceeded"),
+            "deadline-forced {signal:?} shutdown must print why it exited 1:\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
 
         assert_eq!(snapshot_file(&pointer_path), retained_pointer);
         assert_eq!(snapshot_file(&meta_path), retained_meta);

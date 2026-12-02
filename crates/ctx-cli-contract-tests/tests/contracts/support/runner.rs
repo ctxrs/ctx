@@ -14,21 +14,10 @@ pub(super) const PERSISTENT_DAEMON_TEST_ROOT_MARKER: &str = ".ctx-test-owned-dae
 const BOUND_CTX_BINARY_TEST_ROOT_MARKER: &str = ".ctx-test-bound-binary";
 const READY_CTX_BINARY_TEST_ROOT_MARKER: &str = ".ctx-test-copy-ready";
 
-pub(crate) fn tempdir() -> TempDir {
-    let temp_root = fs::canonicalize(std::env::temp_dir())
-        .expect("system temporary directory should be canonicalizable");
-    let temp = Builder::new()
-        .prefix("ctx-search-mvp-")
-        .tempdir_in(temp_root)
-        .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
+#[path = "../../../../ctx-daemon-cli/tests/contracts/support/tempdir_cleanup.rs"]
+pub(crate) mod tempdir_cleanup;
 
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    temp
-}
+pub(crate) use tempdir_cleanup::tempdir;
 
 /// Bind this root's future `ctx(temp)` commands to one copied executable.
 ///
@@ -56,7 +45,7 @@ pub(crate) fn ctx(temp: &TempDir) -> Command {
     let binary = if copied {
         copied_ctx_binary(temp)
     } else {
-        ctx_binary()
+        ctx_binary(temp)
     };
     ctx_from_binary(temp, &binary)
 }
@@ -65,12 +54,9 @@ pub(crate) fn data_root(temp: &TempDir) -> PathBuf {
     temp.path().join("ctx-data")
 }
 
-fn ctx_binary() -> PathBuf {
+fn ctx_binary(_temp: &TempDir) -> PathBuf {
     #[cfg(not(ctx_cli_bazel_test))]
-    if std::env::var_os("CARGO_BIN_EXE_ctx").is_none() {
-        eprintln!("skipping Bazel-owned CLI contract: CARGO_BIN_EXE_ctx is unset");
-        std::process::exit(0);
-    }
+    tempdir_cleanup::skip_if_missing_ctx_binary(_temp.path());
     let program = PathBuf::from(Command::cargo_bin("ctx").unwrap().get_program());
     std::env::current_dir().unwrap().join(program)
 }
@@ -229,7 +215,7 @@ pub(crate) fn apply_hermetic_env(command: &mut Command, temp: &TempDir) {
 pub(crate) fn copied_ctx_binary(temp: &TempDir) -> PathBuf {
     let target = test_binary_copy_path(temp);
     if !target.exists() {
-        let source = ctx_binary();
+        let source = ctx_binary(temp);
         copied_binary(temp, &source);
     }
     ensure_copied_ctx_binary_is_executable(temp, &target);

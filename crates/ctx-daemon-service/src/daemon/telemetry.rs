@@ -20,7 +20,7 @@ const DAEMON_SAFETY_RECONCILE_MIN_INTERVAL: StdDuration = StdDuration::from_secs
 const DAEMON_SAFETY_RECONCILE_JITTER_WINDOW: StdDuration = StdDuration::from_secs(5 * 60);
 
 #[derive(Debug)]
-pub(super) struct DaemonTelemetry {
+pub(crate) struct DaemonTelemetry {
     run: DaemonRunFactsV1,
     started: Instant,
     next_liveness: Instant,
@@ -34,7 +34,7 @@ pub(super) struct DaemonTelemetry {
 }
 
 impl DaemonTelemetry {
-    pub(super) fn new(run: DaemonRunFactsV1, started: Instant, jitter_seed: u64) -> Self {
+    pub(crate) fn new(run: DaemonRunFactsV1, started: Instant, jitter_seed: u64) -> Self {
         Self {
             run,
             started,
@@ -71,7 +71,7 @@ impl DaemonTelemetry {
         events
     }
 
-    pub(super) fn observe_cycle(
+    pub(crate) fn observe_cycle(
         &mut self,
         iteration: &mut DaemonIteration,
         duration: StdDuration,
