@@ -440,3 +440,89 @@ fn advisory_phase_and_semantic_status_codes_match_published_vocabulary() {
     assert!(empty["blame"]["writer_observed"].is_null());
     assert_eq!(empty["semantic"], report["semantic"]);
 }
+
+#[test]
+fn diagnostic_semantic_wait_requires_active_runtime_current_daemon_matching_generation_and_no_explicit_reason(
+) {
+    let base = || {
+        let mut source = observation();
+        source["daemon"] = json!({
+            "state": "running",
+            "heartbeat_age_ms": 20,
+            "started_at_ms": 1_000,
+            "semantic_runtime_active": true,
+        });
+        source["refresh"] = json!({
+            "request_state": "admission_pending",
+            "published_generation": "gen-1",
+            "trigger": "search",
+            "trigger_provenance": "manual",
+        });
+        source["semantic"] = json!({
+            "status": "budget_exhausted",
+            "source_work_remaining": true,
+            "core_generation_id": "gen-1",
+            "last_run_at_ms": 1_200,
+            "sources_completed": 3,
+            "sources_total": 10,
+        });
+        source
+    };
+
+    // Valid active semantic catch-up on current daemon and matching generation.
+    let valid = StatusDiagnosticReport::from_observation(1, &base());
+    assert_eq!(
+        valid.to_json()["refresh"]["reason"],
+        "waiting_for_semantic_catch_up"
+    );
+    assert_eq!(
+        valid.refresh.work_description(),
+        "waiting for semantic catch-up (3 / 10 sources, 30%); search request"
+    );
+
+    // Semantic disabled / runtime inactive must NOT claim waiting_for_semantic_catch_up.
+    let mut disabled = base();
+    disabled["daemon"]["semantic_runtime_active"] = json!(false);
+    assert_eq!(
+        StatusDiagnosticReport::from_observation(1, &disabled).to_json()["refresh"]["reason"],
+        "unknown"
+    );
+
+    // Stale semantic receipt from a prior daemon run must NOT override reason.
+    let mut stale_daemon = base();
+    stale_daemon["semantic"]["last_run_at_ms"] = json!(500);
+    assert_eq!(
+        StatusDiagnosticReport::from_observation(1, &stale_daemon).to_json()["refresh"]["reason"],
+        "unknown"
+    );
+
+    // Mismatched generation must NOT override reason.
+    let mut wrong_gen = base();
+    wrong_gen["semantic"]["core_generation_id"] = json!("gen-old");
+    assert_eq!(
+        StatusDiagnosticReport::from_observation(1, &wrong_gen).to_json()["refresh"]["reason"],
+        "unknown"
+    );
+
+    // Explicit refresh reasons (retry_backoff, daemon_deadline) must be preserved.
+    for explicit in ["retry_backoff", "daemon_deadline"] {
+        let mut with_reason = base();
+        with_reason["refresh"]["reason"] = json!(explicit);
+        assert_eq!(
+            StatusDiagnosticReport::from_observation(1, &with_reason).to_json()["refresh"]
+                ["reason"],
+            explicit
+        );
+    }
+
+    // Completed count > total clamps cleanly when formatted.
+    let mut clamped = base();
+    clamped["semantic"]["sources_completed"] = json!(15);
+    clamped["semantic"]["sources_total"] = json!(10);
+    assert_eq!(
+        StatusDiagnosticReport::from_observation(1, &clamped)
+            .refresh
+            .work_description(),
+        "waiting for semantic catch-up (10 / 10 sources, 100%); search request"
+    );
+}

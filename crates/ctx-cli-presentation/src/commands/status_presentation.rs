@@ -187,7 +187,10 @@ pub fn render_status_human(
     history_values.extend(history_health_fields(coverage));
     if report["daemon"]["running"].as_bool() == Some(true) {
         let job = &report["daemon"]["jobs"]["core_refresh"];
-        let activity = super::status_diagnostics::RefreshActivity::from_job(job);
+        let mut activity = super::status_diagnostics::RefreshActivity::from_job(job);
+        if report["refresh"]["reason"].as_str() == Some("waiting_for_semantic_catch_up") {
+            activity = activity.with_semantic_catch_up_wait(semantic_catch_up_sources(report));
+        }
         if activity.active() {
             // Restart recovery can leave the previous daemon's active job on
             // disk while the new daemon is already reported as running.
@@ -460,6 +463,24 @@ fn format_remaining_duration(millis: u64) -> String {
     } else {
         format!("~{seconds}s")
     }
+}
+
+fn semantic_catch_up_sources(report: &Value) -> Option<(u64, u64)> {
+    let catch_up = report.pointer("/semantic/catch_up")?;
+    let active_generation = report
+        .pointer("/lexical/generation_id")
+        .and_then(Value::as_str);
+    if active_generation.is_some()
+        && catch_up.get("core_generation_id").and_then(Value::as_str) != active_generation
+    {
+        return None;
+    }
+    let done = catch_up.get("sources_completed").and_then(Value::as_u64)?;
+    let total = catch_up
+        .get("sources_total")
+        .and_then(Value::as_u64)
+        .filter(|total| *total > 0)?;
+    Some((done, total))
 }
 
 fn refresh_resource_detail(report: &Value) -> Option<&str> {

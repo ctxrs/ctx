@@ -167,6 +167,7 @@ impl FlatSegmentStore {
             set_source_snapshot(&mut manifest, &source, generation);
         }
         let selected = publish_manifest(&self.root, manifest)?;
+        self.update_source_generation_selected(&selected)?;
         self.clear_pinned()?;
         self.record_compaction_work(active_chunks, events.len())?;
         let _ = cleanup_obsolete_locked(&self.root, &selected);
@@ -177,6 +178,19 @@ impl FlatSegmentStore {
             replaced_events: events.len(),
             deleted_events: 0,
         })
+    }
+
+    pub(super) fn update_source_generation_selected(
+        &self,
+        selected: &SelectedManifest,
+    ) -> FlatResult<()> {
+        let mut generation = self.source_generation.lock().map_err(|_| {
+            FlatStoreError::Corrupt("flat source generation lock is poisoned".to_owned())
+        })?;
+        if let Some(generation) = generation.as_mut() {
+            generation.selected = Some(selected.clone());
+        }
+        Ok(())
     }
 
     pub(super) fn record_compaction_work(&self, vectors: u64, events: usize) -> FlatResult<()> {

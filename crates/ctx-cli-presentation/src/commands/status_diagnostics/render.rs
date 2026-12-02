@@ -75,6 +75,7 @@ pub fn render_status_diagnostics(
                     "automatic refresh retries paused for some sources"
                 }
                 RefreshReason::Confirming => "retrying to confirm a refresh failure",
+                RefreshReason::WaitingForSemanticCatchUp => "waiting for semantic catch-up",
                 RefreshReason::Unknown => "unknown",
             }
             .to_owned(),

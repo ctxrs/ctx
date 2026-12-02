@@ -341,6 +341,9 @@ fn humanize_doctor_finding(finding: &str) -> HumanDoctorFinding {
         | "model_integrity_failed"
         | "daemon_semantic_job_failed" => "The last semantic background operation failed.",
         "heartbeat_stale" => "The process is still running, but its heartbeat has not advanced. Work may be stalled; this does not prove the process is dead.",
+        "waiting_for_semantic_catch_up" => {
+            "A pending history refresh is waiting for the current semantic catch-up turn to finish."
+        }
         "catalog_publication_pending" => "Required local data is still being prepared.",
         "daemon_unavailable" => "The background history refresh service is not available.",
         "source_refresh_failed" | "core_refresh_failed" | "lexical_generation_unavailable" => {
