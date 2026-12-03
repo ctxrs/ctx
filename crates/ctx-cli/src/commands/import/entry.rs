@@ -25,11 +25,11 @@ pub(crate) fn run_import(
     ui: &mut Ui,
 ) -> Result<()> {
     let json = args.format.is_json();
-    let request = import_request(&args);
+    let request = args.request();
     if ctx_history_archive::is_archive_root(&data_root)? {
         let report = complete_restored_import(&data_root, &args, &request, ui)?;
         insert_import_report_analytics(telemetry, &report);
-        return write_import_report(&report, json, ui);
+        return ctx_history_cli::write_import_report(&report, json, ui);
     }
     provider_refreshes.start_timing();
     let mut host = CliImportHost::new(
@@ -93,7 +93,7 @@ pub(crate) fn run_import(
         ProviderRefreshTrigger::Import,
     );
     insert_import_report_analytics(telemetry, &report);
-    write_import_report(&report, json, ui)
+    ctx_history_cli::write_import_report(&report, json, ui)
 }
 
 fn complete_restored_import(
@@ -131,19 +131,6 @@ fn complete_restored_import(
         provider_refresh: None,
         core_publication: None,
     })
-}
-
-fn write_import_report(report: &IngestReport, json: bool, ui: &mut Ui) -> Result<()> {
-    if json {
-        crate::output::print_json(ctx_history_cli::import_report_json(report))?;
-    } else {
-        let document = ctx_history_cli::render_import_report_human(ui.stdout_context(), report);
-        ui.write_stdout(&document)?;
-    }
-    if let Some(error) = ctx_history_cli::import_completion_error(report) {
-        return Err(error);
-    }
-    Ok(())
 }
 
 fn record_terminal_import_failure(
@@ -208,41 +195,6 @@ pub(crate) fn insert_import_error_analytics(
         "io" => AnalyticsImportFailureType::Io,
         _ => AnalyticsImportFailureType::Other,
     });
-}
-
-fn import_request(args: &ImportArgs) -> ctx_history_cli::ImportRequest {
-    ctx_history_cli::ImportRequest {
-        provider: args
-            .provider
-            .map(|provider| provider.capture_provider().into()),
-        path: args.path.clone(),
-        relocate_from: args.relocate_from.clone(),
-        history_source: args.history_source.clone(),
-        history_source_manifests: args.history_source_manifest.clone(),
-        reset_cursor: args.reset_cursor,
-        input_format: args
-            .input_format
-            .map(crate::provider_args::ImportFormatArg::into_import_format),
-        all: args.all,
-        resume: args.resume,
-        reconciliation_demand: if args.incremental {
-            ctx_history_refresh::SourceBackedReconciliationDemand::Incremental
-        } else {
-            ctx_history_refresh::SourceBackedReconciliationDemand::Exhaustive
-        },
-        no_daemon: args.no_daemon,
-        format: if args.format.is_json() {
-            ctx_history_cli::OutputFormat::Json
-        } else {
-            ctx_history_cli::OutputFormat::Text
-        },
-        progress: match args.progress {
-            crate::progress::ProgressArg::Auto => ctx_history_cli::ProgressMode::Auto,
-            crate::progress::ProgressArg::Plain => ctx_history_cli::ProgressMode::Plain,
-            crate::progress::ProgressArg::Json => ctx_history_cli::ProgressMode::Json,
-            crate::progress::ProgressArg::None => ctx_history_cli::ProgressMode::None,
-        },
-    }
 }
 
 fn record_application_facts(
@@ -336,7 +288,7 @@ mod tests {
                 else {
                     panic!("import args")
                 };
-                let exhaustive = import_request(&args);
+                let exhaustive = args.request();
                 assert_eq!(
                     exhaustive.reconciliation_demand,
                     SourceBackedReconciliationDemand::Exhaustive
@@ -349,7 +301,7 @@ mod tests {
                 else {
                     panic!("import args")
                 };
-                let mut incremental = import_request(&args);
+                let mut incremental = args.request();
                 assert_eq!(
                     incremental.reconciliation_demand,
                     SourceBackedReconciliationDemand::Incremental
