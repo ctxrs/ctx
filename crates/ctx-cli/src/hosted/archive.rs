@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 use ctx_cli_presentation::commands::archive_atif::{self, ArchiveAtifArgs};
 pub(super) use ctx_cli_presentation::commands::archive_export::digest;
 use ctx_cli_presentation::commands::archive_export::{self, ExportArgs};
+use ctx_cli_presentation::commands::archive_restore::{self, RestoreArgs};
 
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
-use ctx_history_archive::{ImportBinding, RestoreOptions};
+use ctx_history_archive::RestoreInput;
 use serde_json::json;
 
 use crate::{output::JsonOutputFormat, ui::Ui};
@@ -26,7 +27,7 @@ impl ArchiveArgs {
         use ctx_client_observability::analytics::HostedOperationV1 as Op;
         match self.command {
             ArchiveCommand::Export(_) => Some(Op::ArchiveExport),
-            ArchiveCommand::Restore { .. } => Some(Op::ArchiveRestore),
+            ArchiveCommand::Restore(_) => Some(Op::ArchiveRestore),
             ArchiveCommand::Atif(_)
             | ArchiveCommand::Verify { .. }
             | ArchiveCommand::Prune { .. } => None,
@@ -58,12 +59,7 @@ enum ArchiveCommand {
         apply: bool,
     },
     /// Restore retained history into a new or archive-owned local data root.
-    Restore {
-        archive: PathBuf,
-        /// JSON object mapping member paths to exact old digests, for explicit corrections.
-        #[arg(long)]
-        expected_predecessors: Option<PathBuf>,
-    },
+    Restore(RestoreArgs),
 }
 
 pub(super) fn run(args: &ArchiveArgs, root: Option<&Path>, ui: &mut Ui) -> Result<()> {
@@ -85,22 +81,15 @@ pub(super) fn run(args: &ArchiveArgs, root: Option<&Path>, ui: &mut Ui) -> Resul
                 text,
             )
         }
-        ArchiveCommand::Restore {
-            archive,
-            expected_predecessors,
-        } => {
+        ArchiveCommand::Restore(args) => {
             let root = super::data_root(root)?;
-            let manifest = ctx_history_archive::verify(archive)?;
-            let mut options = RestoreOptions::new(ImportBinding {
-                namespace: "personal".to_owned(),
-                identity: manifest.identity,
-            });
-            if let Some(path) = expected_predecessors {
-                options.expected_predecessors = serde_json::from_reader(
-                    std::fs::File::open(path).context("open expected-predecessor file")?,
-                )
-                .context("read expected-predecessor mapping")?;
-            }
+            let options = args.options()?;
+            let inputs = args
+                .archives
+                .iter()
+                .zip(&options)
+                .map(|(archive, options)| RestoreInput { archive, options })
+                .collect::<Vec<_>>();
             // Ownership refusal must precede configuration writes. Persist the
             // ordinary indexing/discovery policy before publishing any index.
             let restore_lock = ctx_history_archive::prepare_restore_root(&root)?;
@@ -109,14 +98,8 @@ pub(super) fn run(args: &ArchiveArgs, root: Option<&Path>, ui: &mut Ui) -> Resul
             ctx_app_config::set_automatic_source_discovery_enabled(&root, false)
                 .context("disable automatic provider discovery for the archive root")?;
             drop(restore_lock);
-            let receipt = ctx_history_archive::restore(archive, &root, &options)?;
-            (
-                json!({
-                    "schema_version": 1, "operation": "archive_restore", "receipt": receipt,
-                    "automatic_indexing": false, "automatic_source_discovery": false
-                }),
-                format!("Restored retained history into {}\nAutomatic indexing and default provider discovery are off for this archive root.", root.display()),
-            )
+            let batch = ctx_history_archive::restore_batch(&inputs, &root, Default::default())?;
+            archive_restore::render_receipt(&root, &batch)
         }
     };
     super::print_result(args.format, value, text, ui)

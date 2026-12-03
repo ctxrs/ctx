@@ -69,6 +69,19 @@ is a no-op. A corrected session requires `--expected-predecessors FILE`, a JSON
 object mapping that member's inventory path to its currently imported SHA-256.
 Missing sessions in a later archive do not delete earlier imports.
 
+Pass multiple archive directories to publish them in one Core generation:
+
+```sh
+ctx --data-root ./recovered-history archive restore ./first-snapshot ./second-snapshot
+```
+
+Each input keeps its own origin and view. The batch fails if two inputs map to
+the same source or if any member conflicts with the committed revision. The
+JSON result contains a `batch_receipt` with a common generation ID and one
+receipt per input. To supply `--expected-predecessors` on the CLI, restore
+one archive at a time.
+
+
 To preview or reclaim superseded owned archive payloads:
 
 ```sh

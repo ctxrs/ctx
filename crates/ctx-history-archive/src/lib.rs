@@ -36,7 +36,8 @@ pub use prune::{prune, PruneReceipt};
 pub(crate) use prune::{PruneStage, PruneTestHookGuard};
 pub use restore::{
     is_archive_root, map_record, mapped_event, mapped_session, mapped_source, prepare_restore_root,
-    restore, ImportBinding, RestoreOptions, RestoreReceipt,
+    restore, restore_batch, BatchRestoreReceipt, ImportBinding, RestoreInput, RestoreOptions,
+    RestoreReceipt,
 };
 pub use retained::{export_data_root, ExportReceipt};
 use serde::{Deserialize, Serialize};

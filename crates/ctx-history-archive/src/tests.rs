@@ -9,6 +9,7 @@ use tempfile::tempdir;
 
 use super::*;
 
+mod batch_restore;
 mod provenance;
 mod prune;
 mod reexport;

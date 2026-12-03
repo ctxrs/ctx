@@ -1,5 +1,6 @@
 pub mod archive_atif;
 pub mod archive_export;
+pub mod archive_restore;
 mod attribution;
 pub use attribution::append_attribution;
 pub mod daemon;

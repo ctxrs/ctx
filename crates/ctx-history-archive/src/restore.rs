@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
 
 use ctx_history_core::{
     derive_event_id, derive_session_id, CertifiedSource, EventIdentityInput, NativeItemKey,
@@ -11,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    hex, invalid, io, ArchiveError, ArchiveIdentity, CoreRecord, Result, SessionMember, SourceKey,
-    StableEntityId,
+    hex, invalid, io, ArchiveError, ArchiveIdentity, CoreRecord, Manifest, Result, SessionMember,
+    SourceKey, StableEntityId,
 };
 
 /// Authority supplied by the destination, never inferred from archive fields.
@@ -66,6 +70,18 @@ pub struct RestoreReceipt {
     pub imported_members: u64,
     pub unchanged_members: u64,
     pub records: u64,
+}
+
+/// One archive with its own destination binding and correction authority.
+pub struct RestoreInput<'a> {
+    pub archive: &'a Path,
+    pub options: &'a RestoreOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchRestoreReceipt {
+    pub generation_id: String,
+    pub receipts: Vec<RestoreReceipt>,
 }
 
 /// The one portable-to-Core source mapping used by offline and hosted import.
@@ -191,35 +207,41 @@ pub fn restore(
     owned_root: &Path,
     options: &RestoreOptions,
 ) -> Result<RestoreReceipt> {
-    options.binding.validate()?;
-    let manifest = io::verify(archive)?;
-    manifest.require_identity(&options.binding.identity)?;
-    for (path, revision) in &options.expected_predecessors {
-        if !crate::is_digest(revision) || !path.starts_with("members/") {
-            return Err(invalid("invalid expected predecessor"));
-        }
+    restore_batch(
+        &[RestoreInput { archive, options }],
+        owned_root,
+        options.writer.clone(),
+    )
+    .map(|mut batch| batch.receipts.remove(0))
+}
+
+/// Publishes one Core generation for all inputs. Each mapped source may appear
+/// once, so all corrections are checked against the same committed base.
+/// `writer_options` configures the shared writer for the whole batch.
+pub fn restore_batch(
+    inputs: &[RestoreInput<'_>],
+    owned_root: &Path,
+    writer_options: WriterOptions,
+) -> Result<BatchRestoreReceipt> {
+    if inputs.is_empty() {
+        return Err(invalid("restore requires at least one archive"));
     }
+    let manifests = inputs
+        .iter()
+        .map(verify_restore_input)
+        .collect::<Result<Vec<_>>>()?;
     let _lock = prepare_restore_root(owned_root)?;
     let archives = owned_root.join("archives");
     ensure_private_directory(&archives)?;
     ctx_history_index_generation::sync_directory(owned_root)?;
     ctx_history_index_generation::sync_directory(crate::parent_dir(owned_root))?;
-    let snapshot_id = manifest.snapshot_id()?;
-    let owned = archives.join(&snapshot_id);
-    if owned.try_exists()? {
-        if io::verify(&owned)? != manifest {
-            return Err(invalid("owned snapshot differs"));
-        }
-    } else {
-        let stage = tempfile::Builder::new()
-            .prefix(".restore-")
-            .tempdir_in(&archives)?;
-        io::copy_owned(archive, stage.path(), &manifest)?;
-        fs::rename(stage.path(), &owned)?;
-        ctx_history_index_generation::sync_directory(&archives)?;
-    }
+    let retained = inputs
+        .iter()
+        .zip(&manifests)
+        .map(|(input, manifest)| retain_archive(input.archive, &archives, manifest))
+        .collect::<Result<Vec<_>>>()?;
     let index_root = owned_root.join("search/lexical");
-    let mut writer = GenerationWriter::open(&index_root, options.writer.clone())?
+    let mut writer = GenerationWriter::open(&index_root, writer_options)?
         .into_writer()
         .map_err(ArchiveError::MigrationRecovery)?;
     if writer.base_manifest().is_some_and(|base| {
@@ -231,10 +253,86 @@ pub fn restore(
             "archive restore cannot overwrite a native-owned Core index",
         ));
     }
+    let mut seen_sources = BTreeSet::new();
+    let mut receipts = Vec::with_capacity(inputs.len());
+    for ((input, manifest), (snapshot_id, owned)) in inputs.iter().zip(manifests).zip(retained) {
+        let (imported_members, unchanged_members) = stage_archive(
+            &mut writer,
+            &owned,
+            &snapshot_id,
+            input.options,
+            &mut seen_sources,
+        )?;
+        receipts.push(RestoreReceipt {
+            snapshot_id,
+            generation_id: String::new(),
+            imported_members,
+            unchanged_members,
+            records: manifest.records,
+        });
+    }
+    let changed = receipts.iter().any(|receipt| receipt.imported_members > 0);
+    let generation_id = match writer.base_generation_id() {
+        Some(generation) if !changed => generation.to_owned(),
+        _ => writer.commit(|_| true)?.generation_id,
+    };
+    for receipt in &mut receipts {
+        receipt.generation_id.clone_from(&generation_id);
+    }
+    Ok(BatchRestoreReceipt {
+        generation_id,
+        receipts,
+    })
+}
+
+fn verify_restore_input(input: &RestoreInput<'_>) -> Result<Manifest> {
+    input.options.binding.validate()?;
+    let manifest = io::verify(input.archive)?;
+    manifest.require_identity(&input.options.binding.identity)?;
+    for (path, revision) in &input.options.expected_predecessors {
+        if !crate::is_digest(revision) || !path.starts_with("members/") {
+            return Err(invalid("invalid expected predecessor"));
+        }
+    }
+    Ok(manifest)
+}
+
+fn retain_archive(
+    archive: &Path,
+    archives: &Path,
+    manifest: &Manifest,
+) -> Result<(String, PathBuf)> {
+    let snapshot_id = manifest.snapshot_id()?;
+    let owned = archives.join(&snapshot_id);
+    if owned.try_exists()? {
+        if io::verify(&owned)? != *manifest {
+            return Err(invalid("owned snapshot differs"));
+        }
+    } else {
+        let stage = tempfile::Builder::new()
+            .prefix(".restore-")
+            .tempdir_in(archives)?;
+        io::copy_owned(archive, stage.path(), manifest)?;
+        fs::rename(stage.path(), &owned)?;
+        ctx_history_index_generation::sync_directory(archives)?;
+    }
+    Ok((snapshot_id, owned))
+}
+
+fn stage_archive(
+    writer: &mut GenerationWriter,
+    owned: &Path,
+    snapshot_id: &str,
+    options: &RestoreOptions,
+    seen_sources: &mut BTreeSet<[u8; 32]>,
+) -> Result<(u64, u64)> {
     let (mut imported_members, mut unchanged_members) = (0, 0);
     let mut used_predecessors = 0;
-    io::visit_members(&owned, |member| {
+    io::visit_members(owned, |member| {
         let source = mapped_source(&options.binding, &member)?;
+        if !seen_sources.insert(source.identity().digest()) {
+            return Err(invalid("multiple archives map to the same restore source"));
+        }
         let prior = writer.base_manifest().and_then(|manifest| {
             manifest
                 .sources
@@ -272,7 +370,7 @@ pub fn restore(
             });
         }
         writer.begin_source(source.clone())?;
-        io::visit_records(&owned, &member, |record| {
+        io::visit_records(owned, &member, |record| {
             writer.add_core_record(map_record(&options.binding, &member, record)?)?;
             Ok(())
         })?;
@@ -281,7 +379,7 @@ pub fn restore(
             source,
             crate::provenance::OBSERVATION_KIND,
             crate::retained::OwnedMember {
-                snapshot: snapshot_id.clone(),
+                snapshot: snapshot_id.to_owned(),
                 member: member.path.clone(),
                 identity: None,
             }
@@ -306,18 +404,7 @@ pub fn restore(
     if used_predecessors != options.expected_predecessors.len() {
         return Err(invalid("correction authority names an absent member"));
     }
-    let generation_id = if imported_members == 0 && writer.base_generation_id().is_some() {
-        writer.base_generation_id().unwrap_or_default().to_owned()
-    } else {
-        writer.commit(|_| true)?.generation_id
-    };
-    Ok(RestoreReceipt {
-        snapshot_id,
-        generation_id,
-        imported_members,
-        unchanged_members,
-        records: manifest.records,
-    })
+    Ok((imported_members, unchanged_members))
 }
 
 #[derive(Serialize, Deserialize)]

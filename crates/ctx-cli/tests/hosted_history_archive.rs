@@ -12,6 +12,48 @@ use ctx_history_index::VerifiedIndex;
 use support::{failure, seed_history, success, Sandbox};
 
 #[test]
+fn archive_restore_accepts_multiple_snapshots_with_one_generation_receipt() {
+    let source = Sandbox::new();
+    seed_history(&source);
+    let snapshots = ["first-view", "second-view"].map(|view| {
+        let snapshot = source.path(view);
+        success(
+            source
+                .command()
+                .args([
+                    "archive",
+                    "export",
+                    "--origin",
+                    "synthetic-origin",
+                    "--view",
+                    view,
+                    "--output",
+                ])
+                .arg(&snapshot)
+                .arg("--format=json"),
+        );
+        snapshot
+    });
+    let destination = Sandbox::new();
+    let output = success(
+        destination
+            .command()
+            .args(["archive", "restore"])
+            .args(&snapshots)
+            .arg("--format=json"),
+    );
+    let batch = &output["batch_receipt"];
+    let receipts = batch["receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 2);
+    let index = VerifiedIndex::open_pinned(destination.path("history/search/lexical")).unwrap();
+    assert_eq!(batch["generation_id"], index.generation_id());
+    assert!(receipts.iter().all(|receipt| {
+        receipt["generation_id"] == batch["generation_id"] && receipt["imported_members"] == 1
+    }));
+    assert_eq!(index.document_count(), 2);
+}
+
+#[test]
 fn export_verify_restore_roundtrip_retains_missing_time_and_structured_content() {
     let source = Sandbox::new();
     let expected = seed_history(&source);
