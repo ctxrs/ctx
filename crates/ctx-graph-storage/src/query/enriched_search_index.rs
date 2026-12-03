@@ -652,8 +652,8 @@ pub(super) fn search_terms(conn: &Connection, text: &str) -> Result<Vec<String>>
     for part in spelling.split_inclusive(|c: char| !c.is_alphanumeric()) {
         let token = part.trim_end_matches(|c: char| !c.is_alphanumeric());
         let possessive = after_apostrophe && token.eq_ignore_ascii_case("s");
-        after_apostrophe = part.ends_with(['\'', '’'])
-            && token.chars().last().is_some_and(char::is_alphabetic);
+        after_apostrophe =
+            part.ends_with(['\'', '’']) && token.chars().last().is_some_and(char::is_alphabetic);
         if token.is_empty() || possessive {
             continue;
         }
