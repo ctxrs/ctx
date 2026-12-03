@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use anyhow::Result;
-use ctx_history_ingest_application::{ImportPathNotFound, IngestReport};
+use anyhow::{ensure, Result};
+use ctx_history_ingest_application::{ImportPathNotFound, ImportTotals, IngestReport};
 
 use crate::analytics::{
     bytes_bucket, count_bucket, ImportFailureScope as AnalyticsImportFailureScope,
@@ -26,6 +26,11 @@ pub(crate) fn run_import(
 ) -> Result<()> {
     let json = args.format.is_json();
     let request = import_request(&args);
+    if ctx_history_archive::is_archive_root(&data_root)? {
+        let report = complete_restored_import(&data_root, &args, &request, ui)?;
+        insert_import_report_analytics(telemetry, &report);
+        return write_import_report(&report, json, ui);
+    }
     provider_refreshes.start_timing();
     let mut host = CliImportHost::new(
         crate::semantic::ImportSemanticCompletion::from_import_config(config),
@@ -88,13 +93,54 @@ pub(crate) fn run_import(
         ProviderRefreshTrigger::Import,
     );
     insert_import_report_analytics(telemetry, &report);
+    write_import_report(&report, json, ui)
+}
+
+fn complete_restored_import(
+    data_root: &std::path::Path,
+    args: &ImportArgs,
+    request: &ctx_history_cli::ImportRequest,
+    ui: &mut Ui,
+) -> Result<IngestReport> {
+    ensure!(
+        request.all && request.history_source_manifests.is_empty() && !request.reset_cursor,
+        "archive-owned history is updated with `ctx archive restore`; use `ctx import --all` to complete Blame indexing"
+    );
+    let pin = crate::commands::pin_restored_generation(data_root)?;
+    let index = pin.verified_index();
+    if !args.no_blame {
+        let mut progress = ctx_history_cli::ProgressReporter::new(
+            ui,
+            request.progress,
+            args.format.is_json(),
+            "import",
+            0,
+        );
+        crate::semantic::complete_attribution(data_root, &pin, &mut progress)?;
+    }
+    Ok(IngestReport {
+        resume: request.resume,
+        totals: ImportTotals {
+            current_source_count: Some(index.certified_source_count()),
+            current_indexed_sessions: Some(index.session_count()?),
+            current_indexed_documents: Some(index.document_count()),
+            ..ImportTotals::default()
+        },
+        sources: Vec::new(),
+        telemetry: None,
+        provider_refresh: None,
+        core_publication: None,
+    })
+}
+
+fn write_import_report(report: &IngestReport, json: bool, ui: &mut Ui) -> Result<()> {
     if json {
-        crate::output::print_json(ctx_history_cli::import_report_json(&report))?;
+        crate::output::print_json(ctx_history_cli::import_report_json(report))?;
     } else {
-        let document = ctx_history_cli::render_import_report_human(ui.stdout_context(), &report);
+        let document = ctx_history_cli::render_import_report_human(ui.stdout_context(), report);
         ui.write_stdout(&document)?;
     }
-    if let Some(error) = ctx_history_cli::import_completion_error(&report) {
+    if let Some(error) = ctx_history_cli::import_completion_error(report) {
         return Err(error);
     }
     Ok(())

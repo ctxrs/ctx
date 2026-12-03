@@ -21,3 +21,18 @@ pub(crate) mod source_index {
 pub(crate) mod sources;
 pub(crate) mod stats;
 pub(crate) mod status;
+
+fn pin_restored_generation(
+    data_root: &std::path::Path,
+) -> anyhow::Result<ctx_daemon_cli::PinnedSourceBackedGeneration> {
+    let pin = ctx_daemon_cli::pin_active_verified_generation(data_root)?;
+    anyhow::ensure!(
+        pin.verified_index()
+            .try_manifest()?
+            .sources
+            .iter()
+            .all(|source| source.observation().source().source_format() == "ctx_archive_v1"),
+        "archive-owned history contains native sources"
+    );
+    Ok(pin)
+}

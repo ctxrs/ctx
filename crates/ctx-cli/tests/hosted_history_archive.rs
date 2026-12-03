@@ -12,6 +12,130 @@ use ctx_history_index::VerifiedIndex;
 use support::{failure, seed_history, success, Sandbox};
 
 #[test]
+fn explicit_blame_completion_uses_the_restored_generation_without_refresh() {
+    let source = Sandbox::new();
+    seed_history(&source);
+    let snapshot = export_blame_fixture(&source, "first-origin");
+    let later_snapshot = export_blame_fixture(&source, "second-origin");
+
+    for command in [&["import", "--all"][..], &["setup", "--wait"][..]] {
+        let destination = Sandbox::new();
+        let restored = restore_blame_fixture(&destination, &snapshot);
+        let generation = &restored["receipt"]["generation_id"];
+        let pointer = destination.path("history/search/lexical/active-generation.json");
+        let pointer_bytes = fs::read(&pointer).unwrap();
+        let status = || success(destination.command().args(["status", "--format=json"]));
+        let before = status();
+        assert_eq!(before["attribution"]["currentness"], "not_materialized");
+
+        success(
+            destination
+                .command()
+                .args(["import", "--all", "--no-blame", "--format=json"]),
+        );
+        success(
+            destination
+                .command()
+                .args(["setup", "--wait", "--no-daemon", "--format=json"]),
+        );
+        assert_eq!(status()["attribution"]["currentness"], "not_materialized");
+
+        let config = destination.path("history/config.toml");
+        let original = fs::read_to_string(&config).unwrap();
+        fs::write(&config, format!("{original}\n[blame]\nenabled = false\n")).unwrap();
+        success(destination.command().args(command).arg("--format=json"));
+        assert_eq!(status()["attribution"]["currentness"], "not_materialized");
+        fs::write(config, original).unwrap();
+
+        for _ in 0..2 {
+            let outcome = success(destination.command().args(command).arg("--format=json"));
+            if command[0] == "import" {
+                assert_eq!(outcome["outcome"], "success");
+                assert_eq!(outcome["totals"]["change"], "no_op");
+                assert_eq!(outcome["totals"]["current_indexed_documents"], 1);
+            } else {
+                assert_eq!(outcome["mode"], "ready");
+                assert_eq!(outcome["refresh_request"]["status"], "disabled");
+                assert!(outcome["refresh_request"].get("receipt").is_none());
+            }
+            let current = status();
+            assert_eq!(current["attribution"]["currentness"], "current");
+            assert_eq!(
+                current["attribution"]["receipt"]["core_generation_id"],
+                *generation
+            );
+            assert_eq!(
+                current["attribution"]["availability"]["commit_blame"],
+                false
+            );
+            assert_eq!(fs::read(&pointer).unwrap(), pointer_bytes);
+            assert!(!destination.path("history/daemon").exists());
+        }
+
+        let later = restore_blame_fixture(&destination, &later_snapshot);
+        assert_ne!(later["receipt"]["generation_id"], *generation);
+        assert_eq!(status()["attribution"]["currentness"], "stale");
+        success(destination.command().args(command).arg("--format=json"));
+        let current = status();
+        assert_eq!(current["attribution"]["currentness"], "current");
+        assert_eq!(
+            current["attribution"]["receipt"]["core_generation_id"],
+            later["receipt"]["generation_id"]
+        );
+    }
+}
+
+#[test]
+fn archive_blame_completion_requires_verified_archive_ownership() {
+    let source = Sandbox::new();
+    seed_history(&source);
+    let destination = Sandbox::new();
+    let snapshot = export_blame_fixture(&source, "synthetic-origin");
+    restore_blame_fixture(&destination, &snapshot);
+    let marker = destination.path("history/archive-root.json");
+    fs::copy(&marker, source.path("history/archive-root.json")).unwrap();
+    let output = source
+        .command()
+        .args(["import", "--all"])
+        .assert()
+        .failure();
+    assert!(
+        String::from_utf8_lossy(&output.get_output().stderr).contains("contains native sources")
+    );
+    assert!(!source.path("history/search/attribution").exists());
+
+    fs::write(marker, b"{}").unwrap();
+    destination
+        .command()
+        .args(["setup", "--wait"])
+        .assert()
+        .failure();
+    assert!(!destination.path("history/search/attribution").exists());
+}
+
+fn export_blame_fixture(source: &Sandbox, origin: &str) -> PathBuf {
+    let snapshot = source.path(origin);
+    success(
+        source
+            .command()
+            .args(["archive", "export", "--origin", origin, "--output"])
+            .arg(&snapshot)
+            .arg("--format=json"),
+    );
+    snapshot
+}
+
+fn restore_blame_fixture(destination: &Sandbox, snapshot: &std::path::Path) -> serde_json::Value {
+    success(
+        destination
+            .command()
+            .args(["archive", "restore"])
+            .arg(snapshot)
+            .arg("--format=json"),
+    )
+}
+
+#[test]
 fn export_verify_restore_roundtrip_retains_missing_time_and_structured_content() {
     let source = Sandbox::new();
     let expected = seed_history(&source);

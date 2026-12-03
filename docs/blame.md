@@ -74,6 +74,11 @@ command, including when Core history was already current. `ctx index`,
 they do not start an attribution rebuild. `ctx setup --no-daemon`, even with
 `--wait`, explicitly suppresses refresh.
 
+On an archive-restored data root, both commands complete Blame from the
+verified restored generation. Use `ctx archive restore` to update its Core
+history. Archive restoration does not grant native producer authority to
+archive records.
+
 To import history without waiting for Blame, use `ctx import --all --no-blame`
 (also supported for a selected provider or path). This only skips the calling
 command's Blame completion; an enabled daemon may still index in the background.
