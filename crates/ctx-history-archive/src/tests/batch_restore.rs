@@ -61,6 +61,11 @@ fn batch_matches_serial_restore_and_keeps_views_distinct() {
     let batch = temp.path().join("batch");
     let receipt = restore_batch(&inputs, &batch, writer_options()).unwrap();
     assert_eq!(receipt.receipts.len(), 2);
+    let pointer: serde_json::Value = serde_json::from_reader(
+        fs::File::open(batch.join("search/lexical/active-generation.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(pointer["previous"].is_null(), "{pointer}");
     assert!(receipt
         .receipts
         .iter()
