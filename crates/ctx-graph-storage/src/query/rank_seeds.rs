@@ -1,19 +1,31 @@
 use super::*;
 
+const MAX_RANK_TERMS: usize = 8;
+const MAX_PROBE_POSTINGS: usize = 2_049;
+const MAX_RANK_TIME: Duration = Duration::from_secs(2);
+
 pub(super) fn rank_seeds(
     conn: &Connection,
     text: &str,
     options: &SearchOptions,
+    output: &mut SearchResult,
 ) -> Result<Vec<Node>> {
     let exact = exact_filtered(conn, text, options, true)?;
     if !exact.is_empty() || text.contains("::") {
         return Ok(exact);
     }
     let terms = search_terms(conn, text)?;
-    let normalized_terms: Vec<_> = terms.iter().map(|term| normalize(term)).collect();
-    let mut candidates: BTreeMap<String, (Node, Vec<f64>)> = BTreeMap::new();
     let start = Instant::now();
     let mut examined = 0;
+    let terms = if terms.len() > MAX_RANK_TERMS {
+        let selected = select_rank_terms(conn, terms, start, &mut examined)?;
+        truncate(output, "term_limit");
+        selected
+    } else {
+        terms
+    };
+    let normalized_terms: Vec<_> = terms.iter().map(|term| normalize(term)).collect();
+    let mut candidates: BTreeMap<String, (Node, Vec<f64>)> = BTreeMap::new();
     let mut bytes = 0;
     for (index, literal) in terms.iter().enumerate() {
         let expression = format!("\"{literal}\"*");
@@ -32,7 +44,7 @@ pub(super) fn rank_seeds(
         let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
         while let Some(row) = rows.next()? {
             ensure!(
-                examined < MAX_RANK_POSTINGS && start.elapsed() < Duration::from_secs(2),
+                examined < MAX_RANK_POSTINGS && start.elapsed() < MAX_RANK_TIME,
                 QueryFailure {
                     kind: QueryFailureKind::WorkLimit,
                     error: anyhow::anyhow!(
@@ -121,7 +133,7 @@ pub(super) fn rank_seeds(
             .then(a.id.cmp(&b.id))
     });
     ensure!(
-        start.elapsed() < Duration::from_secs(2),
+        start.elapsed() < MAX_RANK_TIME,
         QueryFailure {
             kind: QueryFailureKind::WorkLimit,
             error: anyhow::anyhow!(
@@ -165,6 +177,80 @@ pub(super) fn rank_seeds(
         }
     }
     Ok(seeds)
+}
+
+fn select_rank_terms(
+    conn: &Connection,
+    terms: Vec<String>,
+    start: Instant,
+    examined: &mut usize,
+) -> Result<Vec<String>> {
+    // Prefix expansion happens before scope filtering. Estimate its global cost
+    // without joining the node table or opening payloads. Only the later,
+    // complete posting enumerations contribute candidates to ranking.
+    let mut probe = conn.prepare(
+        "SELECT count(*) FROM (SELECT rowid FROM node_search WHERE node_search MATCH ? LIMIT ?)",
+    )?;
+    let mut costs = Vec::with_capacity(terms.len());
+    for term in terms {
+        let limit = MAX_PROBE_POSTINGS.min(MAX_RANK_POSTINGS - *examined + 1);
+        let cost: usize = probe
+            .query_row(params![format!("\"{term}\"*"), limit as i64], |row| {
+                row.get(0)
+            })?;
+        *examined += cost;
+        ensure!(
+            *examined <= MAX_RANK_POSTINGS && start.elapsed() < MAX_RANK_TIME,
+            QueryFailure {
+                kind: QueryFailureKind::WorkLimit,
+                error: anyhow::anyhow!(
+                    "search term selection exceeded its work/time budget; use fewer or more specific terms"
+                )
+            }
+        );
+        costs.push((cost == 0, cost, term));
+    }
+    costs.sort_unstable();
+    Ok(costs
+        .into_iter()
+        .take(MAX_RANK_TERMS)
+        .map(|(_, _, term)| term)
+        .collect())
+}
+
+#[cfg(test)]
+mod term_tests {
+    use super::*;
+
+    #[test]
+    fn prefix_cost_probes_stop_at_the_row_limit_and_share_the_ranking_budget() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE node_search USING fts5(text);
+             WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<3000)
+             INSERT INTO node_search SELECT 'common' FROM n;
+             INSERT INTO node_search VALUES('rare');",
+        )?;
+        let mut examined = 0;
+        let terms = ["missing", "common", "rare"].map(str::to_owned).to_vec();
+        assert_eq!(
+            select_rank_terms(&conn, terms, Instant::now(), &mut examined)?,
+            ["rare", "common", "missing"]
+        );
+        assert_eq!(examined, MAX_PROBE_POSTINGS + 1);
+
+        let mut examined = MAX_RANK_POSTINGS - 1;
+        let failure =
+            select_rank_terms(&conn, vec!["common".into()], Instant::now(), &mut examined)
+                .unwrap_err();
+        assert_eq!(
+            failure
+                .downcast_ref::<QueryFailure>()
+                .map(|error| error.kind),
+            Some(QueryFailureKind::WorkLimit)
+        );
+        Ok(())
+    }
 }
 
 pub(super) fn truncate(output: &mut SearchResult, reason: &str) {
