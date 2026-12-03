@@ -194,10 +194,10 @@ fn select_rank_terms(
     let mut costs = Vec::with_capacity(terms.len());
     for term in terms {
         let limit = MAX_PROBE_POSTINGS.min(MAX_RANK_POSTINGS - *examined + 1);
-        let cost: usize = probe
-            .query_row(params![format!("\"{term}\"*"), limit as i64], |row| {
-                row.get(0)
-            })?;
+        let cost = probe.query_row(params![format!("\"{term}\"*"), limit as i64], |row| {
+            row.get::<_, i64>(0)
+        })?;
+        let cost = usize::try_from(cost)?;
         *examined += cost;
         ensure!(
             *examined <= MAX_RANK_POSTINGS && start.elapsed() < MAX_RANK_TIME,
