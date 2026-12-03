@@ -66,6 +66,8 @@ pub struct SourceEpochStatus {
     pub indexed_events: Option<u64>,
     pub indexed_sources: Option<u64>,
     pub health: Option<HistoryHealthReport>,
+    /// Whether every source in the same admitted Core generation came from restore.
+    pub archive_sources_only: bool,
     pub report: Value,
 }
 
@@ -91,6 +93,15 @@ pub fn source_epoch_status_report(
     .flatten();
     let history_epoch = history_epoch_report(&lexical, admitted_index);
     let initialized = admitted_index.is_some();
+    let archive_sources_only = admitted_index
+        .map(VerifiedIndex::try_manifest)
+        .transpose()?
+        .is_some_and(|manifest| {
+            manifest
+                .sources
+                .iter()
+                .all(|source| source.observation().source().source_format() == "ctx_archive_v1")
+        });
     let generation_id = index.as_ref().map(|index| index.generation_id().to_owned());
     let admitted_generation_id = admitted_index.map(|index| index.generation_id().to_owned());
     let daemon = source_daemon_report(data_root, config);
@@ -182,6 +193,7 @@ pub fn source_epoch_status_report(
         indexed_events,
         indexed_sources,
         health,
+        archive_sources_only,
         report,
     })
 }

@@ -564,7 +564,7 @@ fn lexical_ready(status: &Value) -> bool {
 fn refresh_converged(status: &Value) -> bool {
     let refresh_status = string_at(status, &["refresh", "status"], "unknown");
     let refresh_reason = string_at(status, &["refresh", "reason"], "");
-    refresh_status == "ready"
+    matches!(refresh_status.as_str(), "ready" | "disabled")
         || (refresh_status == "partial"
             && string_at(status, &["refresh", "request_state"], "unknown") == "published"
             && bool_at(status, &["refresh", "generation_matches"]))
