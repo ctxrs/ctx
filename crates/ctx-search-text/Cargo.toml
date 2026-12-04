@@ -1,0 +1,13 @@
+[package]
+name = "ctx-search-text"
+version.workspace = true
+description = "Shared lexical normalization for ctx search"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+frostem.workspace = true

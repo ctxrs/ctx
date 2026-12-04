@@ -153,7 +153,7 @@ pub(super) fn query_snapshot(
         // Rowid order can stop at the candidate cap; no global relevance sort.
         let expression = tokens
             .iter()
-            .map(|t| format!("\"{t}\"*"))
+            .map(|t| format!("text : \"{t}\"*"))
             .collect::<Vec<_>>()
             .join(" OR ");
         let mut stmt = tx.prepare("SELECT n.payload FROM node_search s JOIN nodes n ON n.rowid=s.rowid WHERE node_search MATCH ?1 ORDER BY s.rowid LIMIT ?2")?;

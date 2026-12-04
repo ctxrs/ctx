@@ -114,7 +114,7 @@ pub(super) fn publish_initial_native(tx: &Transaction<'_>, facts: &[FileFacts]) 
     }
     {
         let mut insert_node = tx.prepare(
-            "INSERT INTO nodes(id,label,kind,file,line,end_line,qualified_name,binding_key,metadata,owner_key,search) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            "INSERT INTO nodes(id,label,kind,file,line,end_line,qualified_name,binding_key,metadata,owner_key,search,search_stems) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
         )?;
         let mut insert_alias = tx.prepare(
             "INSERT INTO node_aliases(node_key,binding_key) VALUES(?1,?2) ON CONFLICT(node_key,binding_key) DO NOTHING",
@@ -124,6 +124,8 @@ pub(super) fn publish_initial_native(tx: &Transaction<'_>, facts: &[FileFacts]) 
                 .get(file.path.as_str())
                 .context("missing initial file owner")?;
             for node in &file.nodes {
+                let search = search_text(node);
+                let stems = search_stems(&search);
                 insert_node.execute(params![
                     node.id,
                     node.label,
@@ -135,7 +137,8 @@ pub(super) fn publish_initial_native(tx: &Transaction<'_>, facts: &[FileFacts]) 
                     node.binding_key,
                     serde_json::to_string(&node.metadata)?,
                     owner,
-                    search_text(node)
+                    search,
+                    stems
                 ])?;
                 let node_key = tx.last_insert_rowid();
                 node_keys.insert(node.id.as_str(), node_key);
@@ -247,16 +250,7 @@ pub(super) fn publish_initial_native(tx: &Transaction<'_>, facts: &[FileFacts]) 
         }
     }
 
-    tx.execute_batch(
-        "CREATE VIRTUAL TABLE node_search USING fts5(text, content='', contentless_delete=1);
-         INSERT INTO node_search(rowid,text) SELECT nkey,search FROM nodes;
-         CREATE TRIGGER nodes_insert AFTER INSERT ON nodes BEGIN
-             INSERT INTO node_search(rowid,text) VALUES(new.nkey,new.search);
-         END;
-         CREATE TRIGGER nodes_delete AFTER DELETE ON nodes BEGIN
-             DELETE FROM node_search WHERE rowid=old.nkey;
-         END;",
-    )?;
+    tx.execute_batch(CREATE_NODE_SEARCH)?;
     ensure_storage_indices(tx)?;
     rebuild_storage_counts(tx)?;
     tx.execute_batch(STORAGE_COUNT_TRIGGERS)?;
@@ -273,8 +267,10 @@ pub(super) fn insert_node(conn: &Connection, node: &Node, owner: Option<&str>) -
         })
         .transpose()
         .context("missing node owner")?;
-    conn.execute("INSERT INTO nodes(id,label,kind,file,line,end_line,qualified_name,binding_key,metadata,owner_key,search) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-        params![node.id,node.label,node.kind,node.file,node.line,node.end_line,node.qualified_name,node.binding_key,serde_json::to_string(&node.metadata)?,owner,search_text(node)])?;
+    let search = search_text(node);
+    let stems = search_stems(&search);
+    conn.execute("INSERT INTO nodes(id,label,kind,file,line,end_line,qualified_name,binding_key,metadata,owner_key,search,search_stems) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+        params![node.id,node.label,node.kind,node.file,node.line,node.end_line,node.qualified_name,node.binding_key,serde_json::to_string(&node.metadata)?,owner,search,stems])?;
     Ok(())
 }
 

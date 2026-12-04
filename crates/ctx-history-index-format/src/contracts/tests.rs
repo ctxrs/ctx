@@ -57,11 +57,11 @@ fn source_route_snapshot_and_generation_wire_contract_remain_stable() {
     let manifest = GenerationManifest::from_parts(Vec::new(), vec![snapshot]).unwrap();
     assert_eq!(
         serde_json::to_string(&manifest).unwrap(),
-        "{\"manifest_version\":11,\"identity_version\":1,\"core_record_version\":3,\"core_record_contract_fingerprint\":\"ebb5c9b638de184824a6ce141ebf9b70941fb293fc113d29e2851565bad4371e\",\"lexical_schema_version\":23,\"lexical_analyzer_version\":2,\"policy_schema_hash\":\"b098af240ed02a9074a20caea3bdb68b8e4b307b970152a855832d09f60c5660\",\"indexed_documents\":0,\"certified_source_bytes\":0,\"sources\":[],\"core_record_aggregates\":[],\"source_routes\":[{\"route_identity\":\"abababababababababababababababababababababababababababababababab\",\"sources\":[],\"missing\":null}],\"generation_state\":{\"format\":\"ctx.generation-state.empty.v1\",\"bytes\":\"\"},\"automatic_provider_discovery\":true,\"provider_root_config_digest\":\"4bfe780cf41a834d4bd7c58d54498cc96b6a5a1d6b20c37f212af31aaa674064\",\"provider_roots\":[]}",
+        "{\"manifest_version\":11,\"identity_version\":1,\"core_record_version\":3,\"core_record_contract_fingerprint\":\"ebb5c9b638de184824a6ce141ebf9b70941fb293fc113d29e2851565bad4371e\",\"lexical_schema_version\":24,\"lexical_analyzer_version\":3,\"policy_schema_hash\":\"d7422a9e3cad03d658bac9c83d697c953cf8294d522a99f176219b659ac76f68\",\"indexed_documents\":0,\"certified_source_bytes\":0,\"sources\":[],\"core_record_aggregates\":[],\"source_routes\":[{\"route_identity\":\"abababababababababababababababababababababababababababababababab\",\"sources\":[],\"missing\":null}],\"generation_state\":{\"format\":\"ctx.generation-state.empty.v1\",\"bytes\":\"\"},\"automatic_provider_discovery\":true,\"provider_root_config_digest\":\"4bfe780cf41a834d4bd7c58d54498cc96b6a5a1d6b20c37f212af31aaa674064\",\"provider_roots\":[]}",
     );
     assert_eq!(
         manifest.generation_id().unwrap(),
-        "fb19cc062e6c1ac333d0aeaa25cda2172f3c316fb31c1cfa1988d39b1f4a77e7"
+        "fd7d580a1724f8ee9cd46b7cdf3db995c58f541f7d1347bb30818c212ee645ec"
     );
 }
 

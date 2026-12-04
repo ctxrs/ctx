@@ -345,3 +345,12 @@ fn large_json_scalar_uses_only_exact_analysis_and_bounded_local_context() {
     assert!(work.local_context_graphemes_traversed <= SEARCH_SNIPPET_MAX_CHARS);
     assert_eq!(work.query_membership_lookups, work.analyzed_tokens);
 }
+
+#[test]
+fn snippet_finds_an_inflected_word_in_the_original_text() {
+    let unrelated = "Как это работает? ".repeat(150);
+    let body = format!("{unrelated} Ёлки растут у дома.");
+    let (snippet, truncated) = search_snippet_fragment(&body, &["как найти елками"]);
+    assert!(truncated);
+    assert!(snippet.contains("Ёлки растут"), "{snippet}");
+}

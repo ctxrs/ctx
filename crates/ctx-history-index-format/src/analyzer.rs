@@ -4,15 +4,19 @@ use tantivy::{
 };
 
 pub const BODY_ANALYZER: &str = "default";
+pub const STEMMED_BODY_ANALYZER: &str = "bilingual_stems";
 
 const MAX_IDENTIFIER_CHARS: usize = 32;
 const IDENTIFIER_CHUNK_STRIDE: usize = 24;
 
 #[derive(Clone, Default)]
-struct ScriptAwareTokenizer;
+struct ScriptAwareTokenizer {
+    stemmed: bool,
+}
 
 struct ScriptAwareTokenStream<'a> {
     text: &'a str,
+    stemmed: bool,
     cursor: usize,
     long_run: Option<LongRun>,
     token: Token,
@@ -30,6 +34,7 @@ impl Tokenizer for ScriptAwareTokenizer {
     fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
         ScriptAwareTokenStream {
             text,
+            stemmed: self.stemmed,
             cursor: 0,
             long_run: None,
             token: Token::default(),
@@ -125,7 +130,12 @@ impl ScriptAwareTokenStream<'_> {
         self.token.position = self.token.position.wrapping_add(1);
         self.token.position_length = 1;
         self.token.text.clear();
-        self.token.text.push_str(&self.text[offset_from..offset_to]);
+        let word = &self.text[offset_from..offset_to];
+        let stem = self
+            .stemmed
+            .then(|| ctx_search_text::stem_word(word))
+            .flatten();
+        self.token.text.push_str(stem.as_deref().unwrap_or(word));
     }
 }
 
@@ -155,10 +165,19 @@ fn is_dense_script(character: char) -> bool {
 
 pub fn register_body_analyzer(index: &Index) {
     index.tokenizers().register(BODY_ANALYZER, body_analyzer());
+    index
+        .tokenizers()
+        .register(STEMMED_BODY_ANALYZER, stemmed_body_analyzer());
 }
 
 pub fn body_analyzer() -> TextAnalyzer {
-    TextAnalyzer::builder(ScriptAwareTokenizer)
+    TextAnalyzer::builder(ScriptAwareTokenizer::default())
+        .filter(LowerCaser)
+        .build()
+}
+
+pub fn stemmed_body_analyzer() -> TextAnalyzer {
+    TextAnalyzer::builder(ScriptAwareTokenizer { stemmed: true })
         .filter(LowerCaser)
         .build()
 }
@@ -168,7 +187,7 @@ mod tests {
     use super::*;
 
     fn tokens(text: &str) -> Vec<Token> {
-        let mut analyzer = TextAnalyzer::builder(ScriptAwareTokenizer)
+        let mut analyzer = TextAnalyzer::builder(ScriptAwareTokenizer::default())
             .filter(LowerCaser)
             .build();
         let mut stream = analyzer.token_stream(text);

@@ -35,6 +35,7 @@ pub(super) fn publish_model(
     let (_, manifest) = open_unverified_generation(temp.path());
     let directory = DurableMmapDirectory::open(active_generation_path(temp.path())).unwrap();
     let index = Index::open(directory).unwrap();
+    ctx_history_index_format::register_body_analyzer(&index);
     let fields = fields_from_schema(&index.schema()).unwrap();
     let generation_id = manifest.generation_id().unwrap();
     let mut writer = index

@@ -1,5 +1,77 @@
 use super::*;
 
+pub(super) struct BodyProjectionAnalyzers {
+    literal: tantivy::tokenizer::TextAnalyzer,
+    stems: tantivy::tokenizer::TextAnalyzer,
+}
+
+impl BodyProjectionAnalyzers {
+    pub(super) fn new() -> Self {
+        Self {
+            literal: crate::body_analyzer(),
+            stems: crate::stemmed_body_analyzer(),
+        }
+    }
+
+    pub(super) fn for_segment(
+        &mut self,
+        segment: &tantivy::SegmentReader,
+        fields: Fields,
+    ) -> Result<impl FnMut(Option<&str>, u32) -> Result<u64> + '_> {
+        let literal = segment.inverted_index(fields.body_search)?;
+        let stems = fields
+            .body_search_stems
+            .map(|field| Ok::<_, IndexError>((field, segment.inverted_index(field)?)))
+            .transpose()?;
+        Ok(move |body: Option<&str>, doc_id| {
+            let literal_tokens = verify_body_projection(
+                &literal,
+                &mut self.literal,
+                fields.body_search,
+                body,
+                doc_id,
+            )?;
+            if let Some((field, inverted)) = &stems {
+                literal_tokens
+                    .checked_add(verify_body_projection(
+                        inverted,
+                        &mut self.stems,
+                        *field,
+                        body,
+                        doc_id,
+                    ).map_err(|error| match error {
+                        IndexError::InvalidStoredDocumentField("body_search") => {
+                            IndexError::InvalidStoredDocumentField("body_search_stems")
+                        }
+                        other => other,
+                    })?)
+                    .ok_or(IndexError::CountOverflow)
+            } else {
+                Ok(literal_tokens)
+            }
+        })
+    }
+}
+
+pub(super) fn live_body_projection_token_count(
+    searcher: &Searcher,
+    fields: Fields,
+    segment_ordinals: impl Iterator<Item = usize> + Clone,
+) -> Result<u64> {
+    [Some(fields.body_search), fields.body_search_stems]
+        .into_iter()
+        .flatten()
+        .try_fold(0_u64, |total, field| {
+            total
+                .checked_add(live_body_token_count_for_segments(
+                    searcher,
+                    field,
+                    segment_ordinals.clone(),
+                )?)
+                .ok_or(IndexError::CountOverflow)
+        })
+}
+
 pub(super) fn verify_body_projection(
     inverted: &InvertedIndexReader,
     analyzer: &mut tantivy::tokenizer::TextAnalyzer,
@@ -48,6 +120,7 @@ pub(super) fn verify_body_projection(
     Ok(token_count)
 }
 
+#[cfg(test)]
 fn live_body_token_count(searcher: &Searcher, field: Field) -> Result<u64> {
     live_body_token_count_for_segments(searcher, field, 0..searcher.segment_readers().len())
 }
@@ -82,6 +155,7 @@ pub(super) fn live_body_token_count_for_segments(
     Ok(total)
 }
 
+#[cfg(test)]
 pub(super) fn verify_live_body_token_count(
     searcher: &Searcher,
     field: Field,

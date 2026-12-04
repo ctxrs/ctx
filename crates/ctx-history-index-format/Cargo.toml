@@ -18,6 +18,7 @@ base64.workspace = true
 ctx-history-capture-model = { path = "../ctx-history-capture-model" }
 ctx-history-core = { path = "../ctx-history-core" }
 ctx-history-index-generation = { path = "../ctx-history-index-generation" }
+ctx-search-text = { path = "../ctx-search-text" }
 ctx-semantic-model = { path = "../ctx-semantic-model" }
 memmap2.workspace = true
 serde.workspace = true

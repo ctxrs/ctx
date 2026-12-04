@@ -27,6 +27,11 @@ impl Store {
             tx.execute_batch(NORMALIZED_TABLES)?;
             tx.execute_batch(NORMALIZED_REFERENCE_TABLES)?;
             tx.execute_batch(NORMALIZED_PUBLISH)?;
+            tx.execute_batch(CREATE_NODE_SEARCH)?;
+            tx.execute_batch(
+                "ALTER TABLE metadata ADD COLUMN search_version INTEGER NOT NULL DEFAULT 0",
+            )?;
+            tx.execute("UPDATE metadata SET search_version=?1", [SEARCH_VERSION])?;
             tx.execute_batch(NORMALIZED_REFERENCE_PUBLISH)?;
             ensure_storage_indices(&tx)?;
             tx.execute_batch(STORAGE_COUNTS)?;

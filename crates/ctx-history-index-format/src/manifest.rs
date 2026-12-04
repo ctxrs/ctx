@@ -27,7 +27,6 @@ use delta::{
 use crate::{
     is_generation_id, validate_core_contract_fingerprint, CommitPayload, GenerationManifest,
     IndexError, Result, COMMIT_PAYLOAD_VERSION, GENERATION_MANIFEST_VERSION,
-    LEXICAL_ANALYZER_VERSION, LEXICAL_SCHEMA_VERSION,
 };
 
 mod summary;
@@ -419,23 +418,22 @@ fn validate_manifest_contract(manifest: &GenerationManifest) -> Result<()> {
     if manifest.manifest_version != GENERATION_MANIFEST_VERSION {
         return Err(IndexError::UnsupportedManifest(manifest.manifest_version));
     }
-    if manifest.identity_version != IDENTITY_VERSION
-        || !matches!(manifest.lexical_schema_version, 22 | LEXICAL_SCHEMA_VERSION)
-        || manifest.lexical_analyzer_version != LEXICAL_ANALYZER_VERSION
-        || manifest.core_record_version != CORE_RECORD_VERSION
-    {
+    let policy = crate::policy::source_generation_policy_for_read(
+        manifest.lexical_schema_version,
+        manifest.lexical_analyzer_version,
+    );
+    let Some(policy) = policy.filter(|_| {
+        manifest.identity_version == IDENTITY_VERSION
+            && manifest.core_record_version == CORE_RECORD_VERSION
+    }) else {
         return Err(IndexError::GenerationContractMismatch {
             identity: manifest.identity_version,
             schema: manifest.lexical_schema_version,
             analyzer: manifest.lexical_analyzer_version,
             core_record: manifest.core_record_version,
         });
-    }
+    };
     validate_core_contract_fingerprint(&manifest.core_record_contract_fingerprint)?;
-    // Only the additive import projection differs in the readable predecessor.
-    // All other Core, analyzer and source-policy contracts must still match.
-    let mut policy = crate::policy::current_source_generation_policy();
-    policy.lexical.schema_revision = manifest.lexical_schema_version;
     let expected_policy_hash = policy.canonical_sha256()?;
     if manifest.policy_schema_hash != expected_policy_hash {
         return Err(IndexError::GenerationPolicyMismatch {

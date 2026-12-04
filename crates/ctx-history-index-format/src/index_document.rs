@@ -20,7 +20,7 @@ use ctx_history_core::{
 
 use crate::{Fields, IndexError, Result};
 
-const BASE_FIELD_VALUES: usize = 34;
+const BASE_FIELD_VALUES: usize = 35;
 pub const SOURCE_EVENT_ORDER_SOURCE_PREFIX_LEN: usize = 64;
 pub const SOURCE_EVENT_ORDER_KEY_LEN: usize = 104;
 const SOURCE_EVENT_ORDER_EVENT_DIGEST_OFFSET: usize = SOURCE_EVENT_ORDER_SOURCE_PREFIX_LEN;
@@ -931,7 +931,13 @@ impl IndexDocument {
             }
         }
         if let Some(body) = project_indexed_body_search(record.content)? {
-            target.add_text(fields.body_search, body);
+            if let Some(stems) = fields.body_search_stems {
+                let body: Arc<str> = Arc::from(body);
+                target.add_shared_text(fields.body_search, Arc::clone(&body));
+                target.add_shared_text(stems, body);
+            } else {
+                target.add_text(fields.body_search, body);
+            }
         }
         target.add_u64(
             fields.core_content_bytes,

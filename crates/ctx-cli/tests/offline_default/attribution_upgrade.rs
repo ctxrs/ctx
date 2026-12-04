@@ -140,7 +140,7 @@ fn released_230_blame_upgrade_reports_retryable_maintenance_and_recovers() {
         daemon.assert_running();
         let after = status();
         if after["attribution"]["currentness"] == "current"
-            && after["lexical"]["lexical_schema_version"] == 23
+            && after["lexical"]["lexical_schema_version"] == 24
         {
             assert_ne!(
                 after["attribution"]["receipt"]["materializer_revision"],

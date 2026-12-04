@@ -1464,6 +1464,7 @@ dependencies = [
  "blake3",
  "ctx-graph-languages",
  "ctx-graph-types",
+ "ctx-search-text",
  "libc",
  "rusqlite",
  "serde",
@@ -1694,6 +1695,7 @@ dependencies = [
  "ctx-history-core",
  "ctx-history-index-generation",
  "ctx-history-platform",
+ "ctx-search-text",
  "ctx-semantic-model",
  "memmap2",
  "serde",
@@ -2353,6 +2355,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctx-search-text"
+version = "2.6.0"
+dependencies = [
+ "frostem",
+]
+
+[[package]]
 name = "ctx-semantic-index"
 version = "2.6.0"
 dependencies = [
@@ -2999,6 +3008,12 @@ checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
+
+[[package]]
+name = "frostem"
+version = "1.20260804.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d0ae10cfccbae085dd8612669ccc116fe88bd5dfe39d202a8fa68c24c1e546f"
 
 [[package]]
 name = "fs2"

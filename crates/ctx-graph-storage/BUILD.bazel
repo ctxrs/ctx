@@ -38,7 +38,7 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = crate_edition(),
     aliases = aliases(),
-    deps = ["//crates/ctx-graph-types:lib", "//crates/ctx-graph-languages:lib"] + all_crate_deps(normal = True),
+    deps = ["//crates/ctx-graph-types:lib", "//crates/ctx-graph-languages:lib", "//crates/ctx-search-text:lib"] + all_crate_deps(normal = True),
     rustc_env = COMMON_RUSTC_ENV,
 )
 
@@ -49,6 +49,6 @@ ctx_rust_test(
     crate_root = "src/lib.rs",
     edition = crate_edition(),
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
-    deps = ["//crates/ctx-graph-types:lib", "//crates/ctx-graph-languages:lib"] + all_crate_deps(normal = True, normal_dev = True),
+    deps = ["//crates/ctx-graph-types:lib", "//crates/ctx-graph-languages:lib", "//crates/ctx-search-text:lib"] + all_crate_deps(normal = True, normal_dev = True),
     rustc_env = COMMON_RUSTC_ENV,
 )

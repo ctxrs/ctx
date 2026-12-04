@@ -5,8 +5,7 @@ mod previous_recovery;
 /// Returns whether the currently pinned active generation cannot be reused as a
 /// writable base generation and therefore requires a fresh source-backed rebuild.
 ///
-/// A readable predecessor schema (such as schema 22 while current writers target
-/// schema 23) or an active rebuild marker still allows reads through
+/// A readable predecessor schema or an active rebuild marker still allows reads through
 /// [`VerifiedIndex`], while [`GenerationWriter`] opens an empty candidate with
 /// no reusable base publication.
 pub fn active_generation_requires_rebuild(

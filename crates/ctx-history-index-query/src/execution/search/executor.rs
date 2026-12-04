@@ -151,10 +151,19 @@ impl VerifiedIndex {
             return Ok(empty_lexical_batch(false));
         }
 
-        let fields = fields_from_schema(self.searcher.schema())?;
+        let mut fields = fields_from_schema(self.searcher.schema())?;
         let (body_terms, analyzed_tokens) = match mode {
             LexicalMode::Search(natural_texts) => {
-                let analyzed = self.analyze_manual_body_terms(natural_texts, fields)?;
+                let stemmed_field = fields.body_search_stems.filter(|_| {
+                    natural_texts
+                        .iter()
+                        .all(|text| ctx_history_index_format::is_prose_query(text))
+                });
+                if let Some(field) = stemmed_field {
+                    fields.body_search = field;
+                }
+                let analyzed =
+                    self.analyze_manual_body_terms(natural_texts, fields, stemmed_field.is_some())?;
                 if analyzed.0.is_empty() {
                     return Ok(empty_lexical_batch(true));
                 }
@@ -456,6 +465,7 @@ impl VerifiedIndex {
         &self,
         natural_texts: &[&str],
         fields: Fields,
+        stemmed: bool,
     ) -> Result<(Vec<Term>, usize)> {
         let mut analyzer = self
             .searcher
@@ -466,6 +476,8 @@ impl VerifiedIndex {
         let mut terms = BTreeSet::new();
         let mut analyzed_tokens = 0_usize;
         for natural_text in natural_texts {
+            let mut stop_words = Vec::new();
+            let mut has_content_word = false;
             let mut stream = analyzer.token_stream(natural_text);
             while stream.advance() {
                 analyzed_tokens = analyzed_tokens
@@ -477,10 +489,21 @@ impl VerifiedIndex {
                         maximum: LEXICAL_QUERY_LIMITS.maximum_unique_tokens,
                     });
                 }
-                terms.insert(Term::from_field_text(
-                    fields.body_search,
-                    &stream.token().text,
-                ));
+                let word = &stream.token().text;
+                let stem = stemmed
+                    .then(|| ctx_history_index_format::stem_word(word))
+                    .flatten();
+                let term =
+                    Term::from_field_text(fields.body_search, stem.as_deref().unwrap_or(word));
+                if stemmed && ctx_history_index_format::is_stop_word(word) {
+                    stop_words.push(term);
+                } else {
+                    terms.insert(term);
+                    has_content_word = true;
+                }
+            }
+            if !has_content_word {
+                terms.extend(stop_words);
             }
         }
         Ok((terms.into_iter().collect(), analyzed_tokens))

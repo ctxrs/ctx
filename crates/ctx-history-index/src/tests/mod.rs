@@ -309,6 +309,7 @@ fn publish_unchecked_generation(
     delete_sources: &[SourceKey],
     documents: Vec<TantivyDocument>,
 ) {
+    ctx_history_index_format::register_body_analyzer(index);
     let mut writer = index
         .writer_with_num_threads::<TantivyDocument>(1, INDEX_MEMORY_MIN_PER_THREAD)
         .unwrap();
@@ -354,6 +355,7 @@ fn publish_unchecked_generation(
 fn open_unverified_generation(root: &Path) -> (Searcher, GenerationManifest) {
     let directory = DurableMmapDirectory::open(active_generation_path(root)).unwrap();
     let index = Index::open(directory).unwrap();
+    ctx_history_index_format::register_body_analyzer(&index);
     let metas = index.load_metas().unwrap();
     let manifest = load_publication_for_metas(root, &metas)
         .unwrap()

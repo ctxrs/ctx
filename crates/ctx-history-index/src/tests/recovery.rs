@@ -541,6 +541,7 @@ fn stored_core_aggregate_fault_before_pointer_switch_keeps_the_previous_generati
     candidate.before_pointer_switch = Some(Box::new(|candidate_path| {
         let directory = DurableMmapDirectory::open(candidate_path).unwrap();
         let index = Index::open(directory).unwrap();
+        ctx_history_index_format::register_body_analyzer(&index);
         let payload = index.load_metas().unwrap().payload;
         let reader = index
             .reader_builder()
@@ -644,6 +645,7 @@ fn assert_valid_recommit_without_projection_is_rejected(field_name: &'static str
 #[test]
 fn checksum_valid_recommit_without_body_search_is_rejected() {
     assert_valid_recommit_without_projection_is_rejected("body_search");
+    assert_valid_recommit_without_projection_is_rejected("body_search_stems");
 }
 
 #[test]
@@ -703,6 +705,7 @@ fn recommit_candidate_with_query_projection_mutation(
 ) {
     let directory = DurableMmapDirectory::open(candidate_path).unwrap();
     let index = Index::open(directory).unwrap();
+    ctx_history_index_format::register_body_analyzer(&index);
     let payload = index.load_metas().unwrap().payload;
     let reader = index
         .reader_builder()

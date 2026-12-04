@@ -386,6 +386,7 @@ fn publish_unchecked_generation(
     delete_sources: &[SourceKey],
     documents: Vec<TantivyDocument>,
 ) {
+    ctx_history_index_format::register_body_analyzer(index);
     let mut writer = index
         .writer_with_num_threads::<TantivyDocument>(1, INDEX_MEMORY_MIN_PER_THREAD)
         .unwrap();

@@ -1,21 +1,11 @@
 use super::*;
 
 pub(super) fn enriched_search_index(conn: &Connection) -> Result<bool> {
-    let has_version: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('metadata') WHERE name='search_version')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_version {
-        return Ok(false);
-    }
-    Ok(conn.query_row(
-        // Only v5 promises the explicit NFKD/accent-folded companion. Older
-        // unicode61 postings miss compound diacritics; future formats need review.
-        "SELECT search_version = 5 FROM metadata WHERE singleton=1",
-        [],
-        |row| row.get(0),
-    )?)
+    // Only known projection versions promise the accent-folded companion.
+    Ok(matches!(
+        crate::store::search_version(conn)?,
+        Some(crate::store::LITERAL_SEARCH_VERSION | crate::store::SEARCH_VERSION)
+    ))
 }
 
 pub(super) fn within_endpoint_fts_bounds(conn: &Connection) -> Result<bool> {
@@ -485,7 +475,7 @@ pub(super) fn resolve_endpoint_in(
         filters.push_str(" AND n.file=?");
         values.push(source_path(conn, file)?.into());
     }
-    // V5 stores NFKC spellings plus an explicit NFKD/accent-folded companion,
+    // V5 and V6 store NFKC spellings plus an explicit NFKD/accent-folded companion,
     // making ASCII exact/prefix candidates complete. First bound the global
     // FTS input, then keep the independent filtered endpoint-field budget.
     let fts_safe = term.len() >= 3
@@ -494,7 +484,7 @@ pub(super) fn resolve_endpoint_in(
         && within_endpoint_fts_bounds(conn)?
         && within_endpoint_bounds(conn, &filters, &values)?;
     let mut tiers = if fts_safe {
-        let expression = format!("\"{term}\"*");
+        let expression = format!("text : \"{term}\"*");
         let mut fts_values = vec![expression.into()];
         fts_values.extend(values.iter().cloned());
         let fts_sql = format!(
@@ -621,32 +611,14 @@ pub(super) fn impact_seeds(
     Ok((seeds, examined))
 }
 
-pub(super) fn search_terms(conn: &Connection, text: &str) -> Result<Vec<String>> {
+pub(super) fn search_terms(version: i64, text: &str, prose: bool) -> Result<Vec<String>> {
     use unicode_normalization::UnicodeNormalization;
-    // Compatibility composition agrees with the enriched write-side index,
-    // without decomposing Hangul or dropping Greek accents before MATCH.
-    let mut spelling: String = text.nfkc().collect();
-    if spelling != text {
-        let has_version: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('metadata') WHERE name='search_version')",
-            [],
-            |r| r.get(0),
-        )?;
-        let version: i64 = if has_version {
-            conn.query_row(
-                "SELECT search_version FROM metadata WHERE singleton=1",
-                [],
-                |r| r.get(0),
-            )?
-        } else {
-            0
-        };
-        // Read-only queries must still find literal postings in old indexes.
-        // Only an explicit write adds compatibility-normalized search text.
-        if version < 2 {
-            spelling = text.to_owned();
-        }
-    }
+    // Older read-only graphs only have their original compatibility spelling.
+    let spelling = if version >= 2 {
+        std::borrow::Cow::Owned(text.nfkc().collect::<String>())
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
     let mut all = BTreeSet::new();
     for token in spelling
         .split(|c: char| !c.is_alphanumeric())
@@ -665,28 +637,7 @@ pub(super) fn search_terms(conn: &Connection, text: &str) -> Result<Vec<String>>
     }
     let mut terms: Vec<_> = all
         .iter()
-        .filter(|s| {
-            !matches!(
-                normalize(s).as_str(),
-                "a" | "an"
-                    | "and"
-                    | "are"
-                    | "does"
-                    | "for"
-                    | "how"
-                    | "in"
-                    | "is"
-                    | "of"
-                    | "or"
-                    | "the"
-                    | "to"
-                    | "what"
-                    | "where"
-                    | "which"
-                    | "who"
-                    | "why"
-            )
-        })
+        .filter(|word| !prose || !ctx_search_text::is_stop_word(&word.to_lowercase()))
         .cloned()
         .collect();
     if terms.is_empty() {
@@ -720,7 +671,7 @@ pub(super) fn search_terms(conn: &Connection, text: &str) -> Result<Vec<String>>
                 | "references"
         )
     };
-    if terms.iter().any(|t| !intent(t)) {
+    if prose && terms.iter().any(|t| !intent(t)) {
         terms.retain(|t| !intent(t));
     }
     ensure!(

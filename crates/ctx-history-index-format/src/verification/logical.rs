@@ -155,7 +155,11 @@ fn verify_searcher_with_options_and_budget(
             index: total_documents,
         });
     }
-    verify_live_body_token_count(searcher, fields.body_search, expected_body_tokens)?;
+    if live_body_projection_token_count(searcher, fields, 0..searcher.segment_readers().len())?
+        != expected_body_tokens
+    {
+        return Err(IndexError::InvalidStoredDocumentField("body_search"));
+    }
     let mut projection_deltas = verification_spill.load_projection_deltas()?;
     metrics.verification_tracked_heap_bytes = metrics
         .verification_tracked_heap_bytes
@@ -204,8 +208,8 @@ fn verify_segment(
     }
     let segment = searcher.segment_reader(task.segment_ord as u32);
     let fields = fields_from_schema(searcher.schema())?;
-    let body_search = segment.inverted_index(fields.body_search)?;
-    let mut body_analyzer = crate::analyzer::body_analyzer();
+    let mut body_analyzers = BodyProjectionAnalyzers::new();
+    let mut verify_body = body_analyzers.for_segment(segment, fields)?;
     let mut source_aggregates = BTreeMap::<String, SourceAggregate>::new();
     let mut document_decodes = 0;
     let mut stored_core_bytes = 0_u64;
@@ -261,13 +265,7 @@ fn verify_segment(
         let body_projection =
             crate::index_document::project_indexed_body_search(record.core_record.content)?;
         body_tokens = body_tokens
-            .checked_add(verify_body_projection(
-                &body_search,
-                &mut body_analyzer,
-                fields.body_search,
-                body_projection.as_deref(),
-                doc_id,
-            )?)
+            .checked_add(verify_body(body_projection.as_deref(), doc_id)?)
             .ok_or(IndexError::CountOverflow)?;
         identity_writer.write_record(
             doc_id,
@@ -573,7 +571,7 @@ fn expected_query_projection_delta(
 struct IncrementalProjectionVerifier {
     deltas: ProjectionDeltas,
     _spill: VerificationSpill,
-    body_analyzer: tantivy::tokenizer::TextAnalyzer,
+    body_analyzers: BodyProjectionAnalyzers,
     expected_body_tokens: u64,
 }
 
@@ -592,7 +590,7 @@ impl IncrementalProjectionVerifier {
         Ok(Self {
             deltas,
             _spill: spill,
-            body_analyzer: crate::analyzer::body_analyzer(),
+            body_analyzers: BodyProjectionAnalyzers::new(),
             expected_body_tokens: 0,
         })
     }
@@ -608,18 +606,12 @@ impl IncrementalProjectionVerifier {
         let segment = searcher.segment_reader(address.segment_ord);
         verify_query_fast_fields(segment, address.doc_id, &record)?;
         let delta = expected_query_projection_delta(fields, &record)?;
-        let body_search = segment.inverted_index(fields.body_search)?;
+        let mut verify_body = self.body_analyzers.for_segment(segment, fields)?;
         let body_projection =
             crate::index_document::project_indexed_body_search(record.core_record.content)?;
         self.expected_body_tokens = self
             .expected_body_tokens
-            .checked_add(verify_body_projection(
-                &body_search,
-                &mut self.body_analyzer,
-                fields.body_search,
-                body_projection.as_deref(),
-                address.doc_id,
-            )?)
+            .checked_add(verify_body(body_projection.as_deref(), address.doc_id)?)
             .ok_or(IndexError::CountOverflow)?;
         self.deltas.set_expected(address, delta)
     }
@@ -630,11 +622,8 @@ impl IncrementalProjectionVerifier {
         fields: crate::Fields,
         changed_segments: &[usize],
     ) -> Result<()> {
-        if live_body_token_count_for_segments(
-            searcher,
-            fields.body_search,
-            changed_segments.iter().copied(),
-        )? != self.expected_body_tokens
+        if live_body_projection_token_count(searcher, fields, changed_segments.iter().copied())?
+            != self.expected_body_tokens
         {
             return Err(IndexError::InvalidStoredDocumentField("body_search"));
         }
@@ -844,9 +833,9 @@ fn verify_query_projection_completion(
 }
 
 mod logical_body_projection;
-use logical_body_projection::{
-    live_body_token_count_for_segments, verify_body_projection, verify_live_body_token_count,
-};
+use logical_body_projection::{live_body_projection_token_count, BodyProjectionAnalyzers};
+#[cfg(test)]
+use logical_body_projection::{verify_body_projection, verify_live_body_token_count};
 
 fn merge_source_aggregates(
     target: &mut BTreeMap<String, SourceAggregate>,

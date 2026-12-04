@@ -16,7 +16,8 @@ fn endpoint_fts_requires_bounded_global_prose_and_known_projection() -> Result<(
         (5, 838_840, "near.rs", true),
         (5, 840_000, "near.rs", false),
         (5, 840_000, "far.rs", false),
-        (6, 0, "near.rs", false),
+        (6, 0, "near.rs", true),
+        (7, 0, "near.rs", false),
     ] {
         let make_node = |id: &str, label: &str, file: &str, metadata| Node {
             id: id.into(),
@@ -187,5 +188,113 @@ fn interrupted_query_removes_its_handler() -> Result<()> {
     // The identical operation succeeds after the request guard drops.
     let sum: i64 = conn.query_row(sql, [], |row| row.get(0))?;
     assert_eq!(sum, 500000500000);
+    Ok(())
+}
+
+#[test]
+fn bilingual_fts_upgrades_on_write_and_keeps_literal_postings() -> Result<()> {
+    use crate::store::Store;
+
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("graph.db");
+    let graph = ImportedGraph {
+        nodes: [
+            ("questions-ru", "Как и где что для кого при"),
+            ("guide", "Откати релиз. Удали сервер. Ёлки"),
+            ("questions-en", "How and what and where"),
+            ("clients", "Configuring clients and deployment"),
+            ("module::configured", "sample_identifier --where"),
+        ]
+        .into_iter()
+        .map(|(id, label)| Node {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            kind: "heading".to_owned(),
+            file: "guide.md".to_owned(),
+            line: None,
+            end_line: None,
+            qualified_name: None,
+            binding_key: None,
+            metadata: serde_json::Value::Null,
+        })
+        .collect(),
+        edges: vec![],
+        metadata: serde_json::Value::Null,
+    };
+    let mut store = Store::create(&db)?;
+    store.import_graph(graph.clone())?;
+
+    // Exercise the previous format with a real single-column FTS5 table.
+    store.conn.execute_batch(
+        "UPDATE metadata SET search_version=5;
+         DROP TRIGGER nodes_insert;
+         DROP TRIGGER nodes_delete;
+         DROP TABLE node_search;
+         ALTER TABLE nodes DROP COLUMN search_stems;
+         CREATE VIRTUAL TABLE node_search USING fts5(text, content='', contentless_delete=1);
+         INSERT INTO node_search(rowid,text) SELECT nkey,search FROM nodes;
+         CREATE TRIGGER nodes_insert AFTER INSERT ON nodes BEGIN
+             INSERT INTO node_search(rowid,text) VALUES(new.nkey,new.search);
+         END;
+         CREATE TRIGGER nodes_delete AFTER DELETE ON nodes BEGIN
+             DELETE FROM node_search WHERE rowid=old.nkey;
+         END;",
+    )?;
+    drop(store);
+
+    let options = SearchOptions::default();
+    let mut reader = Store::open_read_only(&db)?;
+    assert_eq!(
+        reader.query_extended("Откати релиз", &options)?.seeds,
+        ["guide"]
+    );
+    assert!(reader.query_extended("елками", &options)?.seeds.is_empty());
+    assert_eq!(crate::store::search_version(&reader.conn)?, Some(5));
+
+    let mut writer = Store::create(&db)?;
+    writer.refresh_import(graph)?;
+    assert_eq!(crate::store::search_version(&reader.conn)?, Some(6));
+
+    for (query, expected) in [
+        ("как откатить релизы", "guide"),
+        ("где откат релиза", "guide"),
+        ("что для удаления сервера при", "guide"),
+        ("елками", "guide"),
+        ("how configured clients", "clients"),
+        ("what was deployed", "clients"),
+    ] {
+        assert_eq!(
+            reader
+                .query_extended(query, &options)?
+                .seeds
+                .first()
+                .map(String::as_str),
+            Some(expected),
+            "{query}"
+        );
+    }
+    assert_eq!(
+        reader.query_extended("как", &options)?.seeds,
+        ["questions-ru"]
+    );
+    for query in ["module::configured", "sample_identifier --where"] {
+        assert_eq!(
+            reader.query_extended(query, &options)?.seeds,
+            ["module::configured"],
+            "{query}"
+        );
+    }
+    assert!(
+        reader
+            .query_extended("\"deploying\"", &options)?
+            .seeds
+            .is_empty()
+    );
+    assert!(
+        reader
+            .query_extended("--deploying", &options)?
+            .seeds
+            .is_empty()
+    );
     Ok(())
 }

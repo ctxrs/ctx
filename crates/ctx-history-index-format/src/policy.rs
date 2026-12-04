@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 pub const SOURCE_GENERATION_POLICY_VERSION: u32 = 13;
 pub const SOURCE_ROUTE_SNAPSHOT_REVISION: u32 = 1;
 pub const AUTOMATIC_ROUTE_DELETION_GRACE_OBSERVATIONS: u32 = 3;
-pub const LEXICAL_SCHEMA_REVISION: u32 = 23;
-pub const LEXICAL_TOKENIZER_REVISION: u32 = 2;
+pub const LEXICAL_SCHEMA_REVISION: u32 = 24;
+pub const LEXICAL_TOKENIZER_REVISION: u32 = 3;
 pub const SOURCE_EVENT_PROJECTOR_REVISION: u32 = 9;
 pub const LEXICAL_INDEXED_BODY_LIMIT: LexicalIndexedBodyLimit =
     LexicalIndexedBodyLimit::ProviderValidatedFullText;
@@ -227,6 +227,22 @@ pub fn current_source_generation_policy() -> SourceGenerationPolicy {
     }
 }
 
+pub(crate) fn source_generation_policy_for_read(
+    schema_revision: u32,
+    tokenizer_revision: u32,
+) -> Option<SourceGenerationPolicy> {
+    let mut policy = current_source_generation_policy();
+    match (schema_revision, tokenizer_revision) {
+        (LEXICAL_SCHEMA_REVISION, LEXICAL_TOKENIZER_REVISION) => (),
+        (22 | 23, 2) => {
+            policy.lexical.schema_revision = schema_revision;
+            policy.lexical.tokenizer_revision = tokenizer_revision;
+        }
+        _ => return None,
+    }
+    Some(policy)
+}
+
 pub fn current_source_generation_policy_hash() -> serde_json::Result<String> {
     current_source_generation_policy().canonical_sha256()
 }
@@ -306,12 +322,23 @@ mod tests {
         assert!(!lexical.keys().any(|key| key.contains("repository")));
         assert_eq!(first.policy_version, 13);
         assert_eq!(first.lexical.event_projector_revision, 9);
-        assert_eq!(first.lexical.schema_revision, 23);
-        assert_eq!(first.lexical.tokenizer_revision, 2);
+        assert_eq!(first.lexical.schema_revision, 24);
+        assert_eq!(first.lexical.tokenizer_revision, 3);
         assert_eq!(
             first.canonical_sha256().unwrap(),
+            "d7422a9e3cad03d658bac9c83d697c953cf8294d522a99f176219b659ac76f68"
+        );
+    }
+
+    #[test]
+    fn schema_23_retains_the_previous_tokenizer_policy() {
+        let previous = source_generation_policy_for_read(23, 2).unwrap();
+        assert_eq!(
+            previous.canonical_sha256().unwrap(),
             "b098af240ed02a9074a20caea3bdb68b8e4b307b970152a855832d09f60c5660"
         );
+        assert!(source_generation_policy_for_read(23, 3).is_none());
+        assert!(source_generation_policy_for_read(24, 2).is_none());
     }
 
     #[test]

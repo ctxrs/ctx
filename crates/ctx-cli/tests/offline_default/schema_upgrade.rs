@@ -254,7 +254,7 @@ fn schema_22_manual_import_all_incremental_and_explicit_upgrade_without_retired_
         let status: Value = serde_json::from_slice(&status_output.stdout).unwrap();
         assert_eq!(status["lexical"]["status"], "ready", "{status:#}");
         assert_eq!(
-            status["lexical"]["lexical_schema_version"], 23,
+            status["lexical"]["lexical_schema_version"], 24,
             "{status:#}"
         );
 
@@ -392,7 +392,7 @@ fn schema_22_scoped_provider_import_preserves_other_providers_and_explicit_sourc
             String::from_utf8_lossy(&output.stderr)
         );
         let upgraded = ctx_history_index::VerifiedIndex::open_pinned(&index).unwrap();
-        assert_eq!(upgraded.lexical_schema_version(), 23);
+        assert_eq!(upgraded.lexical_schema_version(), 24);
         drop(upgraded);
 
         assert_search_marker_present(&temp, &data_root, &environment, "schema22upgrademarker");

@@ -10,7 +10,24 @@ use std::{
 use unicode_normalization::UnicodeNormalization;
 
 const APPLICATION_ID: i64 = 0x47524146;
-const SEARCH_VERSION: i64 = 5;
+pub(crate) const SEARCH_VERSION: i64 = 6;
+pub(crate) const LITERAL_SEARCH_VERSION: i64 = 5;
+
+pub(crate) fn search_version(conn: &Connection) -> Result<Option<i64>> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('metadata') WHERE name='search_version')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(None);
+    }
+    Ok(Some(conn.query_row(
+        "SELECT search_version FROM metadata WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?))
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StorageLayout {
@@ -203,6 +220,7 @@ CREATE TABLE normalized_nodes (
     metadata TEXT NOT NULL CHECK(json_valid(metadata)),
     owner_key INTEGER REFERENCES normalized_files(fkey) ON DELETE CASCADE,
     search TEXT NOT NULL,
+    search_stems TEXT NOT NULL DEFAULT '',
     payload TEXT GENERATED ALWAYS AS (
         json_object('id',id,'label',label,'kind',kind,'file',file,
                     'line',line,'end_line',end_line,
@@ -259,10 +277,13 @@ const NORMALIZED_PUBLISH: &str = r#"
 ALTER TABLE normalized_files RENAME TO files;
 ALTER TABLE normalized_nodes RENAME TO nodes;
 ALTER TABLE normalized_node_aliases RENAME TO node_aliases;
-CREATE VIRTUAL TABLE node_search USING fts5(text, content='', contentless_delete=1);
-INSERT INTO node_search(rowid,text) SELECT nkey,search FROM nodes;
+"#;
+
+const CREATE_NODE_SEARCH: &str = r#"
+CREATE VIRTUAL TABLE node_search USING fts5(text, stems, content='', contentless_delete=1);
+INSERT INTO node_search(rowid,text,stems) SELECT nkey,search,search_stems FROM nodes;
 CREATE TRIGGER nodes_insert AFTER INSERT ON nodes BEGIN
-    INSERT INTO node_search(rowid,text) VALUES(new.nkey,new.search);
+    INSERT INTO node_search(rowid,text,stems) VALUES(new.nkey,new.search,new.search_stems);
 END;
 CREATE TRIGGER nodes_delete AFTER DELETE ON nodes BEGIN
     DELETE FROM node_search WHERE rowid=old.nkey;

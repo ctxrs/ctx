@@ -53,7 +53,7 @@ pub use search_projection::project_body_search;
 pub use provider_call_result::provider_call_result_key;
 
 #[doc(hidden)]
-pub use analyzer::{body_analyzer, register_body_analyzer, BODY_ANALYZER};
+pub use analyzer::{body_analyzer, register_body_analyzer, stemmed_body_analyzer, BODY_ANALYZER};
 #[doc(hidden)]
 pub use contracts::{
     implicit_source_routes, CommitPayload, COMMIT_PAYLOAD_VERSION, INDEX_MEMORY_MIN_PER_THREAD,
@@ -67,6 +67,7 @@ pub use core_contract::{
 };
 #[doc(hidden)]
 pub use ctx_history_capture_model::provider_source_config_digest;
+pub use ctx_search_text::{is_prose_query, is_stop_word, stem_word};
 #[doc(hidden)]
 pub use index_document::{
     core_content_bytes, EventRangeOrderKey, IndexDocument, SemanticEventOrderKey,

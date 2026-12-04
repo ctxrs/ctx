@@ -22,6 +22,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 unicode-normalization = "0.1.25"
+ctx-search-text = { path = "../ctx-search-text" }
 ctx_graph_types = { package = "ctx-graph-types", path = "../ctx-graph-types" }
 ctx_graph_languages = { package = "ctx-graph-languages", path = "../ctx-graph-languages" }
 

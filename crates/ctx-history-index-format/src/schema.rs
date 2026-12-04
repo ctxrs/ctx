@@ -3,7 +3,10 @@ use tantivy::schema::{
     Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, FAST, INDEXED, STORED, STRING,
 };
 
-use crate::{analyzer::BODY_ANALYZER, IndexError, Result, LEXICAL_SCHEMA_VERSION};
+use crate::{
+    analyzer::{BODY_ANALYZER, STEMMED_BODY_ANALYZER},
+    IndexError, Result, LEXICAL_SCHEMA_VERSION,
+};
 
 #[derive(Clone, Copy)]
 pub struct Fields {
@@ -32,6 +35,7 @@ pub struct Fields {
     pub event_type: Field,
     pub role: Field,
     pub body_search: Field,
+    pub body_search_stems: Option<Field>,
     pub fact_session_cwd: Field,
     pub fact_tool_workdir: Field,
     pub fact_file: Field,
@@ -102,11 +106,12 @@ pub fn validate_schema(schema: &Schema) -> Result<()> {
     Ok(())
 }
 
-/// Schema 23 adds only an import-acceleration projection. Schema 22 retains
-/// the same searchable Core contract and remains readable during rebuilding.
+/// Schemas 22 and 23 retain the original body postings and remain readable
+/// during a source-backed rebuild.
 pub fn validate_read_schema(schema: &Schema, version: u32) -> Result<()> {
     let expected = match version {
-        22 => lexical_schema_with_call_results(false),
+        22 => lexical_schema_for_projections(false, false),
+        23 => lexical_schema_for_projections(true, false),
         LEXICAL_SCHEMA_VERSION => lexical_schema(),
         _ => return Err(IndexError::SchemaMismatch(LEXICAL_SCHEMA_VERSION)),
     };
@@ -117,10 +122,10 @@ pub fn validate_read_schema(schema: &Schema, version: u32) -> Result<()> {
 }
 
 pub fn lexical_schema() -> Schema {
-    lexical_schema_with_call_results(true)
+    lexical_schema_for_projections(true, true)
 }
 
-fn lexical_schema_with_call_results(call_results: bool) -> Schema {
+fn lexical_schema_for_projections(call_results: bool, stems: bool) -> Schema {
     let mut builder = Schema::builder();
     builder.add_text_field("event_id", STRING);
     builder.add_text_field("event_identity_digest", STRING | FAST);
@@ -182,6 +187,15 @@ fn lexical_schema_with_call_results(call_results: bool) -> Schema {
     if call_results {
         builder.add_bytes_field("provider_call_result", INDEXED);
     }
+    if stems {
+        let indexing = TextFieldIndexing::default()
+            .set_tokenizer(STEMMED_BODY_ANALYZER)
+            .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+        builder.add_text_field(
+            "body_search_stems",
+            TextOptions::default().set_indexing_options(indexing),
+        );
+    }
     builder.build()
 }
 
@@ -215,6 +229,7 @@ pub fn fields_from_schema(schema: &Schema) -> Result<Fields> {
         event_type: required_field(schema, "event_type")?,
         role: required_field(schema, "role")?,
         body_search: required_field(schema, "body_search")?,
+        body_search_stems: schema.get_field("body_search_stems").ok(),
         fact_session_cwd: required_field(schema, "fact_session_cwd")?,
         fact_tool_workdir: required_field(schema, "fact_tool_workdir")?,
         fact_file: required_field(schema, "fact_file")?,
@@ -253,7 +268,7 @@ mod tests {
 
     #[test]
     fn schema_22_remains_readable_but_is_not_a_writable_base() {
-        let predecessor = lexical_schema_with_call_results(false);
+        let predecessor = lexical_schema_for_projections(false, false);
         validate_read_schema(&predecessor, 22).unwrap();
         assert!(fields_from_schema(&predecessor)
             .unwrap()
@@ -263,7 +278,7 @@ mod tests {
         assert!(validate_read_schema(&predecessor, LEXICAL_SCHEMA_VERSION).is_err());
         assert!(validate_read_schema(&lexical_schema(), 22).is_err());
         validate_read_schema(&lexical_schema(), LEXICAL_SCHEMA_VERSION).unwrap();
-        for version in [21, 24] {
+        for version in [21, 25] {
             assert!(validate_read_schema(&predecessor, version).is_err());
         }
         let mut changed = serde_json::to_value(&predecessor).unwrap();

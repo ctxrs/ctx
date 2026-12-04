@@ -5,6 +5,88 @@ use ctx_history_index_query::SearchContentScope;
 use tantivy::{collector::TopDocs, Score};
 
 #[test]
+fn bilingual_search_ranks_content_and_keeps_literal_queries() {
+    let temp = tempdir().unwrap();
+    let source = source("bilingual-search.jsonl");
+    let records = [
+        "Как и где. Что для кого. При каких условиях?",
+        "Откати релиз. Удали сервер. Ёлки растут.",
+        "How and what and where?",
+        "Configuring clients and deployment",
+        "Run module::configured with --include-hidden and sample_identifier",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, text)| document_for_session(&source, "search-session", i as u64 + 1, text))
+    .collect::<Vec<_>>();
+    let mut writer = GenerationWriter::open(temp.path(), WriterOptions::default())
+        .unwrap()
+        .into_writer()
+        .unwrap();
+    writer.begin_source(source.clone()).unwrap();
+    for record in &records {
+        writer.add_core_record(record.clone()).unwrap();
+    }
+    writer.certify_source(certificate(&source, 1, 5)).unwrap();
+    writer.commit(|_| true).unwrap();
+    let index = VerifiedIndex::open_pinned(temp.path()).unwrap();
+    let search = |text| {
+        let batch =
+            lexical_search_batch(&index, &[text], &EventSearchFilters::default(), 10).unwrap();
+        candidate_ids(&batch.candidates)
+    };
+    for query in [
+        "как откатить релизы",
+        "где откат релиза",
+        "что для удаления сервера",
+        "при откате релиза",
+        "елками",
+    ] {
+        assert_eq!(
+            search(query).first(),
+            Some(&records[1].event_id.digest()),
+            "{query}"
+        );
+        assert!(
+            !search(query).contains(&records[0].event_id.digest()),
+            "{query}"
+        );
+    }
+    for query in [
+        "what was deployed",
+        "how deploying",
+        "how configured clients",
+    ] {
+        assert_eq!(
+            search(query).first(),
+            Some(&records[3].event_id.digest()),
+            "{query}"
+        );
+        assert!(
+            !search(query).contains(&records[2].event_id.digest()),
+            "{query}"
+        );
+    }
+    for query in [
+        "module::configured",
+        "sample_identifier",
+        "\"configured\"",
+        "--include-hidden",
+    ] {
+        assert_eq!(
+            search(query).first(),
+            Some(&records[4].event_id.digest()),
+            "{query}"
+        );
+        assert!(
+            !search(query).contains(&records[3].event_id.digest()),
+            "{query}"
+        );
+    }
+    assert_eq!(search("как"), vec![records[0].event_id.digest()]);
+}
+
+#[test]
 fn copied_events_remain_searchable_and_preserve_exact_copy_claims() {
     let temp = tempdir().unwrap();
     let source = source("copied-search-shaping.jsonl");

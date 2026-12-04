@@ -208,8 +208,6 @@ pub(super) fn ensure_compact_storage(
             "storage upgrade reference payload identity mismatch"
         );
     }
-    // Legacy replacement builds FTS once, after the copied nodes are published.
-    let search_changed = ensure_search(tx, layout == StorageLayout::Compact)?;
     if layout == StorageLayout::Legacy {
         let aliases: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='node_aliases')",
@@ -334,7 +332,7 @@ pub(super) fn ensure_compact_storage(
         ensure_storage_counts(tx)?;
         tx.pragma_update(None, "user_version", 5)?;
     }
-    Ok(search_changed)
+    ensure_search(tx)
 }
 
 pub(super) fn normalize_storage_v4(tx: &Transaction<'_>) -> Result<()> {
@@ -500,82 +498,70 @@ pub(super) fn backfill_aliases(tx: &Transaction<'_>, keys: &mut BTreeSet<String>
     Ok(())
 }
 
-pub(super) fn ensure_search(tx: &Transaction<'_>, rebuild_fts: bool) -> Result<bool> {
-    let has_version: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('metadata') WHERE name='search_version')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !has_version {
+fn ensure_search(tx: &Transaction<'_>) -> Result<bool> {
+    let version = search_version(tx)?;
+    if version.is_none() {
         tx.execute_batch(
             "ALTER TABLE metadata ADD COLUMN search_version INTEGER NOT NULL DEFAULT 0",
         )?;
     }
-    let version: i64 = tx.query_row(
-        "SELECT search_version FROM metadata WHERE singleton=1",
-        [],
-        |r| r.get(0),
-    )?;
+    let version = version.unwrap_or(0);
     ensure!(
         version <= SEARCH_VERSION,
         "unsupported Graf search index version {version}"
     );
-    let packed: bool = tx.query_row(
-        "SELECT instr(sql,'contentless_delete=1')>0 FROM sqlite_master
-         WHERE type='table' AND name='node_search'",
+    if version == SEARCH_VERSION {
+        return Ok(false);
+    }
+    let has_stems: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('nodes') WHERE name='search_stems')",
         [],
         |row| row.get(0),
     )?;
-    if version == SEARCH_VERSION && (!rebuild_fts || packed) {
-        return Ok(false);
+    if !has_stems {
+        tx.execute_batch("ALTER TABLE nodes ADD COLUMN search_stems TEXT NOT NULL DEFAULT ''")?;
     }
-    let mut changed = false;
-    if version != SEARCH_VERSION {
-        let mut stmt = tx.prepare("SELECT id,payload,search FROM nodes ORDER BY id")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let node: Node = serde_json::from_str(&row.get::<_, String>(1)?)?;
-            let search = search_text(&node);
-            if search != row.get::<_, String>(2)? {
-                tx.execute(
-                    "UPDATE nodes SET search=?1 WHERE id=?2",
-                    params![search, node.id],
-                )?;
-                changed = true;
-            }
-        }
+    // Both projections and the triggers become visible in the same commit.
+    tx.execute_batch(
+        "DROP TRIGGER nodes_insert; DROP TRIGGER nodes_delete; DROP TABLE node_search;",
+    )?;
+    let mut rows_stmt = tx.prepare("SELECT nkey,payload,search FROM nodes ORDER BY nkey")?;
+    let mut update = tx.prepare("UPDATE nodes SET search=?1,search_stems=?2 WHERE nkey=?3")?;
+    let mut rows = rows_stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let search = if version < LITERAL_SEARCH_VERSION {
+            search_text(&serde_json::from_str(&row.get::<_, String>(1)?)?)
+        } else {
+            row.get(2)?
+        };
+        let stems = search_stems(&search);
+        update.execute(params![search, stems, row.get::<_, i64>(0)?])?;
     }
-    if rebuild_fts && !packed {
-        // Contentless-delete FTS5 retains ordinary DELETE/INSERT semantics and
-        // positions/docsize, without another copy of nodes.search. Queries read
-        // only rowid/MATCH and fetch all public data from nodes.
-        tx.execute_batch(
-            "DROP TRIGGER nodes_insert;
-             DROP TRIGGER nodes_delete;
-             DROP TABLE node_search;
-             CREATE VIRTUAL TABLE node_search USING fts5(text, content='', contentless_delete=1);
-             CREATE TRIGGER nodes_insert AFTER INSERT ON nodes BEGIN
-                 INSERT INTO node_search(rowid,text) VALUES(new.rowid,new.search);
-             END;
-             CREATE TRIGGER nodes_delete AFTER DELETE ON nodes BEGIN
-                 DELETE FROM node_search WHERE rowid=old.rowid;
-             END;",
-        )?;
-    }
-    if rebuild_fts && (changed || !packed) {
-        if packed {
-            tx.execute("DELETE FROM node_search", [])?;
-        }
-        tx.execute(
-            "INSERT INTO node_search(rowid,text) SELECT rowid,search FROM nodes",
-            [],
-        )?;
-    }
+    tx.execute_batch(CREATE_NODE_SEARCH)?;
     tx.execute(
         "UPDATE metadata SET search_version=?1 WHERE singleton=1",
         [SEARCH_VERSION],
     )?;
-    Ok(changed)
+    Ok(true)
+}
+
+pub(super) fn search_stems(search: &str) -> String {
+    let words: BTreeSet<_> = search
+        .split(|ch: char| !ch.is_alphabetic())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let stems: BTreeSet<_> = words
+        .into_iter()
+        .filter_map(ctx_search_text::stem_word)
+        .collect();
+    let mut result = String::new();
+    for stem in stems {
+        if !result.is_empty() {
+            result.push(' ');
+        }
+        result.push_str(&stem);
+    }
+    result
 }
 
 pub(super) fn search_text(node: &Node) -> String {

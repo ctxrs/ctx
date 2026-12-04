@@ -27,6 +27,7 @@ fn publish_unmerged_segments(segment_count: usize) -> (TempDir, VerifiedIndex, V
     drop(searcher);
     let directory = DurableMmapDirectory::open(active_generation_path(temp.path())).unwrap();
     let tantivy_index = Index::open(directory).unwrap();
+    ctx_history_index_format::register_body_analyzer(&tantivy_index);
     let fields = fields_from_schema(&tantivy_index.schema()).unwrap();
     let generation_id = manifest.generation_id().unwrap();
     let mut writer = tantivy_index

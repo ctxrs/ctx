@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::delta::{decode_validated_delta, MANIFEST_FLAT_DELTA_PREFIX};
 use crate::{
     is_generation_id, validate_core_contract_fingerprint, GenerationManifest, IndexError, Result,
-    GENERATION_MANIFEST_VERSION, LEXICAL_ANALYZER_VERSION, LEXICAL_SCHEMA_VERSION,
+    GENERATION_MANIFEST_VERSION,
 };
 
 pub const MANIFEST_SUMMARY_FORMAT: &str = "ctx-manifest-summary-v1";
@@ -249,8 +249,6 @@ fn routes_are_canonical(routes: Option<&[String]>) -> bool {
 fn summary_matches_current_read_contract(summary: &ManifestSummary) -> bool {
     if summary.manifest_version != GENERATION_MANIFEST_VERSION
         || summary.identity_version != IDENTITY_VERSION
-        || !matches!(summary.lexical_schema_version, 22 | LEXICAL_SCHEMA_VERSION)
-        || summary.lexical_analyzer_version != LEXICAL_ANALYZER_VERSION
         || summary.core_record_version != CORE_RECORD_VERSION
     {
         return false;
@@ -258,8 +256,12 @@ fn summary_matches_current_read_contract(summary: &ManifestSummary) -> bool {
     if validate_core_contract_fingerprint(&summary.core_record_contract_fingerprint).is_err() {
         return false;
     }
-    let mut policy = crate::policy::current_source_generation_policy();
-    policy.lexical.schema_revision = summary.lexical_schema_version;
+    let Some(policy) = crate::policy::source_generation_policy_for_read(
+        summary.lexical_schema_version,
+        summary.lexical_analyzer_version,
+    ) else {
+        return false;
+    };
     let Ok(expected_policy_hash) = policy.canonical_sha256() else {
         return false;
     };

@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, VecDeque},
     ops::Range,
 };
@@ -8,6 +9,7 @@ use ctx_history_core::MAX_CORE_CONTENT_BYTES;
 use ctx_history_index_format::search_projection::{
     project_search_content, visit_body_analyzer_tokens, SearchContentProjection, SearchFragmentKind,
 };
+use ctx_history_index_format::{is_prose_query, is_stop_word, stem_word};
 use ctx_history_index_query::LEXICAL_QUERY_LIMITS;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation as _};
 
@@ -36,11 +38,23 @@ const SEARCH_EXCERPT_MAX_LOCAL_OCCURRENCES: usize = SEARCH_SNIPPET_MAX_CHARS;
 #[derive(Debug, Default)]
 struct AnalyzedQueryTerms {
     ids: HashMap<String, u8>,
+    stemmed: bool,
 }
 
 impl AnalyzedQueryTerms {
+    fn word<'a>(&self, token: &'a str) -> Cow<'a, str> {
+        if self.stemmed {
+            stem_word(token).unwrap_or(Cow::Borrowed(token))
+        } else {
+            Cow::Borrowed(token)
+        }
+    }
+
     fn id(&self, token: &str) -> Option<usize> {
-        self.ids.get(token).copied().map(usize::from)
+        self.ids
+            .get(self.word(token).as_ref())
+            .copied()
+            .map(usize::from)
     }
 
     fn is_empty(&self) -> bool {
@@ -52,17 +66,31 @@ fn analyzed_query_terms(query_texts: &[&str]) -> AnalyzedQueryTerms {
     let maximum_terms = LEXICAL_QUERY_LIMITS
         .maximum_unique_tokens
         .min(SEARCH_EXCERPT_MAX_QUERY_TERMS);
-    let mut terms = AnalyzedQueryTerms::default();
+    let mut terms = AnalyzedQueryTerms {
+        stemmed: query_texts.iter().all(|text| is_prose_query(text)),
+        ..AnalyzedQueryTerms::default()
+    };
     for query_text in query_texts {
+        let mut omit_stop_words = false;
+        if terms.stemmed {
+            visit_body_analyzer_tokens(query_text, |token, _| {
+                omit_stop_words = !is_stop_word(token);
+                !omit_stop_words
+            });
+        }
         visit_body_analyzer_tokens(query_text, |token, _| {
-            if terms.ids.contains_key(token) {
+            if omit_stop_words && is_stop_word(token) {
+                return true;
+            }
+            let word = terms.word(token);
+            if terms.ids.contains_key(word.as_ref()) {
                 return true;
             }
             if terms.ids.len() >= maximum_terms {
                 return false;
             }
             let term_id = u8::try_from(terms.ids.len()).unwrap_or(u8::MAX);
-            terms.ids.insert(token.to_owned(), term_id);
+            terms.ids.insert(word.into_owned(), term_id);
             true
         });
         if terms.ids.len() >= maximum_terms {

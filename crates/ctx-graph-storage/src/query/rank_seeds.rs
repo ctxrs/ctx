@@ -9,14 +9,30 @@ pub(super) fn rank_seeds(
     if !exact.is_empty() || text.contains("::") {
         return Ok(exact);
     }
-    let terms = search_terms(conn, text)?;
+    let version = crate::store::search_version(conn)?.unwrap_or(0);
+    let prose = ctx_search_text::is_prose_query(text);
+    let terms = search_terms(version, text, prose)?;
+    let stems: Vec<_> = terms
+        .iter()
+        .map(|word| {
+            if prose && version == crate::store::SEARCH_VERSION {
+                ctx_search_text::stem_word(word)
+            } else {
+                None
+            }
+        })
+        .collect();
     let normalized_terms: Vec<_> = terms.iter().map(|term| normalize(term)).collect();
     let mut candidates: BTreeMap<String, (Node, Vec<f64>)> = BTreeMap::new();
     let start = Instant::now();
     let mut examined = 0;
     let mut bytes = 0;
     for (index, literal) in terms.iter().enumerate() {
-        let expression = format!("\"{literal}\"*");
+        let mut expression = format!("text : \"{literal}\"*");
+        let stem = stems[index].as_deref();
+        if let Some(stem) = stem {
+            expression.push_str(&format!(" OR stems : \"{stem}\""));
+        }
         let term = &normalized_terms[index];
         let mut values: Vec<rusqlite::types::Value> = vec![expression.into()];
         let filters = filter_sql(conn, options, &mut values)?;
@@ -64,6 +80,8 @@ pub(super) fn rank_seeds(
                 8.0
             } else if label.starts_with(term) {
                 6.0
+            } else if stem.is_some_and(|stem| label_has_stem(&node.label, stem)) {
+                5.0
             } else if label.contains(term) {
                 3.0
             } else if node
@@ -102,7 +120,13 @@ pub(super) fn rank_seeds(
         let label = normalize(&node.label);
         let coverage = normalized_terms
             .iter()
-            .filter(|t| label.contains(t.as_str()))
+            .zip(&stems)
+            .filter(|(term, stem)| {
+                label.contains(term.as_str())
+                    || stem
+                        .as_deref()
+                        .is_some_and(|stem| label_has_stem(&node.label, stem))
+            })
             .count() as f64
             / terms.len() as f64;
         weights.iter().sum::<f64>() * (1.0 + coverage * coverage)
@@ -165,6 +189,12 @@ pub(super) fn rank_seeds(
         }
     }
     Ok(seeds)
+}
+
+fn label_has_stem(label: &str, stem: &str) -> bool {
+    label
+        .split(|ch: char| !ch.is_alphanumeric())
+        .any(|word| ctx_search_text::stem_word(word).as_deref() == Some(stem))
 }
 
 pub(super) fn truncate(output: &mut SearchResult, reason: &str) {
