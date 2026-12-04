@@ -65,6 +65,8 @@ pub struct Report {
 
 const CONFIG_LIMIT: u64 = 8 * 1024 * 1024;
 const RECEIPT: &str = "ctx-switch-graphify.json";
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn absolute(root: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() {
@@ -295,14 +297,20 @@ fn verify(db: &Path, exe: &Path, nodes: usize, edges: usize) -> Result<()> {
 }
 
 fn verify_mcp(db: &Path, exe: &Path, nodes: usize, edges: usize) -> Result<()> {
-    let mut child = Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .args(["graph", "--db"])
         .arg(db)
         .arg("serve")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn()?;
     let result = (|| -> Result<()> {
         let mut input = child.stdin.take().context("missing MCP stdin")?;
         let output = child.stdout.take().context("missing MCP stdout")?;

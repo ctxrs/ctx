@@ -7,12 +7,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
+
 use anyhow::{anyhow, Context, Result};
 
 use super::{version::CtxBinaryVersion, ReleaseProcessPort};
 
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const VERSION_PROBE_OUTPUT_LIMIT: usize = 4096;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub(super) fn ctx_binary_version(
     process: &dyn ReleaseProcessPort,
@@ -49,6 +54,8 @@ fn run_ctx_version_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
     process.sanitize_release_authority_env(&mut command);
     let mut child = command
         .spawn()
