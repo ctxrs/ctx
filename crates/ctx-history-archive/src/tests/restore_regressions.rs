@@ -15,7 +15,7 @@ fn interrupted_initialization_retries_at_each_marker_boundary() {
         temp.path(),
         &[record(&source(), "session", 1, "recoverable")],
     );
-    let complete = br#"{"archive_root_version":1}"#.as_slice();
+    let complete = br#"{"archive_root_version":2}"#.as_slice();
     // Model the durable files remaining after interruption: before lock, after
     // lock, during marker staging, after staging sync, and after atomic rename.
     let states = [
@@ -49,7 +49,7 @@ fn interrupted_initialization_retries_at_each_marker_boundary() {
         );
         let marker: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("archive-root.json")).unwrap()).unwrap();
-        assert_eq!(marker, serde_json::json!({"archive_root_version": 1}));
+        assert_eq!(marker, serde_json::json!({"archive_root_version": 2}));
         assert!(!root.join("archive-root.json.tmp").exists());
         let retry = restore(&archive, &root, &options()).unwrap();
         assert_eq!(retry.generation_id, receipt.generation_id);
@@ -77,7 +77,7 @@ fn initialization_retry_is_locked_and_does_not_claim_unrelated_data() {
     restore(&archive, &root, &options()).unwrap();
 
     for (name, marker) in [
-        ("future", Some(br#"{"archive_root_version":2}"#.as_slice())),
+        ("future", Some(br#"{"archive_root_version":3}"#.as_slice())),
         ("malformed-final", Some(b"{\"archive_root_".as_slice())),
         ("unrelated", None),
     ] {
@@ -154,6 +154,11 @@ fn legacy_v26_archive_root_is_refused_before_copying_a_new_snapshot() {
         .unwrap();
     writer.commit(|_| true).unwrap();
     drop(_lock);
+    fs::write(
+        root.join("archive-root.json"),
+        br#"{"archive_root_version":1}"#,
+    )
+    .unwrap();
 
     let error = restore(&archive, &root, &options).unwrap_err();
     assert!(error.to_string().contains("v2.6.0"));
@@ -162,6 +167,34 @@ fn legacy_v26_archive_root_is_refused_before_copying_a_new_snapshot() {
         .join("archives")
         .join(verify(&archive).unwrap().snapshot_id().unwrap())
         .exists());
+}
+
+#[test]
+fn local_provider_named_archive_is_not_mistaken_for_legacy_on_retry() {
+    let temp = tempdir().unwrap();
+    let provider_source = SourceKey::derive_provider_native(
+        "archive",
+        "plugin-session-jsonl",
+        "session",
+        1,
+        "custom-plugin",
+        TypedKey::utf8("archive-provider-session").unwrap(),
+    )
+    .unwrap();
+    let original = record(&provider_source, "plugin-session", 1, "plugin archive body");
+    let archive = archive(temp.path(), std::slice::from_ref(&original));
+    let root = temp.path().join("provider-archive");
+
+    let first = restore(&archive, &root, &options()).unwrap();
+    assert_eq!(first.imported_members, 1);
+    let member = members(&archive).pop().unwrap();
+    let mapped = mapped_source_local(&options().binding, &member).unwrap();
+    assert_eq!(mapped.provider(), "archive");
+    assert_eq!(mapped.provider_identity_version(), 2);
+
+    let retry = restore(&archive, &root, &options()).unwrap();
+    assert_eq!(retry.imported_members, 0);
+    assert_eq!(retry.unchanged_members, 1);
 }
 
 #[test]

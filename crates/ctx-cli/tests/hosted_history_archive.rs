@@ -713,6 +713,51 @@ fn manual_archive_reports_intentionally_disabled_refresh() {
     assert_eq!(status["refresh"]["reason"], "daemon_unavailable");
 }
 
+#[test]
+fn legacy_restore_refusal_leaves_config_untouched() {
+    let source = Sandbox::new();
+    seed_history(&source);
+    let snapshot = source.path("portable-snapshot");
+    success(
+        source
+            .command()
+            .args([
+                "archive",
+                "export",
+                "--origin",
+                "synthetic-origin",
+                "--output",
+            ])
+            .arg(&snapshot)
+            .arg("--format=json"),
+    );
+
+    let destination = Sandbox::new();
+    fs::create_dir_all(destination.path("history")).unwrap();
+    let config = destination.private_file(
+        "history/config.toml",
+        b"[indexing]\nmode = \"auto\"\n[sources]\nautomatic = true\n",
+    );
+    destination.private_file(
+        "history/archive-root.json",
+        br#"{"archive_root_version":1}"#,
+    );
+    let before = fs::read(&config).unwrap();
+
+    let error = failure(
+        destination
+            .command()
+            .args(["archive", "restore"])
+            .arg(&snapshot)
+            .arg("--format=json"),
+    );
+    assert!(error["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("v2.6.0"));
+    assert_eq!(fs::read(config).unwrap(), before);
+}
+
 #[path = "hosted_history/archive_provenance.rs"]
 mod archive_provenance;
 

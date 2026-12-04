@@ -68,9 +68,9 @@ pub struct RestoreReceipt {
     pub records: u64,
 }
 
-/// The one portable-to-Core source mapping used by offline and hosted import.
-/// One whole session is independently replaceable; physical paths never enter
-/// identity. The original source descriptor remains in the owned JSONL bytes.
+/// The conservative hosted-server / legacy source mapping. One whole session
+/// is independently replaceable. Local restores use [`mapped_source_local`]
+/// when they must retain the archive member's provider.
 pub fn mapped_source(binding: &ImportBinding, member: &SessionMember) -> Result<SourceKey> {
     member.validate()?;
     server_source_for_session(binding, member.session_id)
@@ -91,6 +91,7 @@ fn server_source_for_session(
         session,
         "archive",
         b"ctx-archive-destination-v1\0",
+        1,
         false,
     )
 }
@@ -105,6 +106,7 @@ fn local_source_for_session(
         session,
         provider,
         b"ctx-archive-destination-v2\0",
+        2,
         true,
     )
 }
@@ -114,6 +116,7 @@ fn source_for_session(
     session: StableEntityId,
     provider: &str,
     domain: &[u8],
+    provider_identity_version: u32,
     include_provider: bool,
 ) -> Result<SourceKey> {
     binding.validate()?;
@@ -143,7 +146,7 @@ fn source_for_session(
         provider,
         "ctx_archive_v1",
         "retained_session",
-        1,
+        provider_identity_version,
         SourceAnchor::CatalogLineage(hash.finalize().into()),
     )?)
 }
@@ -328,16 +331,6 @@ pub fn restore(
         .into_writer()
         .map_err(ArchiveError::MigrationRecovery)?;
     if writer.base_manifest().is_some_and(|base| {
-        base.sources.iter().any(|source| {
-            let source = source.observation().source();
-            source.source_format() == "ctx_archive_v1" && source.provider() == "archive"
-        })
-    }) {
-        return Err(invalid(
-            "v2.6.0 archive-owned roots use provider=archive and cannot accept v2.7.0 provider-preserving local restores; restore into a fresh archive-owned data root",
-        ));
-    }
-    if writer.base_manifest().is_some_and(|base| {
         base.sources
             .iter()
             .any(|source| source.observation().source().source_format() != "ctx_archive_v1")
@@ -459,6 +452,9 @@ struct RootMarker {
     archive_root_version: u32,
 }
 
+const LEGACY_ARCHIVE_ROOT_VERSION: u32 = 1;
+const CURRENT_ARCHIVE_ROOT_VERSION: u32 = 2;
+
 /// Observe archive-root ownership without creating files, locks, or directories.
 /// A missing marker is ordinary native ownership; a present invalid marker is an error.
 pub fn is_archive_root(root: &Path) -> Result<bool> {
@@ -482,7 +478,10 @@ pub fn prepare_restore_root(root: &Path) -> Result<fs::File> {
         io::regular_metadata(root, true)?;
         if marker.try_exists()? {
             validate_root_marker(&marker)?;
+            reject_legacy_archive_source(root)?;
+            reject_legacy_root_marker(&marker)?;
         } else {
+            reject_legacy_archive_source(root)?;
             validate_initializing_root(root)?;
         }
     }
@@ -498,9 +497,12 @@ pub fn prepare_restore_root(root: &Path) -> Result<fs::File> {
     fs2::FileExt::try_lock_exclusive(&lock)?;
     if marker.try_exists()? {
         validate_root_marker(&marker)?;
+        reject_legacy_archive_source(root)?;
+        reject_legacy_root_marker(&marker)?;
     } else {
         // Recheck under the existing writer lock. Only these two exact private
         // files can precede marker publication; other unmarked data is untouched.
+        reject_legacy_archive_source(root)?;
         validate_initializing_root(root)?;
         let staging = root.join("archive-root.json.tmp");
         if staging.try_exists()? {
@@ -509,7 +511,7 @@ pub fn prepare_restore_root(root: &Path) -> Result<fs::File> {
         io::write_json(
             &staging,
             &RootMarker {
-                archive_root_version: 1,
+                archive_root_version: CURRENT_ARCHIVE_ROOT_VERSION,
             },
         )?;
         ctx_history_index_generation::durable_atomic_replace_file(&staging, &marker)?;
@@ -535,8 +537,45 @@ fn validate_initializing_root(root: &Path) -> Result<()> {
 
 fn validate_root_marker(path: &Path) -> Result<()> {
     let marker: RootMarker = io::read_json(path)?;
-    if marker.archive_root_version != 1 {
+    if !matches!(
+        marker.archive_root_version,
+        LEGACY_ARCHIVE_ROOT_VERSION | CURRENT_ARCHIVE_ROOT_VERSION
+    ) {
         return Err(invalid("unsupported archive-owned root version"));
+    }
+    Ok(())
+}
+
+fn reject_legacy_root_marker(path: &Path) -> Result<()> {
+    let marker: RootMarker = io::read_json(path)?;
+    if marker.archive_root_version == LEGACY_ARCHIVE_ROOT_VERSION {
+        return Err(invalid(
+            "v2.6.0 archive-owned roots cannot accept v2.7.0 provider-preserving local restores; restore into a fresh archive-owned data root",
+        ));
+    }
+    Ok(())
+}
+
+fn reject_legacy_archive_source(root: &Path) -> Result<()> {
+    let lexical = root.join("search/lexical");
+    if !lexical.try_exists()? {
+        return Ok(());
+    }
+    let Ok(index) = ctx_history_index::VerifiedIndex::open_pinned(&lexical) else {
+        return Ok(());
+    };
+    let Ok(manifest) = index.try_manifest() else {
+        return Ok(());
+    };
+    if manifest.sources.iter().any(|certificate| {
+        let source = certificate.observation().source();
+        source.source_format() == "ctx_archive_v1"
+            && source.provider() == "archive"
+            && source.provider_identity_version() == 1
+    }) {
+        return Err(invalid(
+            "v2.6.0 archive-owned roots use provider=archive and cannot accept v2.7.0 provider-preserving local restores; restore into a fresh archive-owned data root",
+        ));
     }
     Ok(())
 }

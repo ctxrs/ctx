@@ -17,7 +17,8 @@ fn root_marker_observation_is_read_only_and_rejects_present_invalid_markers() {
     assert!(!is_archive_root(&root).unwrap());
     for (bytes, valid) in [
         (br#"{"archive_root_version":1}"#.as_slice(), true),
-        (br#"{"archive_root_version":2}"#.as_slice(), false),
+        (br#"{"archive_root_version":2}"#.as_slice(), true),
+        (br#"{"archive_root_version":3}"#.as_slice(), false),
         (b"{".as_slice(), false),
     ] {
         fs::write(root.join("archive-root.json"), bytes).unwrap();
