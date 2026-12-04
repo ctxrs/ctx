@@ -33,18 +33,15 @@ impl BodyProjectionAnalyzers {
             )?;
             if let Some((field, inverted)) = &stems {
                 literal_tokens
-                    .checked_add(verify_body_projection(
-                        inverted,
-                        &mut self.stems,
-                        *field,
-                        body,
-                        doc_id,
-                    ).map_err(|error| match error {
-                        IndexError::InvalidStoredDocumentField("body_search") => {
-                            IndexError::InvalidStoredDocumentField("body_search_stems")
-                        }
-                        other => other,
-                    })?)
+                    .checked_add(
+                        verify_body_projection(inverted, &mut self.stems, *field, body, doc_id)
+                            .map_err(|error| match error {
+                                IndexError::InvalidStoredDocumentField("body_search") => {
+                                    IndexError::InvalidStoredDocumentField("body_search_stems")
+                                }
+                                other => other,
+                            })?,
+                    )
                     .ok_or(IndexError::CountOverflow)
             } else {
                 Ok(literal_tokens)
