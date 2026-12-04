@@ -39,7 +39,8 @@ forms, including `ё` and `е`. For example, `how to configure` can find
 `Configuring clients`, and `как откатить релиз` can find `Откати релиз`.
 Common question words are omitted from plain-text queries that include other
 terms. Code-shaped and quoted queries retain their literal tokenization.
-Graph search still checks exact names first. Existing history generations
+Graph search still checks exact names first and tries a stem when a term has
+no literal prefix match in the selected scope. Existing history generations
 remain readable while they rebuild from their sources. Existing graphs acquire
 the stemming projection on their next index or import update.
 

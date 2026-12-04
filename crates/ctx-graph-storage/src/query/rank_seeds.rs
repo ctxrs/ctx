@@ -12,7 +12,7 @@ pub(super) fn rank_seeds(
     let version = crate::store::search_version(conn)?.unwrap_or(0);
     let prose = ctx_search_text::is_prose_query(text);
     let terms = search_terms(version, text, prose)?;
-    let stems: Vec<_> = terms
+    let mut stems: Vec<_> = terms
         .iter()
         .map(|word| {
             if prose && version == crate::store::SEARCH_VERSION {
@@ -28,13 +28,8 @@ pub(super) fn rank_seeds(
     let mut examined = 0;
     let mut bytes = 0;
     for (index, literal) in terms.iter().enumerate() {
-        let mut expression = format!("text : \"{literal}\"*");
-        let stem = stems[index].as_deref();
-        if let Some(stem) = stem {
-            expression.push_str(&format!(" OR stems : \"{stem}\""));
-        }
         let term = &normalized_terms[index];
-        let mut values: Vec<rusqlite::types::Value> = vec![expression.into()];
+        let mut values: Vec<rusqlite::types::Value> = vec![format!("text : \"{literal}\"*").into()];
         let filters = filter_sql(conn, options, &mut values)?;
         // Enumerate postings, not the snapshot, and rank only after the complete
         // candidate set is known. Refuse an incomplete set: ranking a rowid
@@ -45,6 +40,17 @@ pub(super) fn rank_seeds(
             MAX_RANK_POSTINGS - examined + 1
         );
         let mut stmt = conn.prepare(&sql)?;
+        // Prefer the original prefix posting list when it has a hit in this
+        // scope. Stems recover missing forms without broadening already useful
+        // postings or changing their ranking evidence.
+        if let Some(stem) = &stems[index] {
+            if stmt.exists(rusqlite::params_from_iter(values.iter()))? {
+                stems[index] = None;
+            } else {
+                values[0] = format!("stems : \"{stem}\"").into();
+            }
+        }
+        let stem = stems[index].as_deref();
         let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
         while let Some(row) = rows.next()? {
             ensure!(

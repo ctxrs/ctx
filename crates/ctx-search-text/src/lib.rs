@@ -44,11 +44,17 @@ pub fn stem_word(word: &str) -> Option<Cow<'_, str>> {
 /// Free text can use morphology. Quotes, paths, flags, numbers, camel case
 /// and punctuation inside code tokens admit the original token stream.
 pub fn is_prose_query(text: &str) -> bool {
+    let multiword = text.split_whitespace().nth(1).is_some();
     text.split_whitespace().all(|part| {
         let word = part.trim_end_matches(['?', '!', ',', '.', ';']);
+        let word = word
+            .strip_suffix("'s")
+            .or_else(|| word.strip_suffix("’s"))
+            .unwrap_or(word);
         !word.is_empty()
             && word.chars().all(char::is_alphabetic)
-            && !word.chars().skip(1).any(char::is_uppercase)
+            && (!word.chars().skip(1).any(char::is_uppercase)
+                || (multiword && word.chars().all(char::is_uppercase)))
     })
 }
 
@@ -143,6 +149,7 @@ mod tests {
             "how to configure?",
             "Как откатить релиз?",
             "настройки clients",
+            "where does the server's API live?",
         ] {
             assert!(is_prose_query(query), "{query}");
         }
