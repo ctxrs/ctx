@@ -778,9 +778,27 @@ impl crate::SemanticBatchEmbedder for ReconcileFixedEmbedder {
 }
 
 fn build_ready_source_backed_store(data_root: &Path) -> Result<VerifiedIndex> {
-    let source = SourceKey::derive(
+    build_source_backed_store_with_record(
+        data_root,
         "codex",
         "codex_session_jsonl",
+        "message",
+        "preflight integrity check document",
+        None,
+    )
+}
+
+fn build_source_backed_store_with_record(
+    data_root: &Path,
+    provider: &str,
+    source_format: &str,
+    event_type: &str,
+    body: &str,
+    structured_content: Option<serde_json::Value>,
+) -> Result<VerifiedIndex> {
+    let source = SourceKey::derive(
+        provider,
+        source_format,
         "session",
         1,
         SourceAnchor::provider_native(
@@ -799,8 +817,8 @@ fn build_ready_source_backed_store(data_root: &Path) -> Result<VerifiedIndex> {
     let event_id = derive_event_id(EventIdentityInput {
         source: &source,
         session_id,
-        logical_item_kind: "message",
-        native_item_key: &NativeItemKey::native_id("message", TypedKey::U64(1))?,
+        logical_item_kind: event_type,
+        native_item_key: &NativeItemKey::native_id(event_type, TypedKey::U64(1))?,
         subrecord_selector: None,
     })?;
     let index_root = data_root.join("index");
@@ -813,11 +831,12 @@ fn build_ready_source_backed_store(data_root: &Path) -> Result<VerifiedIndex> {
         session_id,
         source.clone(),
         1,
-        "message",
+        event_type,
         "test-v1",
-        "preflight integrity check document",
+        body,
     )?;
     record.role = Some("user".to_owned());
+    record.content.structured_content = structured_content;
     writer.add_core_record(record)?;
     let observation = SourceObservation::new(source, "preflight-integrity".to_owned(), vec![1])?;
     writer.certify_source(CertifiedSource::certify(
@@ -848,6 +867,24 @@ fn build_ready_source_backed_store(data_root: &Path) -> Result<VerifiedIndex> {
     )?;
     assert!(outcome.ready());
     Ok(index)
+}
+
+#[test]
+fn source_backed_semantic_index_accepts_retained_claude_queue_notice() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let _index = build_source_backed_store_with_record(
+        temp.path(),
+        "claude",
+        "claude_projects_jsonl_tree",
+        "notice",
+        "interrupted prompt",
+        Some(serde_json::json!({
+            "type": "queue-operation",
+            "operation": "enqueue",
+            "cancellation_observed": false,
+        })),
+    )?;
+    Ok(())
 }
 
 fn list_flat_segment_files(data_root: &Path, needle: &str) -> Result<Vec<(String, PathBuf, u64)>> {
