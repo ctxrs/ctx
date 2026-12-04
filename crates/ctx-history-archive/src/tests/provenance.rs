@@ -19,12 +19,18 @@ fn maximum_escaped_labels_fit_certificates_without_changing_identity() {
     let index = VerifiedIndex::open_pinned(root.join("search/lexical")).unwrap();
     let labels = source_identities(&index).unwrap();
     let member = members(&archive).pop().unwrap();
-    let mapped = mapped_source(&opts.binding, &member).unwrap();
+    let mapped = mapped_source_local(&opts.binding, &member).unwrap();
     assert_eq!(
         labels.get(&mapped.identity().digest()),
         Some(&manifest.identity)
     );
-    let event_id = mapped_event(&opts.binding, original.session_id, original.event_id).unwrap();
+    let event_id = mapped_event_local(
+        &opts.binding,
+        original.source.provider(),
+        original.session_id,
+        original.event_id,
+    )
+    .unwrap();
     assert!(index
         .core_record_by_id(event_id.as_uuid())
         .unwrap()
@@ -46,7 +52,7 @@ fn legacy_restore_enriches_labels_once_without_changing_records_or_ids() {
     let root = temp.path().join("restored");
     let receipt = restore(&archive, &root, &options()).unwrap();
     let member = members(&archive).pop().unwrap();
-    let mapped = map_record(&options().binding, &member, original).unwrap();
+    let mapped = map_record_local(&options().binding, &member, original).unwrap();
     let index = VerifiedIndex::open_pinned(root.join("search/lexical")).unwrap();
     let certificate = index.try_manifest().unwrap().sources[0].clone();
     drop(index);

@@ -1042,6 +1042,40 @@ fn active_session_exclusion_requires_one_source_scoped_session() {
 }
 
 #[test]
+fn active_session_exclusion_does_not_hide_provider_preserving_archive_records() {
+    let temp = tempdir().unwrap();
+    let source = SourceKey::derive(
+        "claude",
+        "ctx_archive_v1",
+        "retained_session",
+        1,
+        SourceAnchor::CatalogLineage([7; 32]),
+    )
+    .unwrap();
+    let record = record_for_session(&source, "archive-session", 1, "user", "archive needle");
+    let mut writer = GenerationWriter::open(temp.path(), WriterOptions::default())
+        .unwrap()
+        .into_writer()
+        .unwrap();
+    writer.begin_source(source.clone()).unwrap();
+    writer.add_core_record(record).unwrap();
+    writer.certify_source(certificate(&source, 1)).unwrap();
+    writer.commit(|_| true).unwrap();
+    let index = VerifiedIndex::open_pinned(temp.path()).unwrap();
+
+    let filters = search_filters(
+        &lexical_request(),
+        &index,
+        Some(&ActiveSessionExclusion {
+            provider: "claude".to_owned(),
+            provider_session_id: "archive-session".to_owned(),
+        }),
+    )
+    .unwrap();
+    assert!(filters.exclude_session_tree.is_none());
+}
+
+#[test]
 fn active_session_exclusion_contains_only_the_proven_exact_tree() {
     let temp = tempdir().unwrap();
     let source = source_named("exact-active-tree.jsonl");
