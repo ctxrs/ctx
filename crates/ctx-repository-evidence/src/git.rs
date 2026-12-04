@@ -11,6 +11,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 use super::shell::lexical_absolute;
 use crate::model::{
     GitObjectFormat, GitObjectId, LOCAL_ROOT_AUTHORIZATION_FINGERPRINT_REVISION,
@@ -593,6 +599,8 @@ impl GitCertifier {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
         let mut child = command
             .spawn()
             .map_err(|_| ProbeFailure::PlatformUnsupported)?;

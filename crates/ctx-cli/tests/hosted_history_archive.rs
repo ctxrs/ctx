@@ -67,8 +67,13 @@ fn export_verify_restore_roundtrip_retains_missing_time_and_structured_content()
             view: "personal".to_owned(),
         },
     };
-    let id = ctx_history_archive::mapped_event(&binding, expected.session_id, expected.event_id)
-        .unwrap();
+    let id = ctx_history_archive::mapped_event_local(
+        &binding,
+        expected.source.provider(),
+        expected.session_id,
+        expected.event_id,
+    )
+    .unwrap();
     let index = VerifiedIndex::open_pinned(destination.path("history/search/lexical")).unwrap();
     let actual = index.core_record_by_id(id.as_uuid()).unwrap().unwrap();
     assert_eq!(actual.occurred_at_unix_ms, None);
@@ -424,6 +429,333 @@ impl Drop for WorkerCleanup<'_> {
             }
         }
     }
+}
+
+#[test]
+fn local_restore_resolves_only_links_in_its_origin_and_view() {
+    const PARENT: &str = "019fb000-0000-7000-8000-000000000200";
+    const CHILD_TEXT: &str = "meadow observatory child says <keep> & [literal]";
+    let source = Sandbox::new();
+    let projects = source.path("home/.claude/projects");
+    let project = projects.join("example");
+    let children = project.join(PARENT).join("subagents");
+    fs::create_dir_all(&children).unwrap();
+    for (path, id, cwd, message) in [
+        (
+            project.join(format!("{PARENT}.jsonl")),
+            "019fb000-0000-7000-8000-000000000201",
+            "/example/parent",
+            "meadow observatory parent",
+        ),
+        (
+            children.join("agent-example.jsonl"),
+            "019fb000-0000-7000-8000-000000000202",
+            "/example/child",
+            CHILD_TEXT,
+        ),
+    ] {
+        let row = serde_json::json!({
+            "type": "user", "uuid": id, "sessionId": PARENT, "cwd": cwd,
+            "timestamp": "2026-08-17T00:00:00Z",
+            "message": {"role": "user", "content": message}
+        });
+        fs::write(path, format!("{row}\n")).unwrap();
+    }
+    ctx_history_platform::platform_security::create_private_directory_all(&source.path("history"))
+        .unwrap();
+    source.private_file(
+        "history/config.toml",
+        b"[indexing]\nmode = 'manual'\n[sources]\nautomatic = false\n[search]\nsemantic = false\n",
+    );
+    success(
+        source
+            .command()
+            .env_remove("CTX_DAEMON_AUTOSTART_OFF")
+            .args(["import", "--provider", "claude", "--path"])
+            .arg(projects)
+            .arg("--format=json"),
+    );
+
+    let native =
+        success(
+            source
+                .command()
+                .args(["list", "events", "--content", "text", "--format=json"]),
+        );
+    let native_events = native["events"].as_array().unwrap();
+    let native_parent = native_events
+        .iter()
+        .find(|event| event["provider_session_id"] == PARENT)
+        .unwrap();
+    let native_child = native_events
+        .iter()
+        .find(|event| event["text"] == CHILD_TEXT)
+        .unwrap();
+    assert_ne!(
+        native_parent["ctx_source_id"],
+        native_child["ctx_source_id"]
+    );
+    assert_eq!(
+        native_child["parent_ctx_session_id"],
+        native_parent["ctx_session_id"]
+    );
+    assert_eq!(
+        native_child["root_ctx_session_id"],
+        native_parent["ctx_session_id"]
+    );
+
+    for (origin, view, workspace, archive) in [
+        ("laptop", "personal", "/example/child", "child"),
+        ("laptop", "personal", "/example/parent", "parent"),
+        ("desktop", "personal", "/example/parent", "other-parent"),
+        ("laptop", "work", "/example/parent", "other-view"),
+    ] {
+        let exported = success(
+            source
+                .command()
+                .args([
+                    "archive",
+                    "export",
+                    "--origin",
+                    origin,
+                    "--view",
+                    view,
+                    "--workspace",
+                    workspace,
+                    "--output",
+                ])
+                .arg(source.path(archive))
+                .arg("--format=json"),
+        );
+        assert_eq!(exported["manifest"]["members"], 1);
+    }
+
+    let destination = Sandbox::new();
+    let restore = |archive: &str| {
+        let mut command = destination.command();
+        command
+            .args(["archive", "restore"])
+            .arg(source.path(archive))
+            .arg("--format=json");
+        command
+    };
+
+    let load_events = |filter: &[&str]| {
+        success(
+            destination
+                .command()
+                .args(["list", "events", "--content", "text", "--format=json"])
+                .args(filter),
+        )
+    };
+    let child_receipt = success(&mut restore("child"));
+    assert_eq!(child_receipt["receipt"]["imported_members"], 1);
+    let first = load_events(&["--provider", "claude"]);
+    let child = &first["events"][0];
+    let child_id = &child["ctx_session_id"];
+    let parent_id = child["parent_ctx_session_id"].as_str().unwrap();
+    assert_eq!(child["root_ctx_session_id"], parent_id);
+    assert_ne!(child_id, &native_child["ctx_session_id"]);
+    assert_ne!(parent_id, native_parent["ctx_session_id"].as_str().unwrap());
+    assert_eq!(child["text"], CHILD_TEXT);
+    assert_eq!(child["session_relationship"], "delegated");
+    assert_eq!(child["source_format"], "ctx_archive_v1");
+    assert_eq!(child["archive_provenance"]["origin"], "laptop");
+    assert_eq!(child["archive_provenance"]["view"], "personal");
+    assert_eq!(
+        child["archive_provenance"]["label_authority"],
+        "archive_creator"
+    );
+
+    success(&mut restore("other-parent"));
+    success(&mut restore("other-view"));
+    success(&mut restore("parent"));
+    success(&mut restore("child"));
+    let before_parent = load_events(&[]);
+    let before_parent = before_parent["events"].as_array().unwrap();
+    assert_eq!(before_parent.len(), 4);
+    assert!(before_parent
+        .iter()
+        .any(|event| event["ctx_session_id"] == parent_id));
+    assert!(before_parent
+        .iter()
+        .all(|event| event["provider"] == "claude"));
+
+    let parent_receipt = success(&mut restore("parent"));
+    let sessions =
+        success(
+            destination
+                .command()
+                .args(["sessions", "--provider", "claude", "--format=json"]),
+        );
+    let sessions = sessions["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 4);
+    let parent = sessions
+        .iter()
+        .find(|session| session["ctx_session_id"] == parent_id)
+        .unwrap();
+    assert_eq!(parent["archive_provenance"]["origin"], "laptop");
+    assert_eq!(parent["provider_session_id"], PARENT);
+
+    let related = load_events(&[
+        "--provider",
+        "claude",
+        "--parent-session",
+        parent_id,
+        "--root-session",
+        parent_id,
+    ]);
+    let related = related["events"].as_array().unwrap();
+    assert_eq!(related.len(), 1);
+    assert_eq!(&related[0]["ctx_session_id"], child_id);
+    assert_eq!(related[0]["text"], CHILD_TEXT);
+
+    let matches = success(
+        destination
+            .command()
+            .env(
+                "CLAUDE_CODE_SESSION_ID",
+                format!("{PARENT}/subagents/agent-example"),
+            )
+            .args([
+                "search",
+                "meadow observatory",
+                "--provider",
+                "claude",
+                "--events",
+                "--backend",
+                "lexical",
+                "--refresh",
+                "off",
+                "--format=json",
+            ]),
+    );
+    assert_eq!(matches["results"].as_array().unwrap().len(), 4);
+    for archive in ["child", "parent"] {
+        let replay = success(&mut restore(archive));
+        assert_eq!(replay["receipt"]["imported_members"], 0);
+        assert_eq!(replay["receipt"]["unchanged_members"], 1);
+        assert_eq!(
+            replay["receipt"]["generation_id"],
+            parent_receipt["receipt"]["generation_id"]
+        );
+    }
+}
+
+#[test]
+fn manual_archive_reports_intentionally_disabled_refresh() {
+    let source = Sandbox::new();
+    seed_history(&source);
+    let snapshot = source.path("portable-snapshot");
+    success(
+        source
+            .command()
+            .args([
+                "archive",
+                "export",
+                "--origin",
+                "synthetic-origin",
+                "--output",
+            ])
+            .arg(&snapshot)
+            .arg("--format=json"),
+    );
+    let destination = Sandbox::new();
+    success(
+        destination
+            .command()
+            .args(["archive", "restore"])
+            .arg(&snapshot)
+            .arg("--format=json"),
+    );
+
+    let status = success(destination.command().args(["status", "--format=json"]));
+    assert_eq!(status["indexing"]["mode"], "manual");
+    assert_eq!(status["lexical"]["status"], "ready");
+    assert_eq!(status["daemon"]["status"], "disabled");
+    assert_eq!(
+        status["refresh"],
+        serde_json::json!({"status": "disabled", "reason": "archive_owned"})
+    );
+    let doctor = success(destination.command().args(["doctor", "--format=json"]));
+    assert_eq!(doctor["ok"], true, "{doctor}");
+    assert_eq!(doctor["source_epoch"]["refresh"], status["refresh"]);
+
+    for args in [["status"], ["doctor"]] {
+        let output = destination.command().args(args).assert().success();
+        let human = String::from_utf8_lossy(&output.get_output().stdout);
+        assert!(!human.contains("daemon unavailable"), "{human}");
+        assert!(!human.contains("History refresh is unavailable"), "{human}");
+        assert!(
+            !human.contains("history service needs attention"),
+            "{human}"
+        );
+    }
+    let wait = success(destination.command().args([
+        "index",
+        "wait",
+        "--timeout-seconds",
+        "2",
+        "--format=json",
+    ]));
+    assert_eq!(wait["status"], "ready");
+    assert_eq!(wait["readiness"]["refresh"]["status"], "disabled");
+    assert!(!destination.path("history/daemon").exists());
+    assert!(!destination.path("history/search/attribution").exists());
+
+    let config = destination.path("history/config.toml");
+    let manual = fs::read_to_string(&config).unwrap();
+    let automatic = manual.replace("\"manual\"", "\"auto\"");
+    assert_ne!(manual, automatic);
+    fs::write(config, automatic).unwrap();
+    let status = success(destination.command().args(["status", "--format=json"]));
+    assert_eq!(status["indexing"]["mode"], "auto");
+    assert_eq!(status["refresh"]["reason"], "daemon_unavailable");
+}
+
+#[test]
+fn legacy_restore_refusal_leaves_config_untouched() {
+    let source = Sandbox::new();
+    seed_history(&source);
+    let snapshot = source.path("portable-snapshot");
+    success(
+        source
+            .command()
+            .args([
+                "archive",
+                "export",
+                "--origin",
+                "synthetic-origin",
+                "--output",
+            ])
+            .arg(&snapshot)
+            .arg("--format=json"),
+    );
+
+    let destination = Sandbox::new();
+    fs::create_dir_all(destination.path("history")).unwrap();
+    let config = destination.private_file(
+        "history/config.toml",
+        b"[indexing]\nmode = \"auto\"\n[sources]\nautomatic = true\n",
+    );
+    destination.private_file(
+        "history/archive-root.json",
+        br#"{"archive_root_version":1}"#,
+    );
+    let before = fs::read(&config).unwrap();
+
+    let error = failure(
+        destination
+            .command()
+            .args(["archive", "restore"])
+            .arg(&snapshot)
+            .arg("--format=json"),
+    );
+    assert!(error["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("v2.6.0"));
+    assert_eq!(fs::read(config).unwrap(), before);
 }
 
 #[path = "hosted_history/archive_provenance.rs"]

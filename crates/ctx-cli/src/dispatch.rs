@@ -373,7 +373,10 @@ pub(crate) fn run_cli() -> Result<()> {
         Ok(database) => crate::unified_health::UnifiedHealth::inspect(database.as_deref()),
         Err(_) => crate::unified_health::UnifiedHealth::unavailable(),
     });
-    let daemon_autostart_trigger = command_daemon_autostart_trigger(&cli.command);
+    let daemon_autostart_trigger = match command_daemon_autostart_trigger(&cli.command) {
+        Some(_) if ctx_history_archive::is_archive_root(&data_root)? => None,
+        trigger => trigger,
+    };
     let operation_descriptor = command_operation_descriptor(&cli.command);
     let mut analytics_draft =
         ClientOperationDraft::from_descriptor(operation_descriptor, json_output);

@@ -19,6 +19,7 @@ pub(crate) enum ClaudeEventKind {
     Notice,
     ToolCall,
     ToolOutput,
+    QueueEnqueue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

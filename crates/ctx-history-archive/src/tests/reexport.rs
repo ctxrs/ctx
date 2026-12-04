@@ -17,7 +17,8 @@ fn root_marker_observation_is_read_only_and_rejects_present_invalid_markers() {
     assert!(!is_archive_root(&root).unwrap());
     for (bytes, valid) in [
         (br#"{"archive_root_version":1}"#.as_slice(), true),
-        (br#"{"archive_root_version":2}"#.as_slice(), false),
+        (br#"{"archive_root_version":2}"#.as_slice(), true),
+        (br#"{"archive_root_version":3}"#.as_slice(), false),
         (b"{".as_slice(), false),
     ] {
         fs::write(root.join("archive-root.json"), bytes).unwrap();
@@ -292,7 +293,7 @@ fn namespaces_coalesce_identical_members_but_conflicts_require_local_core_select
         ("first", options().binding, original),
         ("second", second.binding.clone(), corrected.clone()),
     ] {
-        let source = mapped_source(&binding, &old).unwrap();
+        let source = mapped_source_local(&binding, &old).unwrap();
         let selection = Selection {
             sources: [hex(&source.identity().digest())].into_iter().collect(),
             sessions: BTreeSet::new(),
@@ -307,9 +308,13 @@ fn namespaces_coalesce_identical_members_but_conflicts_require_local_core_select
     let selected = temp.path().join("by-local-session");
     let selection = Selection {
         sources: BTreeSet::new(),
-        sessions: [hex(&mapped_session(&second.binding, old.session_id)
-            .unwrap()
-            .digest())]
+        sessions: [hex(&mapped_session_local(
+            &second.binding,
+            "codex",
+            old.session_id,
+        )
+        .unwrap()
+        .digest())]
         .into_iter()
         .collect(),
     };
@@ -359,7 +364,7 @@ fn committed_pointers_require_bounded_owned_paths_and_original_revision_proof() 
     let receipt = restore(&archive, &root, &options()).unwrap();
     let index = VerifiedIndex::open_pinned(root.join("search/lexical")).unwrap();
     let certificate = index.try_manifest().unwrap().sources[0].clone();
-    let mapped = map_record(&options().binding, &member, original).unwrap();
+    let mapped = map_record_local(&options().binding, &member, original).unwrap();
     let output = temp.path().join("backup");
 
     // Losing the root marker must not select the lossy native-export branch.

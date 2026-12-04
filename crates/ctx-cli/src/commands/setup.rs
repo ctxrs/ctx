@@ -31,18 +31,23 @@ pub(crate) fn run_setup(
     config: &mut config::AppConfig,
     ui: &mut Ui,
 ) -> Result<()> {
+    let archive_owned = ctx_history_archive::is_archive_root(&data_root)?;
     let suppression_reason = daemon_autostart_suppression_reason();
     if args.semantic {
         super::semantic::set_semantic_policy(&data_root, config, true)?;
     }
-    CliHistoryConfigAdapter::new(&data_root, config).write_default_config()?;
+    if !archive_owned {
+        CliHistoryConfigAdapter::new(&data_root, config).write_default_config()?;
+    }
 
     let json_output = args.format.is_json();
-    let daemon_autostart_requested =
-        config.indexing_runs_daemon() && !args.no_daemon && suppression_reason.is_none();
+    let daemon_autostart_requested = !archive_owned
+        && config.indexing_runs_daemon()
+        && !args.no_daemon
+        && suppression_reason.is_none();
     let daemon_autostart_reason = if args.no_daemon {
         Some("explicit_opt_out")
-    } else if !config.indexing_runs_daemon() {
+    } else if archive_owned || !config.indexing_runs_daemon() {
         Some("daemon_disabled")
     } else {
         suppression_reason
@@ -58,15 +63,31 @@ pub(crate) fn run_setup(
     };
     let (refresh_request, refresh_error) = {
         let mut progress = setup_progress_reporter(ui, args.progress, json_output, quiet);
-        request_source_refresh(
-            &data_root,
-            config.indexing_runs_daemon(),
-            args.no_daemon,
-            args.wait,
-            false,
-            daemon_autostart_reason,
-            &mut progress,
-        )?
+        if archive_owned {
+            if args.wait && !args.no_daemon {
+                let pin = super::pin_restored_generation(&data_root)?;
+                crate::semantic::complete_attribution(&data_root, &pin, &mut progress)?;
+            }
+            (
+                json!({
+                    "status": "disabled",
+                    "reason": "archive_owned",
+                    "mode": if args.wait { "wait" } else { "background" },
+                    "daemon_available": false,
+                }),
+                None,
+            )
+        } else {
+            request_source_refresh(
+                &data_root,
+                config.indexing_runs_daemon(),
+                args.no_daemon,
+                args.wait,
+                false,
+                daemon_autostart_reason,
+                &mut progress,
+            )?
+        }
     };
     let mut source = source_epoch_status_report(&data_root, config)?;
     // Refresh admission can outlive the owner from the initial ready handoff.
@@ -224,7 +245,7 @@ fn setup_mode(
     refresh_health_status: &str,
 ) -> &'static str {
     match lexical_status {
-        "ready" if refresh_health_status == "ready" => "ready",
+        "ready" if refresh_health_status == "ready" || refresh_status == "disabled" => "ready",
         "pending" => "pending",
         "stale" => "stale",
         _ if refresh_status == "pending"
@@ -442,6 +463,15 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn archive_setup_requires_ready_core_even_when_refresh_is_disabled() {
+        assert_eq!(setup_mode("ready", "disabled", "unavailable"), "ready");
+        assert_eq!(
+            setup_mode("unavailable", "disabled", "unavailable"),
+            "unavailable"
+        );
+    }
 
     #[test]
     fn admitted_background_refresh_reports_pending_before_first_publication() {

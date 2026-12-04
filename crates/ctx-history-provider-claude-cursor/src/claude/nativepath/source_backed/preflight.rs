@@ -16,6 +16,7 @@ use super::{
     NATIVE_EVENT_KEY_NAMESPACE,
 };
 use crate::claude::nativepath::{
+    queue::{QueuePlan, QueueScan},
     record::{parse_native_record, ParsedClaudeRecord},
     rows::{
         ClaudeEventIdentity, ClaudeEventKind, ClaudePhysicalLocator, ClaudeRetainedRow,
@@ -217,8 +218,10 @@ pub(super) fn validate_source<L: BaseEventLookup>(
     certified_prefix_end: Option<u64>,
     append_base_lookup: Option<&L>,
     duplicate_plan: &mut ClaudeDuplicatePlan,
+    queue_plan: &mut QueuePlan,
 ) -> std::result::Result<bool, ClaudePreflightError> {
     duplicate_plan.clear();
+    let mut queue_scan = QueueScan::default();
     let mut identities = Vec::new();
     // A direct append resume does not replay the certified prefix. Any suffix
     // identity already present in the base index may supersede a certified
@@ -316,6 +319,11 @@ pub(super) fn validate_source<L: BaseEventLookup>(
                         ))
                     })?;
                 identities.extend(record_identities);
+                queue_scan.observe(
+                    &parsed.queue_observation,
+                    ordinal,
+                    parsed.rows.first().and_then(|row| row.body.as_deref()),
+                );
                 Ok(())
             },
         )?
@@ -360,6 +368,7 @@ pub(super) fn validate_source<L: BaseEventLookup>(
         }
         group_start = group_end;
     }
+    *queue_plan = queue_scan.finish();
     Ok(requires_replacement)
 }
 
@@ -369,7 +378,9 @@ pub(super) fn parsed_record_is_rejected(parsed: &ParsedClaudeRecord, binding: &B
         .as_deref()
         .filter(|session| !session.trim().is_empty())
         .is_some_and(|session| session != binding.key.root_session_id)
-        || (parsed.rows.is_empty() && !parsed.ignored_private_thinking)
+        || (parsed.rows.is_empty()
+            && !parsed.ignored_private_thinking
+            && !parsed.queue_observation.is_operation())
         || parsed.rows.len() > CLAUDE_MAX_RECORD_ROWS
 }
 

@@ -96,7 +96,7 @@ impl<'a> SourceBackedSemanticDocumentBuilder<'a> {
                     .map(parse_core_event_role)
                     .transpose()?,
                 "lite_turn".to_owned(),
-                Some(parse_core_provider(&record.provider)?),
+                parse_core_provider(&record.provider),
                 Some(record.source_format.clone()),
                 record.core_record.agent_scope,
                 literal_facts,
@@ -134,8 +134,19 @@ fn parse_core_event_role(value: &str) -> Result<EventRole> {
         .map_err(|error| anyhow!("invalid Core event role {value:?}: {error}"))
 }
 
-fn parse_core_provider(value: &str) -> Result<CaptureProvider> {
-    value
-        .parse()
-        .map_err(|error| anyhow!("invalid Core provider {value:?}: {error}"))
+fn parse_core_provider(value: &str) -> Option<CaptureProvider> {
+    value.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_core_provider;
+    use ctx_history_core::CaptureProvider;
+
+    #[test]
+    fn custom_provider_names_do_not_break_semantic_projection() {
+        assert_eq!(parse_core_provider("claude"), Some(CaptureProvider::Claude));
+        assert_eq!(parse_core_provider("archive"), None);
+        assert_eq!(parse_core_provider("plugin.example"), None);
+    }
 }

@@ -67,7 +67,24 @@ provider discovery stay off in that root; searches read its committed archive
 snapshot, including when `--refresh wait` is supplied. Reimporting the same content
 is a no-op. A corrected session requires `--expected-predecessors FILE`, a JSON
 object mapping that member's inventory path to its currently imported SHA-256.
+On a ready, manually indexed archive root, status and doctor report daemon
+refresh as disabled. Restore updates the searchable history.
+
 Missing sessions in a later archive do not delete earlier imports.
+
+Local `archive restore` preserves each archive member's original provider name
+and maps its parent, root, and delegated-session links within the destination
+namespace, archive origin, archive view, provider, and complete portable session
+identity. Restored records remain clearly archive-originated through
+`source_format: "ctx_archive_v1"` and `archive_provenance` with
+`label_authority: "archive_creator"`. Provider filters such as
+`--provider claude` work on restored history without treating creator labels as
+local authentication.
+
+Hosted history server uploads continue to use the conservative `archive`
+provider projection and clear provider-native session links. A root created by
+ctx 2.6.0 with that legacy projection must be replaced with a fresh
+archive-owned root before a 2.7.0 local restore.
 
 To preview or reclaim superseded owned archive payloads:
 

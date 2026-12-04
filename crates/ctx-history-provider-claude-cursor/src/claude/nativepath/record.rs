@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     privacy::{preflight_record, RawRecordPreflight},
+    queue::{is_human_prompt, parse_queue_record, QueueObservation},
     rows::{
         ClaudeEventIdentity, ClaudeEventKind, ClaudeNativeOrder, ClaudePhysicalLocator,
         ClaudeRetainedRow, ClaudeToolResult, ToolCallRequest,
@@ -53,6 +54,10 @@ struct SafeRecord {
     content: SafeContent,
     #[serde(default)]
     summary: Option<String>,
+    #[serde(rename = "isMeta", default)]
+    is_meta: Option<Value>,
+    #[serde(default)]
+    origin: Option<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -519,6 +524,7 @@ pub(super) struct ParsedClaudeRecord {
     pub(super) version: Option<String>,
     pub(super) git_branch: Option<String>,
     pub(super) ignored_private_thinking: bool,
+    pub(super) queue_observation: QueueObservation,
     pub(super) rows: Vec<ClaudeRetainedRow>,
 }
 
@@ -567,6 +573,39 @@ fn parse_native_record_inner(
 ) -> Result<ParsedClaudeRecord, serde_json::Error> {
     let preflight = preflight_record(bytes)?;
     let ownership = serde_json::from_slice(bytes)?;
+    if preflight.queue_operation {
+        let metadata: MetadataOnlyRecord = serde_json::from_slice(bytes)?;
+        let (queue_observation, body) = if preflight.duplicate_critical {
+            (QueueObservation::OtherOperation, None)
+        } else {
+            parse_queue_record(bytes)?
+        };
+        let mut rows = Vec::new();
+        if let Some(body) = body {
+            push_body_row(
+                &mut rows,
+                raw_ordinal,
+                locator,
+                None,
+                None,
+                ClaudeEventKind::QueueEnqueue,
+                None,
+                metadata.timestamp.clone(),
+                body,
+            );
+        }
+        return Ok(ParsedClaudeRecord {
+            ownership,
+            session_id: metadata.session_id,
+            timestamp: metadata.timestamp,
+            cwd: metadata.cwd,
+            version: metadata.version,
+            git_branch: metadata.git_branch,
+            ignored_private_thinking: false,
+            queue_observation,
+            rows,
+        });
+    }
     if preflight.explicit_result {
         let value: Value = serde_json::from_slice(bytes)?;
         let metadata = metadata_from_value(&value);
@@ -588,6 +627,7 @@ fn parse_native_record_inner(
             version: metadata.version,
             git_branch: metadata.git_branch,
             ignored_private_thinking: false,
+            queue_observation: QueueObservation::TurnBoundary,
             rows,
         });
     }
@@ -598,8 +638,27 @@ fn parse_native_record_inner(
     let cwd = record.cwd.clone();
     let version = record.version.clone();
     let git_branch = record.git_branch.clone();
+    let message = record.message.as_ref();
+    let role = message
+        .and_then(|message| message.role.as_deref())
+        .or(record.role.as_deref());
+    let content = message.map_or(&record.content, |message| &message.content);
+    let is_user = record.entry_type.as_deref() == Some("user")
+        && role == Some("user")
+        && record.role.as_deref().is_none_or(|role| role == "user")
+        && content.body.as_deref().is_some_and(|body| {
+            is_human_prompt(body, record.is_meta.as_ref(), record.origin.as_ref())
+        });
+    let is_turn = matches!(record.entry_type.as_deref(), Some("assistant" | "user"));
     let projection = retain_safe_record(record, raw_ordinal, locator);
     let rows = projection.rows;
+    let queue_observation = if is_user {
+        QueueObservation::UserPrompt
+    } else if is_turn {
+        QueueObservation::TurnBoundary
+    } else {
+        QueueObservation::Unrelated
+    };
     validate_row_count(&rows)?;
     Ok(ParsedClaudeRecord {
         ownership,
@@ -609,6 +668,7 @@ fn parse_native_record_inner(
         version,
         git_branch,
         ignored_private_thinking: projection.ignored_private_thinking,
+        queue_observation,
         rows,
     })
 }

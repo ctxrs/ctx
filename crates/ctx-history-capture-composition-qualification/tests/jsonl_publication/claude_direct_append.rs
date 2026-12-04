@@ -376,3 +376,6 @@ fn stored_v2_claude_checkpoint_triggers_one_replacement_then_resumes_with_v1() {
         &["lead", &kept, "after downgrade", "direct again"],
     );
 }
+
+#[path = "claude_queue.rs"]
+mod claude_queue;

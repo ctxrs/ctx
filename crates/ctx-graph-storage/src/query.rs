@@ -126,6 +126,7 @@ pub struct SearchResult {
     pub seeds: Vec<String>,
     pub estimated_tokens: usize,
     pub contexts: Vec<String>,
+    /// Includes `term_limit` when lexical search ranks a subset of query terms.
     pub truncation_reasons: Vec<String>,
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -197,7 +198,7 @@ pub(crate) fn query_extended(
         let seeds = if exact_only {
             vec![unique_filtered(&tx, text, options)?]
         } else {
-            rank_seeds(&tx, text, options)?
+            rank_seeds(&tx, text, options, &mut output)?
         };
         explore(&tx, seeds, options, &mut output)?;
         tx.commit()?;

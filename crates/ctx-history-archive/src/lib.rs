@@ -35,7 +35,8 @@ pub use prune::{prune, PruneReceipt};
 #[cfg(test)]
 pub(crate) use prune::{PruneStage, PruneTestHookGuard};
 pub use restore::{
-    is_archive_root, map_record, mapped_event, mapped_session, mapped_source, prepare_restore_root,
+    is_archive_root, map_record, map_record_local, mapped_event, mapped_event_local,
+    mapped_session, mapped_session_local, mapped_source, mapped_source_local, prepare_restore_root,
     restore, ImportBinding, RestoreOptions, RestoreReceipt,
 };
 pub use retained::{export_data_root, ExportReceipt};

@@ -46,7 +46,7 @@ pub use import_application::{run_import_application, ImportApplicationPort};
 pub use import_report::{
     import_completion_error, import_error_scope, import_failure_type, import_report_failure_type,
     import_report_json, import_report_outcome, render_import_report_human, resume_mode_name,
-    ImportFailureScope, ImportFailureType,
+    write_import_report, ImportFailureScope, ImportFailureType,
 };
 pub use list_events::{
     decode_cursor, event_query_error_value, event_range_page_value, list_events_error_code,

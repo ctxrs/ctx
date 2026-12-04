@@ -5,6 +5,9 @@ use std::{
     path::Path,
 };
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
+
 use anyhow::{anyhow, Context, Result};
 use ctx_history_platform::platform_security::{restrict_private_directory, restrict_private_file};
 #[cfg(unix)]
@@ -19,6 +22,8 @@ use super::super::{
 use super::durability::sync_directory;
 
 const MAX_RUNTIME_EXPANDED_BYTES: u64 = 1024 * 1024 * 1024;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[cfg(windows)]
 fn windows_powershell_path() -> Result<std::path::PathBuf> {
@@ -225,6 +230,7 @@ pub(super) fn extract_runtime_archive(
         .arg(version)
         .arg("-MaxExpandedBytes")
         .arg(runtime_expanded_size_limit().to_string());
+    command.creation_flags(CREATE_NO_WINDOW);
     process.sanitize_release_authority_env(&mut command);
     let output = command
         .output()
@@ -503,6 +509,7 @@ fn extract_semantic_zip(
         .arg(destination)
         .arg("-ContractPath")
         .arg(&contract_path);
+    command.creation_flags(CREATE_NO_WINDOW);
     process.sanitize_release_authority_env(&mut command);
     let output = command
         .output()

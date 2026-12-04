@@ -20,8 +20,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
+    queue::QueuePlan,
     record::parse_native_record,
-    rows::{ClaudePhysicalLocator, ClaudeRetainedRow, ClaudeSessionMetadata},
+    rows::{ClaudeEventKind, ClaudePhysicalLocator, ClaudeRetainedRow, ClaudeSessionMetadata},
     source::{classify_claude_path, claude_projects_root, ClaudeSessionKey, SessionLayout},
 };
 use crate::CLAUDE_PROJECTS_SOURCE_FORMAT;
@@ -50,10 +51,12 @@ const FALLBACK_EVENT_ID_DOMAIN: &[u8] = b"ctx-claude-fallback-event-id-v1\0";
 const LOGICAL_SESSION_KIND: &str = "claude-session";
 const LOGICAL_EVENT_KIND: &str = "claude-event";
 const SOURCE_SCHEMA_VARIANT: &str = "claude-nativepath-jsonl-v6";
-const PARSER_REVISION: &str = "claude-shared-jsonl-core-activity-v3-record-ownership";
+const PARSER_REVISION: &str = "claude-shared-jsonl-core-activity-v6-queue-notice";
 /// Provider checkpoint that admits a direct append resume. Checkpoints written
 /// before it existed carry no provider state and take the full path once.
 const APPEND_CHECKPOINT_V1: &str = "claude.append-checkpoint.v1";
+/// This source needs both sides of the append boundary to reconcile its queue.
+const APPEND_CHECKPOINT_UNSETTLED_QUEUE: &str = "claude.append-checkpoint.unsettled-queue";
 
 mod binding;
 mod discovery;
@@ -200,6 +203,7 @@ where
                 leaf.source_path().to_string_lossy(),
             ),
             duplicate_plan: ClaudeDuplicatePlan::default(),
+            queue_plan: QueuePlan::default(),
             force_replacement,
             append_base_lookup: match mode {
                 JsonlFamilyProjectionMode::CertifiedAppend => base_event_lookup.clone(),
@@ -230,6 +234,7 @@ struct ClaudeProjector<B: ProviderRuntimeBinding> {
     session: ClaudeSessionMetadata,
     rejections: JsonlRecordRejections,
     duplicate_plan: ClaudeDuplicatePlan,
+    queue_plan: QueuePlan,
     /// Forces a full replacement pass when `CertifiedAppend` receives an
     /// unrecognized provider checkpoint (for example after a downgrade).
     force_replacement: bool,
@@ -277,6 +282,7 @@ where
             certified_prefix_end,
             self.append_base_lookup.as_ref(),
             &mut self.duplicate_plan,
+            &mut self.queue_plan,
         )?;
         Ok(requires_replacement || self.force_replacement)
     }
@@ -383,7 +389,7 @@ where
             parsed.version.as_deref(),
             parsed.git_branch.as_deref(),
         );
-        if parsed.rows.is_empty() {
+        if parsed.rows.is_empty() || self.queue_plan.delivered(ordinal) {
             return Ok(());
         }
         for row in parsed.rows {
@@ -408,6 +414,13 @@ where
                         ),
                         ClaudeRowValidationError::Fatal(error) => error,
                     })?;
+            if row.kind == ClaudeEventKind::QueueEnqueue {
+                annotation.structured_content = Some(serde_json::json!({
+                    "type": "queue-operation",
+                    "operation": "enqueue",
+                    "cancellation_observed": self.queue_plan.canceled(ordinal),
+                }));
+            }
             annotation.structured_content = Some(serde_json::json!({
                 "entry": annotation.structured_content,
                 "record_ownership": parsed.ownership,
@@ -433,9 +446,12 @@ where
     }
 
     fn provider_checkpoint(&self) -> Result<Option<TypedKey>> {
-        TypedKey::utf8(APPEND_CHECKPOINT_V1)
-            .map(Some)
-            .map_err(contract)
+        let checkpoint = if self.queue_plan.unsettled {
+            APPEND_CHECKPOINT_UNSETTLED_QUEUE
+        } else {
+            APPEND_CHECKPOINT_V1
+        };
+        TypedKey::utf8(checkpoint).map(Some).map_err(contract)
     }
 
     fn rejected_records(&self) -> u64 {
