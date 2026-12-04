@@ -4,8 +4,7 @@ use std::{
 };
 
 use ctx_history_core::codex_session::{
-    codex_logical_session_id, CODEX_PROMPT_HISTORY_FORMAT, CODEX_REVERT_ROLLOUT_ANCHOR,
-    CODEX_ROLLOUT_FORMAT,
+    codex_logical_session_id, CODEX_PROMPT_HISTORY_FORMAT, CODEX_ROLLOUT_FORMAT,
 };
 
 use super::*;
@@ -122,19 +121,14 @@ impl VerifiedIndex {
         }
         // Reverted rollouts have distinct physical IDs even in a root with
         // no prompt history. Ordinary rollouts already carry the canonical ID.
+        // Source-format terms discover both ordinary and revision rollouts
+        // directly from the pinned Tantivy generation. This avoids expanding
+        // a flat-delta manifest merely to recover source aliases.
         if has_rollouts {
-            for certificate in &self.try_manifest()?.sources {
-                let source = certificate.observation().source();
-                if source.provider() == "codex"
-                    && source.source_format() == CODEX_ROLLOUT_FORMAT
-                    && matches!(source.anchor(), ctx_history_core::SourceAnchor::ProviderNative { namespace, .. } if namespace == CODEX_REVERT_ROLLOUT_ANCHOR)
-                {
-                    terms.push(Term::from_field_text(
-                        fields.source_key,
-                        &source_token(source),
-                    ));
-                }
-            }
+            terms.push(Term::from_field_text(
+                fields.source_format,
+                CODEX_ROLLOUT_FORMAT,
+            ));
         }
         terms.extend(
             self.archive_logical_sessions

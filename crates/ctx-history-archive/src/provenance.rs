@@ -178,9 +178,21 @@ fn local_codex_logical_sessions(
             }
             for certificate in certificates {
                 let source = certificate.observation().source();
-                if !crate::mapped_source(&binding, &member)?.exact_descriptor_eq(source) {
+                let projection =
+                    if crate::mapped_source(&binding, &member)?.exact_descriptor_eq(source) {
+                        Some(crate::mapped_source(&binding, &member)?)
+                    } else if crate::restore::provider_preserving_source(&binding, &member)?
+                        .exact_descriptor_eq(source)
+                    {
+                        Some(crate::restore::provider_preserving_source(
+                            &binding, &member,
+                        )?)
+                    } else {
+                        None
+                    };
+                let Some(projection) = projection else {
                     continue;
-                }
+                };
                 if member.sha256 != crate::hex(certificate.content_digest()) {
                     return Err(invalid(
                         "owned archive member differs from committed source",
@@ -197,7 +209,11 @@ fn local_codex_logical_sessions(
                     verified_aliases.insert(
                         source.identity().digest(),
                         (
-                            crate::mapped_session(&binding, portable)?,
+                            crate::restore::mapped_session_for_source(
+                                &binding,
+                                &projection,
+                                portable,
+                            )?,
                             format == CODEX_ROLLOUT_FORMAT,
                         ),
                     );

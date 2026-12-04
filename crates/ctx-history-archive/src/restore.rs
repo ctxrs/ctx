@@ -76,14 +76,36 @@ pub fn mapped_source(binding: &ImportBinding, member: &SessionMember) -> Result<
     source_for_session(binding, member.session_id)
 }
 
+/// Source projection used by native local restores that retain the original
+/// provider name while qualifying the imported destination identity.
+pub(crate) fn provider_preserving_source(
+    binding: &ImportBinding,
+    member: &SessionMember,
+) -> Result<SourceKey> {
+    member.validate()?;
+    source_for_session_with_provider(binding, member.session_id, member.source.provider())
+}
+
 fn source_for_session(binding: &ImportBinding, session: StableEntityId) -> Result<SourceKey> {
+    source_for_session_with_provider(binding, session, "archive")
+}
+
+fn source_for_session_with_provider(
+    binding: &ImportBinding,
+    session: StableEntityId,
+    provider: &str,
+) -> Result<SourceKey> {
     binding.validate()?;
     session.validate_contract()?;
     if session.entity_kind() != StableEntityKind::Session {
         return Err(invalid("expected a portable session identity"));
     }
     let mut hash = Sha256::new();
-    hash.update(b"ctx-archive-destination-v1\0");
+    hash.update(if provider == "archive" {
+        b"ctx-archive-destination-v1\0" as &[u8]
+    } else {
+        b"ctx-trusted-archive-destination-v1\0"
+    });
     for value in [
         &binding.namespace,
         &binding.identity.origin,
@@ -95,7 +117,7 @@ fn source_for_session(binding: &ImportBinding, session: StableEntityId) -> Resul
     hash.update(session.source_digest());
     hash.update(session.digest());
     Ok(SourceKey::derive(
-        "archive",
+        provider,
         "ctx_archive_v1",
         "retained_session",
         1,
@@ -107,6 +129,15 @@ fn source_for_session(binding: &ImportBinding, session: StableEntityId) -> Resul
 pub fn mapped_session(binding: &ImportBinding, session: StableEntityId) -> Result<StableEntityId> {
     let source = source_for_session(binding, session)?;
     session_for_source(&source, session)
+}
+
+pub(crate) fn mapped_session_for_source(
+    binding: &ImportBinding,
+    source: &SourceKey,
+    session: StableEntityId,
+) -> Result<StableEntityId> {
+    let canonical_source = source_for_session_with_provider(binding, session, source.provider())?;
+    session_for_source(&canonical_source, session)
 }
 
 pub(crate) fn session_for_source(

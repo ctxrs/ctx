@@ -166,6 +166,10 @@ impl CoreEventRangeCursor {
         &self.generation_id
     }
 
+    pub fn selection_digest(&self) -> [u8; 32] {
+        self.selection_digest
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn test_after(&self) -> EventRangeOrderKey {
