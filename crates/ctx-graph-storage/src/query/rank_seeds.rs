@@ -218,41 +218,6 @@ fn select_rank_terms(
         .collect())
 }
 
-#[cfg(test)]
-mod term_tests {
-    use super::*;
-
-    #[test]
-    fn prefix_cost_probes_stop_at_the_row_limit_and_share_the_ranking_budget() -> Result<()> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch(
-            "CREATE VIRTUAL TABLE node_search USING fts5(text);
-             WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<3000)
-             INSERT INTO node_search SELECT 'common' FROM n;
-             INSERT INTO node_search VALUES('rare');",
-        )?;
-        let mut examined = 0;
-        let terms = ["missing", "common", "rare"].map(str::to_owned).to_vec();
-        assert_eq!(
-            select_rank_terms(&conn, terms, Instant::now(), &mut examined)?,
-            ["rare", "common", "missing"]
-        );
-        assert_eq!(examined, MAX_PROBE_POSTINGS + 1);
-
-        let mut examined = MAX_RANK_POSTINGS - 1;
-        let failure =
-            select_rank_terms(&conn, vec!["common".into()], Instant::now(), &mut examined)
-                .unwrap_err();
-        assert_eq!(
-            failure
-                .downcast_ref::<QueryFailure>()
-                .map(|error| error.kind),
-            Some(QueryFailureKind::WorkLimit)
-        );
-        Ok(())
-    }
-}
-
 pub(super) fn truncate(output: &mut SearchResult, reason: &str) {
     output.graph.truncated = true;
     if !output.truncation_reasons.iter().any(|r| r == reason) {
@@ -516,4 +481,39 @@ pub(super) fn collect_unresolved(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod term_tests {
+    use super::*;
+
+    #[test]
+    fn prefix_cost_probes_stop_at_the_row_limit_and_share_the_ranking_budget() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE node_search USING fts5(text);
+             WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<3000)
+             INSERT INTO node_search SELECT 'common' FROM n;
+             INSERT INTO node_search VALUES('rare');",
+        )?;
+        let mut examined = 0;
+        let terms = ["missing", "common", "rare"].map(str::to_owned).to_vec();
+        assert_eq!(
+            select_rank_terms(&conn, terms, Instant::now(), &mut examined)?,
+            ["rare", "common", "missing"]
+        );
+        assert_eq!(examined, MAX_PROBE_POSTINGS + 1);
+
+        let mut examined = MAX_RANK_POSTINGS - 1;
+        let failure =
+            select_rank_terms(&conn, vec!["common".into()], Instant::now(), &mut examined)
+                .unwrap_err();
+        assert_eq!(
+            failure
+                .downcast_ref::<QueryFailure>()
+                .map(|error| error.kind),
+            Some(QueryFailureKind::WorkLimit)
+        );
+        Ok(())
+    }
 }
