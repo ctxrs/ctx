@@ -67,8 +67,13 @@ fn export_verify_restore_roundtrip_retains_missing_time_and_structured_content()
             view: "personal".to_owned(),
         },
     };
-    let id = ctx_history_archive::mapped_event(&binding, expected.session_id, expected.event_id)
-        .unwrap();
+    let id = ctx_history_archive::mapped_event_local(
+        &binding,
+        expected.source.provider(),
+        expected.session_id,
+        expected.event_id,
+    )
+    .unwrap();
     let index = VerifiedIndex::open_pinned(destination.path("history/search/lexical")).unwrap();
     let actual = index.core_record_by_id(id.as_uuid()).unwrap().unwrap();
     assert_eq!(actual.occurred_at_unix_ms, None);
@@ -427,7 +432,7 @@ impl Drop for WorkerCleanup<'_> {
 }
 
 #[test]
-fn trusted_restore_resolves_only_links_in_its_origin_and_view() {
+fn local_restore_resolves_only_links_in_its_origin_and_view() {
     const PARENT: &str = "019fb000-0000-7000-8000-000000000200";
     const CHILD_TEXT: &str = "meadow observatory child says <keep> & [literal]";
     let source = Sandbox::new();
@@ -526,21 +531,14 @@ fn trusted_restore_resolves_only_links_in_its_origin_and_view() {
     }
 
     let destination = Sandbox::new();
-    let restore = |archive: &str, origin: Option<&str>| {
+    let restore = |archive: &str| {
         let mut command = destination.command();
         command
             .args(["archive", "restore"])
             .arg(source.path(archive))
             .arg("--format=json");
-        if let Some(origin) = origin {
-            command.args(["--trusted-origin", origin]);
-        }
         command
     };
-    let mismatch = restore("child", Some("desktop")).assert().failure();
-    assert!(String::from_utf8_lossy(&mismatch.get_output().stderr)
-        .contains("trusted origin does not match the archive origin"));
-    assert!(!destination.path("history").exists());
 
     let load_events = |filter: &[&str]| {
         success(
@@ -550,7 +548,7 @@ fn trusted_restore_resolves_only_links_in_its_origin_and_view() {
                 .args(filter),
         )
     };
-    let child_receipt = success(&mut restore("child", Some("laptop")));
+    let child_receipt = success(&mut restore("child"));
     assert_eq!(child_receipt["receipt"]["imported_members"], 1);
     let first = load_events(&["--provider", "claude"]);
     let child = &first["events"][0];
@@ -569,28 +567,21 @@ fn trusted_restore_resolves_only_links_in_its_origin_and_view() {
         "archive_creator"
     );
 
-    success(&mut restore("other-parent", Some("desktop")));
-    success(&mut restore("other-view", Some("laptop")));
-    success(&mut restore("parent", None));
-    success(&mut restore("child", None));
+    success(&mut restore("other-parent"));
+    success(&mut restore("other-view"));
+    success(&mut restore("parent"));
+    success(&mut restore("child"));
     let before_parent = load_events(&[]);
     let before_parent = before_parent["events"].as_array().unwrap();
-    assert_eq!(before_parent.len(), 5);
+    assert_eq!(before_parent.len(), 4);
     assert!(before_parent
         .iter()
-        .all(|event| event["ctx_session_id"] != parent_id));
-    let untrusted = before_parent
+        .any(|event| event["ctx_session_id"] == parent_id));
+    assert!(before_parent
         .iter()
-        .filter(|event| event["provider"] == "archive");
-    assert_eq!(untrusted.clone().count(), 2);
-    for event in untrusted {
-        assert_eq!(event["archive_provenance"]["origin"], "laptop");
-        assert!(event["parent_ctx_session_id"].is_null());
-        assert!(event["root_ctx_session_id"].is_null());
-        assert!(event["session_relationship"].is_null());
-    }
+        .all(|event| event["provider"] == "claude"));
 
-    let parent_receipt = success(&mut restore("parent", Some("laptop")));
+    let parent_receipt = success(&mut restore("parent"));
     let sessions =
         success(
             destination
@@ -641,7 +632,7 @@ fn trusted_restore_resolves_only_links_in_its_origin_and_view() {
     );
     assert_eq!(matches["results"].as_array().unwrap().len(), 4);
     for archive in ["child", "parent"] {
-        let replay = success(&mut restore(archive, Some("laptop")));
+        let replay = success(&mut restore(archive));
         assert_eq!(replay["receipt"]["imported_members"], 0);
         assert_eq!(replay["receipt"]["unchanged_members"], 1);
         assert_eq!(

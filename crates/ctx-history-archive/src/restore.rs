@@ -47,7 +47,6 @@ pub struct RestoreOptions {
     /// SHA-256 revision. An absent member is never a request to remove anything.
     pub expected_predecessors: BTreeMap<String, String>,
     pub writer: WriterOptions,
-    trusted_origin: Option<String>,
 }
 
 impl RestoreOptions {
@@ -56,24 +55,6 @@ impl RestoreOptions {
             binding,
             expected_predecessors: BTreeMap::new(),
             writer: WriterOptions::default(),
-            trusted_origin: None,
-        }
-    }
-
-    /// Retain relationships and provider selection for an authenticated local archive.
-    /// The caller authenticates the archive independently before supplying its expected
-    /// origin. The manifest label alone grants no authority.
-    pub fn with_trusted_origin(mut self, origin: String) -> Result<Self> {
-        self.trusted_origin = Some(origin);
-        self.trusts_origin()?;
-        Ok(self)
-    }
-
-    fn trusts_origin(&self) -> Result<bool> {
-        match self.trusted_origin.as_deref() {
-            None => Ok(false),
-            Some(origin) if origin == self.binding.identity.origin => Ok(true),
-            Some(_) => Err(invalid("trusted origin does not match the archive origin")),
         }
     }
 }
@@ -92,13 +73,48 @@ pub struct RestoreReceipt {
 /// identity. The original source descriptor remains in the owned JSONL bytes.
 pub fn mapped_source(binding: &ImportBinding, member: &SessionMember) -> Result<SourceKey> {
     member.validate()?;
-    source_for_session(binding, member.session_id, None)
+    server_source_for_session(binding, member.session_id)
+}
+
+/// Map a local restore source while retaining the archive member's provider.
+pub fn mapped_source_local(binding: &ImportBinding, member: &SessionMember) -> Result<SourceKey> {
+    member.validate()?;
+    local_source_for_session(binding, member.source.provider(), member.session_id)
+}
+
+fn server_source_for_session(
+    binding: &ImportBinding,
+    session: StableEntityId,
+) -> Result<SourceKey> {
+    source_for_session(
+        binding,
+        session,
+        "archive",
+        b"ctx-archive-destination-v1\0",
+        false,
+    )
+}
+
+fn local_source_for_session(
+    binding: &ImportBinding,
+    provider: &str,
+    session: StableEntityId,
+) -> Result<SourceKey> {
+    source_for_session(
+        binding,
+        session,
+        provider,
+        b"ctx-archive-destination-v2\0",
+        true,
+    )
 }
 
 fn source_for_session(
     binding: &ImportBinding,
     session: StableEntityId,
-    origin_provider: Option<&str>,
+    provider: &str,
+    domain: &[u8],
+    include_provider: bool,
 ) -> Result<SourceKey> {
     binding.validate()?;
     session.validate_contract()?;
@@ -106,13 +122,6 @@ fn source_for_session(
         return Err(invalid("expected a portable session identity"));
     }
     let mut hash = Sha256::new();
-    // Distinct domains prevent an ordinary restore from supplying a trusted
-    // session or filling a trusted reference with the same portable identity.
-    let domain: &[u8] = if origin_provider.is_some() {
-        b"ctx-trusted-archive-destination-v1\0"
-    } else {
-        b"ctx-archive-destination-v1\0"
-    };
     hash.update(domain);
     for value in [
         &binding.namespace,
@@ -122,10 +131,16 @@ fn source_for_session(
         hash.update((value.len() as u64).to_be_bytes());
         hash.update(value.as_bytes());
     }
+    if include_provider {
+        hash.update((provider.len() as u64).to_be_bytes());
+        hash.update(provider.as_bytes());
+    }
+    // Source lineage and the complete portable session identity are both
+    // required so equal native IDs remain isolated across providers and views.
     hash.update(session.source_digest());
     hash.update(session.digest());
     Ok(SourceKey::derive(
-        origin_provider.unwrap_or("archive"),
+        provider,
         "ctx_archive_v1",
         "retained_session",
         1,
@@ -133,9 +148,19 @@ fn source_for_session(
     )?)
 }
 
-/// Map a portable session/reference entirely inside the trusted destination.
+/// Map a portable session/reference for the conservative hosted projection.
 pub fn mapped_session(binding: &ImportBinding, session: StableEntityId) -> Result<StableEntityId> {
-    let source = source_for_session(binding, session, None)?;
+    let source = server_source_for_session(binding, session)?;
+    session_for_source(&source, session)
+}
+
+/// Map a portable session/reference for a local provider-preserving restore.
+pub fn mapped_session_local(
+    binding: &ImportBinding,
+    provider: &str,
+    session: StableEntityId,
+) -> Result<StableEntityId> {
+    let source = local_source_for_session(binding, provider, session)?;
     session_for_source(&source, session)
 }
 
@@ -161,7 +186,23 @@ pub fn mapped_event(
     session: StableEntityId,
     event: StableEntityId,
 ) -> Result<StableEntityId> {
-    let source = source_for_session(binding, session, None)?;
+    let source = server_source_for_session(binding, session)?;
+    event_for_source(
+        &source,
+        session,
+        session_for_source(&source, session)?,
+        event,
+    )
+}
+
+/// Map an event citation for a local provider-preserving restore.
+pub fn mapped_event_local(
+    binding: &ImportBinding,
+    provider: &str,
+    session: StableEntityId,
+    event: StableEntityId,
+) -> Result<StableEntityId> {
+    let source = local_source_for_session(binding, provider, session)?;
     event_for_source(
         &source,
         session,
@@ -198,9 +239,7 @@ fn event_for_source(
 }
 
 /// Preserve content, optional timestamps, native IDs and activity exactly in the
-/// projection, while qualifying all identities. Imported lineage is retained
-/// only in original archive records: current Core relationship/copy fields mean
-/// provider-native evidence and cannot safely represent an uploaded claim.
+/// projection, while qualifying all identities.
 pub fn map_record(
     binding: &ImportBinding,
     member: &SessionMember,
@@ -208,6 +247,23 @@ pub fn map_record(
 ) -> Result<CoreRecord> {
     let source = mapped_source(binding, member)?;
     project_record(binding, member, &source, None, record)
+}
+
+/// Project a local restore record with its original provider and scoped
+/// provider-native parent/root relationships.
+pub fn map_record_local(
+    binding: &ImportBinding,
+    member: &SessionMember,
+    record: CoreRecord,
+) -> Result<CoreRecord> {
+    let source = mapped_source_local(binding, member)?;
+    project_record(
+        binding,
+        member,
+        &source,
+        Some(member.source.provider()),
+        record,
+    )
 }
 
 fn project_record(
@@ -232,7 +288,7 @@ fn project_record(
         // Native relationships stay within a provider. The referenced session's
         // full ID supplies its source digest even when its member arrives later.
         let map_reference = |session| {
-            let source = source_for_session(binding, session, Some(provider))?;
+            let source = local_source_for_session(binding, provider, session)?;
             session_for_source(&source, session)
         };
         record.parent_session_id = record.parent_session_id.map(map_reference).transpose()?;
@@ -261,13 +317,35 @@ pub fn restore(
     options.binding.validate()?;
     let manifest = io::verify(archive)?;
     manifest.require_identity(&options.binding.identity)?;
-    let trusted = options.trusts_origin()?;
     for (path, revision) in &options.expected_predecessors {
         if !crate::is_digest(revision) || !path.starts_with("members/") {
             return Err(invalid("invalid expected predecessor"));
         }
     }
     let _lock = prepare_restore_root(owned_root)?;
+    let index_root = owned_root.join("search/lexical");
+    let mut writer = GenerationWriter::open(&index_root, options.writer.clone())?
+        .into_writer()
+        .map_err(ArchiveError::MigrationRecovery)?;
+    if writer.base_manifest().is_some_and(|base| {
+        base.sources.iter().any(|source| {
+            let source = source.observation().source();
+            source.source_format() == "ctx_archive_v1" && source.provider() == "archive"
+        })
+    }) {
+        return Err(invalid(
+            "v2.6.0 archive-owned roots use provider=archive and cannot accept v2.7.0 provider-preserving local restores; restore into a fresh archive-owned data root",
+        ));
+    }
+    if writer.base_manifest().is_some_and(|base| {
+        base.sources
+            .iter()
+            .any(|source| source.observation().source().source_format() != "ctx_archive_v1")
+    }) {
+        return Err(invalid(
+            "archive restore cannot overwrite a native-owned Core index",
+        ));
+    }
     let archives = owned_root.join("archives");
     ensure_private_directory(&archives)?;
     ctx_history_index_generation::sync_directory(owned_root)?;
@@ -286,24 +364,10 @@ pub fn restore(
         fs::rename(stage.path(), &owned)?;
         ctx_history_index_generation::sync_directory(&archives)?;
     }
-    let index_root = owned_root.join("search/lexical");
-    let mut writer = GenerationWriter::open(&index_root, options.writer.clone())?
-        .into_writer()
-        .map_err(ArchiveError::MigrationRecovery)?;
-    if writer.base_manifest().is_some_and(|base| {
-        base.sources
-            .iter()
-            .any(|source| source.observation().source().source_format() != "ctx_archive_v1")
-    }) {
-        return Err(invalid(
-            "archive restore cannot overwrite a native-owned Core index",
-        ));
-    }
     let (mut imported_members, mut unchanged_members) = (0, 0);
     let mut used_predecessors = 0;
     io::visit_members(&owned, |member| {
-        let origin_provider = trusted.then(|| member.source.provider());
-        let source = source_for_session(&options.binding, member.session_id, origin_provider)?;
+        let source = mapped_source_local(&options.binding, &member)?;
         let prior = writer.base_manifest().and_then(|manifest| {
             manifest
                 .sources
@@ -342,13 +406,7 @@ pub fn restore(
         }
         writer.begin_source(source.clone())?;
         io::visit_records(&owned, &member, |record| {
-            writer.add_core_record(project_record(
-                &options.binding,
-                &member,
-                &source,
-                origin_provider,
-                record,
-            )?)?;
+            writer.add_core_record(map_record_local(&options.binding, &member, record)?)?;
             Ok(())
         })?;
         let digest = digest_bytes(&member.sha256)?;

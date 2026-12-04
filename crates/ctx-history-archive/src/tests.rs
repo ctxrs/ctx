@@ -256,7 +256,13 @@ fn faithful_owned_roundtrip_after_move_and_native_source_loss() {
     assert_eq!(index.document_count(), 5);
     assert_eq!(search_count(&index, "retainedneedle"), 1);
     for original in expected {
-        let id = mapped_event(&options().binding, original.session_id, original.event_id).unwrap();
+        let id = mapped_event_local(
+            &options().binding,
+            original.source.provider(),
+            original.session_id,
+            original.event_id,
+        )
+        .unwrap();
         let recovered = index.core_record_by_id(id.as_uuid()).unwrap().unwrap();
         assert_eq!(recovered.content, original.content);
         assert_eq!(recovered.occurred_at_unix_ms, original.occurred_at_unix_ms);
@@ -266,7 +272,26 @@ fn faithful_owned_roundtrip_after_move_and_native_source_loss() {
         assert_eq!(recovered.event_sequence, original.event_sequence);
         assert_eq!(recovered.role, original.role);
         assert_eq!(recovered.agent_scope, original.agent_scope);
-        assert!(recovered.parent_session_id.is_none());
+        if let Some(parent_session_id) = original.parent_session_id {
+            assert_eq!(
+                recovered.parent_session_id,
+                Some(
+                    mapped_session_local(
+                        &options().binding,
+                        original.source.provider(),
+                        parent_session_id,
+                    )
+                    .unwrap(),
+                )
+            );
+            assert_eq!(recovered.root_session_id, recovered.parent_session_id);
+            assert_eq!(
+                recovered.session_relationship,
+                original.session_relationship
+            );
+        } else {
+            assert!(recovered.parent_session_id.is_none());
+        }
         assert!(recovered.event_copy.is_none());
     }
 }
@@ -344,6 +369,8 @@ fn origins_views_and_server_namespaces_cannot_collide_or_spoof_foreign_reference
             proof: ProviderNativeCopyProof::NativeEventIdentity,
         });
         let mapped = map_record(binding, &member, foreign).unwrap();
+        assert_eq!(mapped.source.provider(), "archive");
+        assert_eq!(mapped.source.source_format(), "ctx_archive_v1");
         assert_ne!(mapped.source, original_mapped.source);
         assert_ne!(mapped.session_id, original_mapped.session_id);
         assert_ne!(mapped.event_id, original_mapped.event_id);

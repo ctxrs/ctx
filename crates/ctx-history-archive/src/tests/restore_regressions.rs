@@ -108,6 +108,63 @@ fn initialization_retry_is_locked_and_does_not_claim_unrelated_data() {
 }
 
 #[test]
+fn legacy_v26_archive_root_is_refused_before_copying_a_new_snapshot() {
+    let temp = tempdir().unwrap();
+    let original = record(&source(), "legacy", 1, "legacy root");
+    let archive = archive(temp.path(), std::slice::from_ref(&original));
+    let member = members(&archive).pop().unwrap();
+    let options = options();
+    let root = temp.path().join("legacy-root");
+    let _lock = prepare_restore_root(&root).unwrap();
+    let mut writer = GenerationWriter::open(root.join("search/lexical"), writer_options())
+        .unwrap()
+        .into_writer()
+        .unwrap();
+    let mapped = map_record(&options.binding, &member, original).unwrap();
+    writer.begin_source(mapped.source.clone()).unwrap();
+    writer.add_core_record(mapped).unwrap();
+    let observation = SourceObservation::new(
+        mapped_source(&options.binding, &member).unwrap(),
+        crate::provenance::OBSERVATION_KIND,
+        crate::retained::OwnedMember {
+            snapshot: "0".repeat(64),
+            member: member.path,
+            identity: None,
+        }
+        .encode(&options.binding.identity)
+        .unwrap(),
+    )
+    .unwrap();
+    writer
+        .certify_source(
+            CertifiedSource::certify(
+                observation.clone(),
+                observation,
+                "ctx-archive-v1",
+                [0; 32],
+                ScannedSourceCounts {
+                    complete_records: 1,
+                    retained_records: 1,
+                    indexed_documents: 1,
+                    ..ScannedSourceCounts::default()
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    writer.commit(|_| true).unwrap();
+    drop(_lock);
+
+    let error = restore(&archive, &root, &options).unwrap_err();
+    assert!(error.to_string().contains("v2.6.0"));
+    assert!(error.to_string().contains("fresh archive-owned data root"));
+    assert!(!root
+        .join("archives")
+        .join(verify(&archive).unwrap().snapshot_id().unwrap())
+        .exists());
+}
+
+#[test]
 fn many_small_sessions_replay_add_and_correct_without_changing_other_members() {
     let temp = tempdir().unwrap();
     let source = source();
@@ -174,7 +231,13 @@ fn many_small_sessions_replay_add_and_correct_without_changing_other_members() {
     let index = VerifiedIndex::open_pinned(root.join("search/lexical")).unwrap();
     assert_eq!(index.document_count(), 258);
     for original in records {
-        let id = mapped_event(&authorized.binding, original.session_id, original.event_id).unwrap();
+        let id = mapped_event_local(
+            &authorized.binding,
+            original.source.provider(),
+            original.session_id,
+            original.event_id,
+        )
+        .unwrap();
         let actual = index.core_record_by_id(id.as_uuid()).unwrap().unwrap();
         assert_eq!(actual.content, original.content);
     }
