@@ -39,17 +39,16 @@ pub(crate) fn run_setup(
     CliHistoryConfigAdapter::new(&data_root, config).write_default_config()?;
 
     let json_output = args.format.is_json();
-    let daemon_autostart_requested = !archive_owned
-        && config.indexing_runs_daemon()
-        && !args.no_daemon
-        && suppression_reason.is_none();
-    let daemon_autostart_reason = if args.no_daemon {
+    let daemon_autostart_reason = if archive_owned {
+        Some("archive_owned")
+    } else if args.no_daemon {
         Some("explicit_opt_out")
-    } else if archive_owned || !config.indexing_runs_daemon() {
+    } else if !config.indexing_runs_daemon() {
         Some("daemon_disabled")
     } else {
         suppression_reason
     };
+    let daemon_autostart_requested = daemon_autostart_reason.is_none();
     let mut daemon_handoff = if daemon_autostart_requested {
         Some(autostart_daemon_for_setup_and_wait(
             &data_root,
@@ -59,17 +58,7 @@ pub(crate) fn run_setup(
     } else {
         None
     };
-    let (refresh_request, refresh_error) = if archive_owned {
-        (
-            json!({
-                "status": "disabled",
-                "reason": "archive_owned",
-                "mode": if args.wait { "wait" } else { "background" },
-                "daemon_available": false,
-            }),
-            None,
-        )
-    } else {
+    let (refresh_request, refresh_error) = {
         let mut progress = setup_progress_reporter(ui, args.progress, json_output, quiet);
         request_source_refresh(
             &data_root,
@@ -263,15 +252,12 @@ fn request_source_refresh(
     daemon_unavailable_reason: Option<&str>,
     progress: &mut ProgressReporter<'_>,
 ) -> Result<(Value, Option<anyhow::Error>)> {
-    if no_daemon || (!daemon_enabled && !wait) {
+    let archive_owned = daemon_unavailable_reason == Some("archive_owned");
+    if archive_owned || no_daemon || (!daemon_enabled && !wait) {
         return Ok((
             json!({
-                "status": "unavailable",
-                "reason": if no_daemon {
-                    "explicit_opt_out"
-                } else {
-                    "daemon_disabled"
-                },
+                "status": if archive_owned { "disabled" } else { "unavailable" },
+                "reason": daemon_unavailable_reason.unwrap_or("daemon_disabled"),
                 "mode": if wait { "wait" } else { "background" },
                 "daemon_available": false,
             }),
