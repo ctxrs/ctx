@@ -1,11 +1,17 @@
 use super::*;
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 pub(super) fn git(project: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(project)
-        .args(args)
-        .output()?;
+    let mut command = Command::new("git");
+    command.arg("-C").arg(project).args(args);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let output = command.output()?;
     ensure!(
         output.status.success(),
         "Git {} failed: {}",

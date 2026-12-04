@@ -8,6 +8,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// TempDir defaults to 0777 masked by umask on Unix. Provider inputs need an
 /// owner-only directory from creation, including before request files exist.
 pub(super) fn private_tempdir() -> Result<tempfile::TempDir> {
@@ -142,6 +148,8 @@ pub(super) fn run_provider_until(
         .stdin(Stdio::from(in_file))
         .stdout(Stdio::from(stdout.try_clone()?))
         .stderr(Stdio::from(stderr.try_clone()?));
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
