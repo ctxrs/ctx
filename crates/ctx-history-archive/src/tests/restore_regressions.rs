@@ -8,6 +8,65 @@ fn private_file(path: &Path, contents: &[u8]) {
     file.sync_all().unwrap();
 }
 
+fn copy_fixture(from: &Path, to: &Path) {
+    ensure_private_directory(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let destination = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_fixture(&entry.path(), &destination);
+        } else {
+            private_file(&destination, &fs::read(entry.path()).unwrap());
+            if matches!(
+                destination.extension().and_then(|ext| ext.to_str()),
+                Some("fast" | "fieldnorm" | "idx" | "pos" | "store" | "term")
+            ) {
+                let mut permissions = destination.metadata().unwrap().permissions();
+                permissions.set_readonly(true);
+                fs::set_permissions(destination, permissions).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn additive_restore_preserves_members_during_lexical_schema_upgrade() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("restored");
+    copy_fixture(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/schema-23/root"),
+        &root,
+    );
+    let index_root = root.join("search/lexical");
+    let old = VerifiedIndex::open_pinned(&index_root).unwrap();
+    let manifest = old.try_manifest().unwrap();
+    assert_eq!(manifest.lexical_schema_version, 23);
+    assert_eq!(manifest.sources.len(), 1);
+    assert_eq!(search_count(&old, "firstarchivemarker"), 1);
+    let certificate = manifest.sources[0].clone();
+    drop(old);
+
+    let second = archive(
+        temp.path(),
+        &[record(
+            &source(),
+            "second session",
+            1,
+            "secondarchivemarker",
+        )],
+    );
+    let receipt = restore(&second, &root, &options()).unwrap();
+    let upgraded = VerifiedIndex::open_pinned(&index_root).unwrap();
+    let manifest = upgraded.try_manifest().unwrap();
+    assert_eq!(manifest.lexical_schema_version, 24);
+    assert_eq!(upgraded.generation_id(), receipt.generation_id);
+    assert_eq!(receipt.imported_members, 1);
+    assert_eq!(search_count(&upgraded, "firstarchivemarker"), 1);
+    assert_eq!(search_count(&upgraded, "secondarchivemarker"), 1);
+    assert_eq!(manifest.sources.len(), 2);
+    assert!(manifest.sources.contains(&certificate));
+}
+
 #[test]
 fn interrupted_initialization_retries_at_each_marker_boundary() {
     let temp = tempdir().unwrap();

@@ -17,6 +17,8 @@ DEPS = [
     "//crates/ctx-history-platform:lib",
 ]
 
+SCHEMA_23_FIXTURE = glob(["tests/fixtures/schema-23/root/**"])
+
 rust_library(
     name = "lib",
     srcs = glob(["src/**/*.rs"], exclude = RUST_PROD_SRC_EXCLUDES),
@@ -31,17 +33,20 @@ rust_library(
 ctx_rust_test(
     name = "unit_tests",
     srcs = glob(["src/**/*.rs"]),
+    data = SCHEMA_23_FIXTURE,
     crate_name = "ctx_history_archive",
     crate_root = "src/lib.rs",
     edition = crate_edition(),
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
     deps = all_crate_deps(normal = True, normal_dev = True) + DEPS,
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    rustc_env = {"CARGO_MANIFEST_DIR": "crates/ctx-history-archive"},
 )
 
 ctx_rust_test(
     name = "large_history_tests",
     srcs = glob(["src/**/*.rs"]),
+    data = SCHEMA_23_FIXTURE,
     crate_name = "ctx_history_archive_large_history",
     crate_root = "src/lib.rs",
     edition = crate_edition(),
@@ -54,6 +59,7 @@ ctx_rust_test(
     ],
     deps = all_crate_deps(normal = True, normal_dev = True) + DEPS,
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    rustc_env = {"CARGO_MANIFEST_DIR": "crates/ctx-history-archive"},
     tags = ["tier-nightly"],
     timeout = "long",
 )

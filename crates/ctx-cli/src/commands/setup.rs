@@ -31,6 +31,7 @@ pub(crate) fn run_setup(
     config: &mut config::AppConfig,
     ui: &mut Ui,
 ) -> Result<()> {
+    let archive_owned = ctx_history_archive::is_archive_root(&data_root)?;
     let suppression_reason = daemon_autostart_suppression_reason();
     if args.semantic {
         super::semantic::set_semantic_policy(&data_root, config, true)?;
@@ -38,11 +39,13 @@ pub(crate) fn run_setup(
     CliHistoryConfigAdapter::new(&data_root, config).write_default_config()?;
 
     let json_output = args.format.is_json();
-    let daemon_autostart_requested =
-        config.indexing_runs_daemon() && !args.no_daemon && suppression_reason.is_none();
+    let daemon_autostart_requested = !archive_owned
+        && config.indexing_runs_daemon()
+        && !args.no_daemon
+        && suppression_reason.is_none();
     let daemon_autostart_reason = if args.no_daemon {
         Some("explicit_opt_out")
-    } else if !config.indexing_runs_daemon() {
+    } else if archive_owned || !config.indexing_runs_daemon() {
         Some("daemon_disabled")
     } else {
         suppression_reason
@@ -56,7 +59,17 @@ pub(crate) fn run_setup(
     } else {
         None
     };
-    let (refresh_request, refresh_error) = {
+    let (refresh_request, refresh_error) = if archive_owned {
+        (
+            json!({
+                "status": "disabled",
+                "reason": "archive_owned",
+                "mode": if args.wait { "wait" } else { "background" },
+                "daemon_available": false,
+            }),
+            None,
+        )
+    } else {
         let mut progress = setup_progress_reporter(ui, args.progress, json_output, quiet);
         request_source_refresh(
             &data_root,
@@ -87,6 +100,8 @@ pub(crate) fn run_setup(
         .unwrap_or("unavailable");
     let mode = if refresh_error.is_some() {
         "unavailable"
+    } else if archive_owned && source.report["lexical"]["search_available"] == true {
+        "ready"
     } else {
         setup_mode(
             lexical_status,

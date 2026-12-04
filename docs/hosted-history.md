@@ -65,7 +65,9 @@ ctx --data-root ./recovered-history search "database migration"
 Choose a new or previously archive-owned data root. Automatic indexing and
 provider discovery stay off in that root; searches read its committed archive
 snapshot, including when `--refresh wait` is supplied. Reimporting the same content
-is a no-op. A corrected session requires `--expected-predecessors FILE`, a JSON
+is a no-op on the current lexical schema. The first restore after a lexical
+schema upgrade rebuilds the projection and retains the previous archive members.
+A corrected session requires `--expected-predecessors FILE`, a JSON
 object mapping that member's inventory path to its currently imported SHA-256.
 Missing sessions in a later archive do not delete earlier imports.
 

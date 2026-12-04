@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 use ctx_history_core::{
     derive_event_id, derive_session_id, CertifiedSource, EventIdentityInput, NativeItemKey,
@@ -12,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     hex, invalid, io, ArchiveError, ArchiveIdentity, CoreRecord, Result, SessionMember, SourceKey,
-    StableEntityId,
+    StableEntityId, VerifiedIndex,
 };
 
 /// Authority supplied by the destination, never inferred from archive fields.
@@ -222,28 +226,45 @@ pub fn restore(
     let mut writer = GenerationWriter::open(&index_root, options.writer.clone())?
         .into_writer()
         .map_err(ArchiveError::MigrationRecovery)?;
-    if writer.base_manifest().is_some_and(|base| {
-        base.sources
-            .iter()
-            .any(|source| source.observation().source().source_format() != "ctx_archive_v1")
-    }) {
+    // A schema upgrade starts with an empty writer. The pinned predecessor
+    // still owns the retained Core records and source certificates.
+    let predecessor = writer
+        .requires_full_rebuild()
+        .then(|| VerifiedIndex::open_pinned(&index_root))
+        .transpose()?;
+    let predecessor_manifest = predecessor
+        .as_ref()
+        .map(VerifiedIndex::try_manifest)
+        .transpose()?;
+    if predecessor_manifest
+        .or_else(|| writer.base_manifest())
+        .is_some_and(|base| {
+            base.sources
+                .iter()
+                .any(|source| source.observation().source().source_format() != "ctx_archive_v1")
+        })
+    {
         return Err(invalid(
             "archive restore cannot overwrite a native-owned Core index",
         ));
     }
     let (mut imported_members, mut unchanged_members) = (0, 0);
     let mut used_predecessors = 0;
+    let mut imported_sources = BTreeSet::new();
     io::visit_members(&owned, |member| {
         let source = mapped_source(&options.binding, &member)?;
-        let prior = writer.base_manifest().and_then(|manifest| {
-            manifest
-                .sources
-                .binary_search_by_key(&source.identity().digest(), |certificate| {
-                    certificate.observation().source().identity().digest()
-                })
-                .ok()
-                .and_then(|position| manifest.sources.get(position))
-        });
+        let source_digest = source.identity().digest();
+        let prior = predecessor_manifest
+            .or_else(|| writer.base_manifest())
+            .and_then(|manifest| {
+                manifest
+                    .sources
+                    .binary_search_by_key(&source_digest, |certificate| {
+                        certificate.observation().source().identity().digest()
+                    })
+                    .ok()
+                    .and_then(|position| manifest.sources.get(position))
+            });
         let has_labels = prior.is_some_and(|certificate| {
             certificate.observation().revision_kind() == crate::provenance::OBSERVATION_KIND
         });
@@ -300,11 +321,38 @@ pub fn restore(
                 ..ScannedSourceCounts::default()
             },
         )?)?;
+        if predecessor.is_some() {
+            imported_sources.insert(source_digest);
+        }
         imported_members += 1;
         Ok(())
     })?;
     if used_predecessors != options.expected_predecessors.len() {
         return Err(invalid("correction authority names an absent member"));
+    }
+    if let Some((index, manifest)) = predecessor.as_ref().zip(predecessor_manifest) {
+        for certificate in &manifest.sources {
+            let source = certificate.observation().source();
+            if imported_sources.contains(&source.identity().digest()) {
+                continue;
+            }
+            writer.begin_source(source.clone())?;
+            let mut cursor = None;
+            loop {
+                let page = index.stored_core_source_event_page(source, cursor.as_ref(), 64)?;
+                for event in page.items {
+                    writer.add_core_record(event.core_record)?;
+                }
+                if page.terminal {
+                    break;
+                }
+                cursor = Some(
+                    page.next_cursor
+                        .ok_or_else(|| invalid("Core source page made no progress"))?,
+                );
+            }
+            writer.certify_source(certificate.clone())?;
+        }
     }
     let generation_id = if imported_members == 0 && writer.base_generation_id().is_some() {
         writer.base_generation_id().unwrap_or_default().to_owned()
