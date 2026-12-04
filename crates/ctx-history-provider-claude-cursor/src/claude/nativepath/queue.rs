@@ -153,7 +153,7 @@ impl QueueScan {
     ) {
         match observation {
             QueueObservation::Enqueue(content) => {
-                self.dequeued.clear();
+                self.dequeued.retain(|entry| entry.retained);
                 self.pending.push_back(Enqueue {
                     ordinal,
                     content: *content,
@@ -168,7 +168,7 @@ impl QueueScan {
                 if let Some(body) = body {
                     self.match_delivery(body);
                 }
-                self.dequeued.clear();
+                self.dequeued.retain(|entry| entry.retained);
             }
             QueueObservation::TurnBoundary => self.dequeued.clear(),
             _ => {}
@@ -207,18 +207,18 @@ impl QueueScan {
                     .filter(|entry| entry.retained)
                     .map(|entry| entry.ordinal),
             );
+            self.dequeued.clear();
             return;
         }
 
         let content = QueueContent::new(body);
-        let mut matches = self
+        if let Some(index) = self
             .dequeued
             .iter()
-            .filter(|entry| entry.content == Some(content));
-        if let Some(entry) = matches.next() {
-            if entry.retained && matches.next().is_none() {
-                self.plan.delivered.insert(entry.ordinal);
-            }
+            .position(|entry| entry.retained && entry.content == Some(content))
+        {
+            let entry = self.dequeued.remove(index);
+            self.plan.delivered.insert(entry.ordinal);
         }
     }
 

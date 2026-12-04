@@ -73,7 +73,7 @@ fn claude_queue_reconciles_delivery_without_losing_repeated_submissions() {
     assert_eq!(records[3].event_type, "message");
     for index in [1, 5, 7, 8] {
         let row = &records[index];
-        assert_eq!(row.event_type, "queue_enqueue");
+        assert_eq!(row.event_type, "notice");
         assert_eq!(row.role, None);
         assert_eq!(row.occurred_at_unix_ms, Some(1_767_261_600_000));
         let entry = &row.content.structured_content.as_ref().unwrap()["entry"];
@@ -103,7 +103,7 @@ fn claude_queue_replaces_a_late_delivery_and_replays_with_stable_identity() {
         &pending,
         &["example first prompt", &kept, "late delivery marker"],
     );
-    assert_eq!(pending[2].event_type, "queue_enqueue");
+    assert_eq!(pending[2].event_type, "notice");
 
     f.append("user", "delivered-late", "late delivery marker");
     f.incremental_ok();
@@ -174,7 +174,7 @@ fn claude_queue_preserves_explicit_human_literal_control_tags() {
     f.cold_ok();
     let pending = f.records();
     assert_literal_bodies(&pending, &["example first prompt", literal]);
-    assert_eq!(pending[1].event_type, "queue_enqueue");
+    assert_eq!(pending[1].event_type, "notice");
 
     append_transcript(
         &f.transcript,
@@ -191,8 +191,8 @@ fn claude_queue_preserves_explicit_human_literal_control_tags() {
     );
     assert_eq!(records[1].event_type, "message");
     assert_ne!(records[1].event_id, pending[1].event_id);
-    assert_eq!(records[2].event_type, "queue_enqueue");
-    assert_eq!(records[3].event_type, "queue_enqueue");
+    assert_eq!(records[2].event_type, "notice");
+    assert_eq!(records[3].event_type, "notice");
     assert_ne!(records[2].event_id, records[3].event_id);
     f.incremental_ok();
     assert_eq!(f.records(), records);
@@ -205,4 +205,41 @@ fn claude_queue_preserves_explicit_human_literal_control_tags() {
         indexed_records(&replay_index, CaptureProvider::Claude, f.session),
         records
     );
+}
+
+#[test]
+fn claude_queue_matches_identical_deliveries_fifo_and_retains_excess() {
+    let delivered = ClaudeFixture::new("example-identical-deliveries");
+    write_transcript(
+        &delivered.transcript,
+        &[
+            queue("enqueue", Some("same prompt")),
+            queue("enqueue", Some("same prompt")),
+            queue("dequeue", None),
+            queue("dequeue", None),
+            delivered.msg("user", "first-delivery", "same prompt"),
+            delivered.msg("user", "second-delivery", "same prompt"),
+        ],
+    );
+    delivered.cold_ok();
+    let records = delivered.records();
+    assert_literal_bodies(&records, &["same prompt", "same prompt"]);
+    assert!(records.iter().all(|record| record.event_type == "message"));
+
+    let one_delivery = ClaudeFixture::new("example-identical-excess");
+    write_transcript(
+        &one_delivery.transcript,
+        &[
+            queue("enqueue", Some("same prompt")),
+            queue("enqueue", Some("same prompt")),
+            queue("dequeue", None),
+            queue("dequeue", None),
+            one_delivery.msg("user", "only-delivery", "same prompt"),
+        ],
+    );
+    one_delivery.cold_ok();
+    let records = one_delivery.records();
+    assert_literal_bodies(&records, &["same prompt", "same prompt"]);
+    assert_eq!(records[0].event_type, "notice");
+    assert_eq!(records[1].event_type, "message");
 }
