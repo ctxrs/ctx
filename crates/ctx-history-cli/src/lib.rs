@@ -107,7 +107,7 @@ pub use request::{
     SessionsRequest, SetupRequest, ShowRequest, SourceIndexRequest, SourcesRequest, TranscriptMode,
 };
 pub use search_filters::parse_since_filter;
-pub use semantic::source_epoch_status_report;
+pub use semantic::report_archive_refresh;
 pub use transcript::{shell_quote_arg, write_output, TranscriptOutput};
 
 /// Marks a failure whose command-specific output has already been written.

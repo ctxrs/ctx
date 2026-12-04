@@ -437,7 +437,12 @@ pub(crate) fn source_epoch_status_report(
     config: &ctx_app_config::AppConfig,
 ) -> Result<ctx_daemon_cli::SourceEpochStatus> {
     let mut source =
-        ctx_history_cli::source_epoch_status_report(data_root, &daemon_cli_config(config))?;
+        ctx_daemon_cli::source_epoch_status_report(data_root, &daemon_cli_config(config))?;
+    ctx_history_cli::report_archive_refresh(
+        data_root,
+        config.indexing_runs_daemon(),
+        &mut source.report,
+    )?;
     let maintenance = ctx_daemon_cli::attribution_maintenance_status(data_root);
     source.report["attribution"] = match ctx_attribution::readiness(data_root) {
         Ok(mut status) => {
