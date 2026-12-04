@@ -73,6 +73,7 @@ pub(super) fn run_prepared(
     observation.phase = GraphPhase::Detect;
     let scan = prepare_scan(&root, &db, options, true, reusable, None)?;
     if !options.force
+        && !store.search_projection_needs_update()?
         && let Some(proof) = &scan.proof
         && let Some(database) = database_identity(&db)
     {

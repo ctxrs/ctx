@@ -59,6 +59,12 @@ impl Store {
         })
     }
 
+    /// Whether an index write must refresh the search projection even when
+    /// the source files have not changed.
+    pub fn search_projection_needs_update(&self) -> Result<bool> {
+        Ok(search_version(&self.conn)? != Some(SEARCH_VERSION))
+    }
+
     /// Prepare a native index publish for a large all-or-nothing write.
     ///
     /// Native indexing owns the database while it publishes a scan. Rollback

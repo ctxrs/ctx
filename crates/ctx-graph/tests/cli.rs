@@ -206,7 +206,20 @@ fn graph_search_matches_bilingual_document_headings() {
     )
     .unwrap();
     fs::write(root.join("clients.md"), "# Configuring clients\n").unwrap();
-    success(cli(root, &["index", ".", "--no-semantic", "--json"]));
+    let index = || success(cli(root, &["index", ".", "--no-semantic", "--json"]));
+    let initial = index();
+    let conn = rusqlite::Connection::open(root.join(".graf/index.db")).unwrap();
+    conn.execute("UPDATE metadata SET search_version=5", [])
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        index()["generation"],
+        initial["generation"].as_u64().unwrap() + 1
+    );
+    assert_eq!(
+        index()["generation"],
+        initial["generation"].as_u64().unwrap() + 1
+    );
 
     for (query, heading) in [
         ("как откатить релизы", "Откати релиз"),
