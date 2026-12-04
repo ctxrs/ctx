@@ -178,19 +178,17 @@ fn local_codex_logical_sessions(
             }
             for certificate in certificates {
                 let source = certificate.observation().source();
-                let projection =
-                    if crate::mapped_source(&binding, &member)?.exact_descriptor_eq(source) {
-                        Some(crate::mapped_source(&binding, &member)?)
-                    } else if crate::restore::provider_preserving_source(&binding, &member)?
-                        .exact_descriptor_eq(source)
-                    {
-                        Some(crate::restore::provider_preserving_source(
-                            &binding, &member,
-                        )?)
-                    } else {
-                        None
-                    };
-                let Some(projection) = projection else {
+                // Existing roots may contain hosted v1 projections, while
+                // current local restores retain the member provider in v2.
+                // Match the committed source descriptor before deriving its
+                // logical-session alias so both generations remain readable.
+                let hosted = crate::mapped_source(&binding, &member)?;
+                let local = crate::mapped_source_local(&binding, &member)?;
+                let projection = if hosted.exact_descriptor_eq(source) {
+                    hosted
+                } else if local.exact_descriptor_eq(source) {
+                    local
+                } else {
                     continue;
                 };
                 if member.sha256 != crate::hex(certificate.content_digest()) {
@@ -209,11 +207,7 @@ fn local_codex_logical_sessions(
                     verified_aliases.insert(
                         source.identity().digest(),
                         (
-                            crate::restore::mapped_session_for_source(
-                                &binding,
-                                &projection,
-                                portable,
-                            )?,
+                            crate::restore::session_for_source(&projection, portable)?,
                             format == CODEX_ROLLOUT_FORMAT,
                         ),
                     );
