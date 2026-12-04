@@ -67,6 +67,9 @@ provider discovery stay off in that root; searches read its committed archive
 snapshot, including when `--refresh wait` is supplied. Reimporting the same content
 is a no-op. A corrected session requires `--expected-predecessors FILE`, a JSON
 object mapping that member's inventory path to its currently imported SHA-256.
+On a ready, manually indexed archive root, status and doctor report daemon
+refresh as disabled. Restore updates the searchable history.
+
 Missing sessions in a later archive do not delete earlier imports.
 
 To preview or reclaim superseded owned archive payloads:

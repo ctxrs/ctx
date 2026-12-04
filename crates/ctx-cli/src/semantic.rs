@@ -438,6 +438,16 @@ pub(crate) fn source_epoch_status_report(
 ) -> Result<ctx_daemon_cli::SourceEpochStatus> {
     let mut source =
         ctx_daemon_cli::source_epoch_status_report(data_root, &daemon_cli_config(config))?;
+    if !config.indexing_runs_daemon()
+        && source.archive_sources_only
+        && source.report["lexical"]["status"] == "ready"
+        && source.report["refresh"]["reason"] == "daemon_unavailable"
+        && ctx_history_archive::is_archive_root(data_root)?
+    {
+        // Archive restore publishes Core directly, without a daemon refresh job.
+        source.report["refresh"] =
+            serde_json::json!({"status": "disabled", "reason": "archive_owned"});
+    }
     let maintenance = ctx_daemon_cli::attribution_maintenance_status(data_root);
     source.report["attribution"] = match ctx_attribution::readiness(data_root) {
         Ok(mut status) => {
