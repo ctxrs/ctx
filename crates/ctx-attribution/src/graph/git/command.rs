@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::process::CommandExt as _;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
 
 use crate::git_executable::GitExecutable;
 use crate::query::QueryError;
@@ -16,6 +18,8 @@ pub(super) const MAX_GIT_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) const MAX_GIT_IDENTITY_BYTES: u64 = 8 * 1024;
 pub(super) const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const GIT_WAIT_POLL: Duration = Duration::from_millis(5);
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub(super) fn require_git_success<'a>(
     git_executable: &GitExecutable,
@@ -222,6 +226,8 @@ pub(super) fn run_git_with_timeout<'a>(
 }
 
 fn spawn_git(command: &mut Command) -> Result<std::process::Child, QueryError> {
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
     command.spawn().map_err(|_| QueryError::GitUnavailable)
 }
 
