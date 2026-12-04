@@ -8,7 +8,7 @@ use ctx_history_capture::{
 use crate::{import_presentation::source_json, output::compact_json};
 use ctx_terminal::{
     fields, hint, outcome, section, Action, Document, Field, Hint, Outcome, OutcomeState,
-    RenderContext,
+    RenderContext, Ui,
 };
 
 pub fn import_report_outcome(totals: &ImportTotals) -> (&'static str, &'static str) {
@@ -53,6 +53,20 @@ pub fn import_completion_error(report: &IngestReport) -> Option<anyhow::Error> {
         );
         anyhow::anyhow!("{failures}{detail}")
     })
+}
+
+/// Writes the standard import result and returns its completion status.
+pub fn write_import_report(report: &IngestReport, json: bool, ui: &mut Ui) -> anyhow::Result<()> {
+    if json {
+        crate::output::print_json(import_report_json(report))?;
+    } else {
+        let document = render_import_report_human(ui.stdout_context(), report);
+        ui.write_stdout(&document)?;
+    }
+    if let Some(error) = import_completion_error(report) {
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub fn import_report_json(report: &IngestReport) -> Value {
