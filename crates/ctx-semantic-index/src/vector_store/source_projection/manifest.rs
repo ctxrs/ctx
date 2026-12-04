@@ -20,7 +20,7 @@ pub(super) const SOURCE_ACKNOWLEDGEMENT_STATE: &str = "core_semantic_acknowledge
 pub(super) const SOURCE_CONTRACT_VERSION: u16 = 13;
 const SOURCE_CONTRACT_DOMAIN: &[u8] = b"ctx-source-backed-semantic-contract-v1\0";
 const SOURCE_BUILD_DOMAIN: &[u8] = b"ctx-source-backed-semantic-build-v1\0";
-pub(super) const SOURCE_INPUT_LEXICAL_SCHEMA_VERSION: u32 = 23;
+pub(super) const SOURCE_INPUT_LEXICAL_SCHEMA_VERSION: u32 = 24;
 const SHA256_HEX_BYTES: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,27 +260,29 @@ pub(super) fn trusted_legacy_source_contract_fingerprints(
     model_contract: &SemanticModelContract,
     semantic_policy_fingerprint: &str,
 ) -> Result<Vec<String>> {
-    // Lexical schema 22 -> 23 added Tantivy membership fields for incremental
-    // Codex suffix resume without changing semantic document text, chunking,
-    // or vector contracts. Trust schema-22 receipts for vector reuse while
-    // still re-validating every event's exact source_text_hash.
-    const LEGACY_SOURCE_INPUT_LEXICAL_SCHEMA_VERSION: u32 = 22;
-    let mut fingerprints = vec![source_contract_fingerprint_with_schema(
-        semantic_policy_fingerprint,
-        model_contract.descriptor(),
-        LEGACY_SOURCE_INPUT_LEXICAL_SCHEMA_VERSION,
-    )?];
+    // Schema 23 added import membership and schema 24 added a stemmed search
+    // field. Both kept semantic text, chunking and vector contracts compatible.
+    // Reuse still requires an exact source_text_hash match for each event.
+    const LEGACY_SOURCE_INPUT_SCHEMAS: [u32; 2] = [22, 23];
+    let mut fingerprints = Vec::new();
+    for schema in LEGACY_SOURCE_INPUT_SCHEMAS {
+        fingerprints.push(source_contract_fingerprint_with_schema(
+            semantic_policy_fingerprint,
+            model_contract.descriptor(),
+            schema,
+        )?);
+    }
     if let Some(descriptor) = model_contract.legacy_builtin_descriptor_alias() {
-        fingerprints.push(source_contract_fingerprint_with_schema(
-            semantic_policy_fingerprint,
-            descriptor,
-            SOURCE_INPUT_LEXICAL_SCHEMA_VERSION,
-        )?);
-        fingerprints.push(source_contract_fingerprint_with_schema(
-            semantic_policy_fingerprint,
-            descriptor,
-            LEGACY_SOURCE_INPUT_LEXICAL_SCHEMA_VERSION,
-        )?);
+        for schema in [SOURCE_INPUT_LEXICAL_SCHEMA_VERSION]
+            .into_iter()
+            .chain(LEGACY_SOURCE_INPUT_SCHEMAS)
+        {
+            fingerprints.push(source_contract_fingerprint_with_schema(
+                semantic_policy_fingerprint,
+                descriptor,
+                schema,
+            )?);
+        }
     }
     Ok(fingerprints)
 }
@@ -398,5 +400,16 @@ mod tests {
             trusted.iter().any(|fp| fp == V2_3_0_BUILTIN_FINGERPRINT),
             "trusted legacy fingerprints {trusted:?} must include v2.3.0 schema-22 fingerprint {V2_3_0_BUILTIN_FINGERPRINT}"
         );
+    }
+
+    #[test]
+    fn schema_23_contract_fingerprint_is_trusted_for_vector_reuse() {
+        let model = semantic_model_contract();
+        let policy = semantic_policy_fingerprint(model).unwrap();
+        let previous =
+            source_contract_fingerprint_with_schema(&policy, model.descriptor(), 23).unwrap();
+        let trusted = trusted_legacy_source_contract_fingerprints(model, &policy).unwrap();
+        assert_ne!(source_contract_fingerprint(model).unwrap(), previous);
+        assert!(trusted.contains(&previous));
     }
 }
