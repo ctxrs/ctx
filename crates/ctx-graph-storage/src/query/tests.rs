@@ -176,6 +176,96 @@ fn common_term_search_does_not_invoke_corpus_ranking() -> Result<()> {
 }
 
 #[test]
+fn lexical_search_keeps_relationship_words_and_ignores_attached_possessives() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = crate::store::Store::create(&dir.path().join("graph.db"))?;
+    store.import_graph(ImportedGraph {
+        nodes: vec![
+            prose_node("guide", "Reference Archive", ""),
+            prose_node("points", "Calibration Points", ""),
+            prose_node("s", "Standalone symbol", ""),
+        ],
+        edges: Vec::new(),
+        metadata: serde_json::Value::Null,
+    })?;
+    let options = SearchOptions {
+        infer_context: true,
+        ..Default::default()
+    };
+    let result = store.query_extended("the archive's reference points", &options)?;
+    assert_eq!(result.contexts, ["reference"]);
+    assert!(result.seeds.iter().any(|id| id == "guide"));
+    assert_eq!(store.query_extended("s", &options)?.seeds, ["s"]);
+    assert_eq!(
+        store
+            .query_extended("notes.md::Reference Archive", &options)?
+            .seeds,
+        ["guide"]
+    );
+
+    assert_eq!(
+        search_terms(&store.conn, "owner’s café'S s reference")?,
+        ["café", "owner", "reference", "s"]
+    );
+    assert_eq!(search_terms(&store.conn, "oﬃce’s s")?, ["office", "s"]);
+    store
+        .conn
+        .execute("UPDATE metadata SET search_version=1", [])?;
+    assert_eq!(search_terms(&store.conn, "oﬃce’s s")?, ["oﬃce", "s"]);
+    Ok(())
+}
+
+#[test]
+fn long_prose_search_keeps_a_selective_term_past_the_eighth_input_term() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = crate::store::Store::create(&dir.path().join("graph.db"))?;
+    let broad_terms = "alpha bravo charlie delta echo foxtrot golf hotel";
+    let mut nodes = (0..32)
+        .map(|index| {
+            prose_node(
+                &format!("entry-{index:02}"),
+                &format!("General note {index:02}"),
+                broad_terms,
+            )
+        })
+        .collect::<Vec<_>>();
+    nodes.push(prose_node("rare", "Zephyr marker", ""));
+    store.import_graph(ImportedGraph {
+        nodes,
+        edges: Vec::new(),
+        metadata: serde_json::Value::Null,
+    })?;
+    let options = SearchOptions::default();
+    let result = store.query_extended(&format!("{broad_terms} zephyr"), &options)?;
+    assert!(result.seeds.iter().any(|id| id == "rare"));
+    assert!(result.graph.truncated);
+    assert!(
+        result
+            .truncation_reasons
+            .iter()
+            .any(|reason| reason == "term_limit")
+    );
+    let reordered = store.query_extended(&format!("zephyr {broad_terms}"), &options)?;
+    assert_eq!(reordered.seeds, result.seeds);
+    assert_eq!(reordered.truncation_reasons, result.truncation_reasons);
+    Ok(())
+}
+
+fn prose_node(id: &str, label: &str, description: &str) -> Node {
+    Node {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        kind: "section".to_owned(),
+        file: "notes.md".to_owned(),
+        line: None,
+        end_line: None,
+        qualified_name: None,
+        binding_key: None,
+        metadata: serde_json::json!({"description": description}),
+    }
+}
+
+#[test]
 fn interrupted_query_removes_its_handler() -> Result<()> {
     let mut conn = Connection::open_in_memory()?;
     let sql = "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<1000000) SELECT sum(n) FROM numbers";
@@ -184,6 +274,10 @@ fn interrupted_query_removes_its_handler() -> Result<()> {
     })
     .unwrap_err();
     assert!(error.to_string().contains("work/time budget"));
+    assert_eq!(
+        error.downcast_ref::<QueryFailure>().map(|error| error.kind),
+        Some(QueryFailureKind::WorkLimit)
+    );
     // The identical operation succeeds after the request guard drops.
     let sum: i64 = conn.query_row(sql, [], |row| row.get(0))?;
     assert_eq!(sum, 500000500000);

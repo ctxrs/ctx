@@ -8,6 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
+
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 
@@ -60,6 +63,8 @@ pub fn supervisor_command(
 ) -> Command {
     let mut command = Command::new(program);
     command.env_clear().envs(manager_environment.values());
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     command
 }
 

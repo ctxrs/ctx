@@ -648,10 +648,15 @@ pub(super) fn search_terms(conn: &Connection, text: &str) -> Result<Vec<String>>
         }
     }
     let mut all = BTreeSet::new();
-    for token in spelling
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-    {
+    let mut after_apostrophe = false;
+    for part in spelling.split_inclusive(|c: char| !c.is_alphanumeric()) {
+        let token = part.trim_end_matches(|c: char| !c.is_alphanumeric());
+        let possessive = after_apostrophe && token.eq_ignore_ascii_case("s");
+        after_apostrophe =
+            part.ends_with(['\'', '’']) && token.chars().last().is_some_and(char::is_alphabetic);
+        if token.is_empty() || possessive {
+            continue;
+        }
         // Ranking's accent stripping is deliberately separate from FTS spelling.
         let token = token.to_owned();
         let chars: Vec<_> = token.chars().collect();
@@ -692,40 +697,6 @@ pub(super) fn search_terms(conn: &Connection, text: &str) -> Result<Vec<String>>
     if terms.is_empty() {
         terms.extend(all);
     }
-    let intent = |s: &str| {
-        matches!(
-            normalize(s).as_str(),
-            "call"
-                | "calls"
-                | "called"
-                | "caller"
-                | "callers"
-                | "invoke"
-                | "invokes"
-                | "use"
-                | "uses"
-                | "used"
-                | "using"
-                | "import"
-                | "imports"
-                | "export"
-                | "exports"
-                | "extend"
-                | "extends"
-                | "implement"
-                | "implements"
-                | "depend"
-                | "depends"
-                | "reference"
-                | "references"
-        )
-    };
-    if terms.iter().any(|t| !intent(t)) {
-        terms.retain(|t| !intent(t));
-    }
-    ensure!(
-        !terms.is_empty() && terms.len() <= 8,
-        "query must contain 1 to 8 distinct searchable terms after removing question words"
-    );
+    ensure!(!terms.is_empty(), "query must contain a searchable term");
     Ok(terms)
 }

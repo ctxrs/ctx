@@ -11,6 +11,7 @@ use std::{
 };
 
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
@@ -18,7 +19,7 @@ const THREAD_SUSPEND_RESUME: u32 = 0x0000_0002;
 const RESUME_FAILED: u32 = u32::MAX;
 
 pub(super) fn configure(command: &mut Command) {
-    command.creation_flags(CREATE_SUSPENDED);
+    command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
 }
 
 pub(super) struct ProcessTree {

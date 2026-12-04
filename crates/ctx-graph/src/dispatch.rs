@@ -2,6 +2,12 @@ use super::*;
 use crate::observation::{GraphLifecycle, GraphPhase};
 use ctx_history_platform::resource_format::format_bytes;
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 pub(crate) fn native_root(db: &Path) -> Result<PathBuf> {
     let stats = Store::open_read_only(db)?.stats()?;
     ensure!(
@@ -126,13 +132,15 @@ fn run_inner(
                     "clone destination is not a Git checkout"
                 );
                 let git = |args: &[&str]| -> Result<String> {
-                    let result = std::process::Command::new("git")
+                    let mut command = std::process::Command::new("git");
+                    command
                         .arg("-C")
                         .arg(&output)
                         .args(args)
-                        .env("GIT_TERMINAL_PROMPT", "0")
-                        .output()
-                        .context("cannot launch Git")?;
+                        .env("GIT_TERMINAL_PROMPT", "0");
+                    #[cfg(windows)]
+                    command.creation_flags(CREATE_NO_WINDOW);
+                    let result = command.output().context("cannot launch Git")?;
                     ensure!(
                         result.status.success(),
                         "Git cache operation failed; inspect the checkout and repository access"
@@ -173,6 +181,8 @@ fn run_inner(
                 command
                     .args(["clone", "--depth", "1"])
                     .env("GIT_TERMINAL_PROMPT", "0");
+                #[cfg(windows)]
+                command.creation_flags(CREATE_NO_WINDOW);
                 if let Some(branch) = branch {
                     command.arg("--branch").arg(branch);
                 }

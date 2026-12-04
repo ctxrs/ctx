@@ -190,7 +190,11 @@ pub fn run_presented(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+        let mut creation_flags = windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+        if capture && !interactive {
+            creation_flags |= windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        }
+        command.creation_flags(creation_flags);
     }
     observed.phase = Phase::Spawn;
     let child = match command.spawn() {

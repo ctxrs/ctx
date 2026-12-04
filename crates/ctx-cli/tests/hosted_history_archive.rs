@@ -642,6 +642,77 @@ fn local_restore_resolves_only_links_in_its_origin_and_view() {
     }
 }
 
+#[test]
+fn manual_archive_reports_intentionally_disabled_refresh() {
+    let source = Sandbox::new();
+    seed_history(&source);
+    let snapshot = source.path("portable-snapshot");
+    success(
+        source
+            .command()
+            .args([
+                "archive",
+                "export",
+                "--origin",
+                "synthetic-origin",
+                "--output",
+            ])
+            .arg(&snapshot)
+            .arg("--format=json"),
+    );
+    let destination = Sandbox::new();
+    success(
+        destination
+            .command()
+            .args(["archive", "restore"])
+            .arg(&snapshot)
+            .arg("--format=json"),
+    );
+
+    let status = success(destination.command().args(["status", "--format=json"]));
+    assert_eq!(status["indexing"]["mode"], "manual");
+    assert_eq!(status["lexical"]["status"], "ready");
+    assert_eq!(status["daemon"]["status"], "disabled");
+    assert_eq!(
+        status["refresh"],
+        serde_json::json!({"status": "disabled", "reason": "archive_owned"})
+    );
+    let doctor = success(destination.command().args(["doctor", "--format=json"]));
+    assert_eq!(doctor["ok"], true, "{doctor}");
+    assert_eq!(doctor["source_epoch"]["refresh"], status["refresh"]);
+
+    for args in [["status"], ["doctor"]] {
+        let output = destination.command().args(args).assert().success();
+        let human = String::from_utf8_lossy(&output.get_output().stdout);
+        assert!(!human.contains("daemon unavailable"), "{human}");
+        assert!(!human.contains("History refresh is unavailable"), "{human}");
+        assert!(
+            !human.contains("history service needs attention"),
+            "{human}"
+        );
+    }
+    let wait = success(destination.command().args([
+        "index",
+        "wait",
+        "--timeout-seconds",
+        "2",
+        "--format=json",
+    ]));
+    assert_eq!(wait["status"], "ready");
+    assert_eq!(wait["readiness"]["refresh"]["status"], "disabled");
+    assert!(!destination.path("history/daemon").exists());
+    assert!(!destination.path("history/search/attribution").exists());
+
+    let config = destination.path("history/config.toml");
+    let manual = fs::read_to_string(&config).unwrap();
+    let automatic = manual.replace("\"manual\"", "\"auto\"");
+    assert_ne!(manual, automatic);
+    fs::write(config, automatic).unwrap();
+    let status = success(destination.command().args(["status", "--format=json"]));
+    assert_eq!(status["indexing"]["mode"], "auto");
+    assert_eq!(status["refresh"]["reason"], "daemon_unavailable");
+}
+
 #[path = "hosted_history/archive_provenance.rs"]
 mod archive_provenance;
 
