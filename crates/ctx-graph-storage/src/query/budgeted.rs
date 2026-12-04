@@ -20,7 +20,10 @@ pub(super) fn query_errors<T>(result: Result<T>) -> Result<T> {
     result.map_err(|error| {
         if matches!(error.downcast_ref::<rusqlite::Error>(),
             Some(rusqlite::Error::SqliteFailure(code, _)) if code.code == rusqlite::ErrorCode::OperationInterrupted) {
-            error.context("query exceeded its SQLite work/time budget; use a more specific symbol, fewer search terms, or a smaller depth/limit")
+            QueryFailure::wrap(
+                QueryFailureKind::WorkLimit,
+                error.context("query exceeded its SQLite work/time budget; use a more specific symbol, fewer search terms, or a smaller depth/limit"),
+            )
         } else { error }
     })
 }
