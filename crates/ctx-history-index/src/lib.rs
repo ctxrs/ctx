@@ -88,6 +88,7 @@ pub mod test_support {
         read_metrics, AtomicPublicationStage, AtomicReplacementFailureProbe, PublicationIoProbe,
         PublicationIoProbeGuard,
     };
+    pub use ctx_history_index_query::{core_record_decodes, reset_core_record_decodes};
 
     use super::IndexError;
 
@@ -101,14 +102,15 @@ pub mod test_support {
 }
 pub(crate) use ctx_history_index_generation::{hex, is_generation_id, MANIFEST_DIRECTORY};
 pub use ctx_history_index_query::{
-    AgentScope, CompiledSearchFilter, CopiedEventLineage, CopiedEventLineageOccurrence,
-    CopiedEventLineagePolicy, CopiedEventLineageRelationshipCount, CopiedEventLineageResolution,
-    CoreEventBatch, CoreEventPageBudget, CoreEventRangeCursor, CoreEventRangeDirection,
-    CoreEventRangeDomain, CoreEventRangeError, CoreEventRangeFilters, CoreEventRangePage,
-    CoreEventRangeScope, CoreEventRangeSelection, CoreEventRecord, CoreSemanticEventPage,
-    CoreSessionEventPage, CoreSourceEventPage, CoreSourceEventPagePlan, EventRecord,
-    EventSearchCandidate, EventSearchFilters, ExcludedSessionTree, LexicalExecution, LexicalMode,
-    LexicalQueryLimits, RankedEventRef, SearchContentScope, SemanticEligibility,
+    AgentScope, ArchivePreviewConversation, ArchiveSelectedSession, ArchiveSelectionPlan,
+    ArchiveSelectionScopeCounts, CompiledSearchFilter, CopiedEventLineage,
+    CopiedEventLineageOccurrence, CopiedEventLineagePolicy, CopiedEventLineageRelationshipCount,
+    CopiedEventLineageResolution, CoreEventBatch, CoreEventPageBudget, CoreEventRangeCursor,
+    CoreEventRangeDirection, CoreEventRangeDomain, CoreEventRangeError, CoreEventRangeFilters,
+    CoreEventRangePage, CoreEventRangeScope, CoreEventRangeSelection, CoreEventRecord,
+    CoreSemanticEventPage, CoreSessionEventPage, CoreSourceEventPage, CoreSourceEventPagePlan,
+    EventRecord, EventSearchCandidate, EventSearchFilters, ExcludedSessionTree, LexicalExecution,
+    LexicalMode, LexicalQueryLimits, RankedEventRef, SearchContentScope, SemanticEligibility,
     SemanticEventCursor, SemanticEventPage, SemanticFilterProjection, SemanticPassageMember,
     SemanticPassageSource, SemanticSearchEvidence, SemanticTurnAssistant, SessionEventCoordinate,
     SessionEventCursor, SessionListError, SessionListFilters, SessionListPage, SessionRecord,

@@ -445,7 +445,7 @@ impl VerifiedIndex {
         Ok(())
     }
 
-    fn event_range_source_token(
+    pub(crate) fn event_range_source_token(
         &self,
         selection: &CoreEventRangeSelection,
     ) -> CoreEventRangeResult<Option<String>> {
@@ -760,7 +760,7 @@ fn enforce_strict_budget(
 }
 
 impl CoreEventRangeSelection {
-    fn has_fully_indexed_filter(&self) -> bool {
+    pub(crate) fn has_fully_indexed_filter(&self) -> bool {
         self.filters.source_identity.is_some()
             || !self.filters.providers.is_empty()
             || self.filters.history_source.is_some()
@@ -780,11 +780,62 @@ impl CoreEventRangeSelection {
     }
 }
 
+pub(crate) fn event_range_exact_filter_query(
+    selection: &CoreEventRangeSelection,
+    fields: Fields,
+    source_token: Option<&str>,
+) -> Result<Box<dyn Query>> {
+    let clauses = event_range_exact_filter_clauses(selection, fields, source_token)?;
+    if clauses.is_empty() {
+        Ok(Box::new(AllQuery))
+    } else {
+        Ok(Box::new(BooleanQuery::new(clauses)))
+    }
+}
+
 fn event_range_filter_query(
     selection: &CoreEventRangeSelection,
     fields: Fields,
     source_token: Option<&str>,
 ) -> Result<Box<dyn Query>> {
+    let mut clauses = event_range_exact_filter_clauses(selection, fields, source_token)?;
+    if let Some(workspace) = selection.filters.workspace.as_deref() {
+        add_filter_clause(
+            &mut clauses,
+            Box::new(BooleanQuery::union(
+                [
+                    fields.fact_workspace,
+                    fields.fact_session_cwd,
+                    fields.fact_tool_workdir,
+                    fields.fact_project,
+                ]
+                .into_iter()
+                .map(|field| {
+                    metadata_contains_query(field, "workspace", workspace)
+                        .map(|query| Box::new(query) as Box<dyn Query>)
+                })
+                .collect::<Result<Vec<_>>>()?,
+            )),
+        );
+    }
+    if let Some(file) = selection.filters.file.as_deref() {
+        add_filter_clause(
+            &mut clauses,
+            Box::new(metadata_contains_query(fields.fact_file, "file", file)?),
+        );
+    }
+    if clauses.is_empty() {
+        Ok(Box::new(AllQuery))
+    } else {
+        Ok(Box::new(BooleanQuery::new(clauses)))
+    }
+}
+
+fn event_range_exact_filter_clauses(
+    selection: &CoreEventRangeSelection,
+    fields: Fields,
+    source_token: Option<&str>,
+) -> Result<Vec<(Occur, Box<dyn Query>)>> {
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     if let CoreEventRangeDomain::Timestamped {
         since_unix_ms,
@@ -905,36 +956,7 @@ fn event_range_filter_query(
             )),
         );
     }
-    if let Some(workspace) = selection.filters.workspace.as_deref() {
-        add_filter_clause(
-            &mut clauses,
-            Box::new(BooleanQuery::union(
-                [
-                    fields.fact_workspace,
-                    fields.fact_session_cwd,
-                    fields.fact_tool_workdir,
-                    fields.fact_project,
-                ]
-                .into_iter()
-                .map(|field| {
-                    metadata_contains_query(field, "workspace", workspace)
-                        .map(|query| Box::new(query) as Box<dyn Query>)
-                })
-                .collect::<Result<Vec<_>>>()?,
-            )),
-        );
-    }
-    if let Some(file) = selection.filters.file.as_deref() {
-        add_filter_clause(
-            &mut clauses,
-            Box::new(metadata_contains_query(fields.fact_file, "file", file)?),
-        );
-    }
-    if clauses.is_empty() {
-        Ok(Box::new(AllQuery))
-    } else {
-        Ok(Box::new(BooleanQuery::new(clauses)))
-    }
+    Ok(clauses)
 }
 
 fn cursor_checksum(payload: &[u8]) -> [u8; 32] {

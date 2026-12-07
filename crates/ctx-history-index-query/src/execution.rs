@@ -1,5 +1,6 @@
 use super::*;
 
+mod archive_plan;
 mod grouping;
 mod lineage;
 mod lookup;
@@ -7,6 +8,11 @@ mod pages;
 mod search;
 mod session_list;
 mod sessions;
+
+pub use archive_plan::{
+    ArchivePreviewConversation, ArchiveSelectedSession, ArchiveSelectionPlan,
+    ArchiveSelectionScopeCounts,
+};
 
 impl VerifiedIndex {
     /// Counts distinct live session identities from the merged Tantivy term
