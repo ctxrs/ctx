@@ -1170,3 +1170,263 @@ fn a_non_sqlite_file_at_the_route_path_is_refused() {
     require_devin_sqlite_format(&copied, DEVIN_CLI_SESSIONS_SQLITE_SOURCE_FORMAT)
         .expect("the committed fixture must satisfy the format guard");
 }
+
+#[test]
+fn live_wal_writer_and_checkpoint_do_not_abort_devin_snapshot_capture() {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    use ctx_history_source_sqlite::SqliteSourceSnapshotStrategy;
+    use rusqlite::{params, Connection};
+
+    use super::database::DevinSqliteDatabase;
+
+    const SEED_TEXT: &str = "devin live wal seed frame";
+    const LIVE_TEXT_PREFIX: &str = "devin live wal concurrent frame";
+
+    let data_root = ctx_history_source_sqlite::test_support::tempdir().unwrap();
+    let staged = ctx_history_source_sqlite::test_support::tempdir().unwrap();
+    let database_path = staged.path().join("sessions.db");
+    std::fs::copy(super::schema_tests::fixture_path(), &database_path).unwrap();
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel(0);
+    let (write_tx, write_rx) = mpsc::sync_channel(0);
+    let (written_tx, written_rx) = mpsc::sync_channel(0);
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_stop = Arc::clone(&stop);
+    let writer_path = database_path.clone();
+
+    let writer = thread::spawn(move || {
+        let writer = Connection::open(writer_path).unwrap();
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer
+            .execute(
+                "insert into message_nodes
+                     (session_id, node_id, parent_node_id, chat_message, created_at)
+                 values (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    "abounding-crest",
+                    31_i64,
+                    30_i64,
+                    format!(r#"{{"message_id":"wal-seed","role":"user","content":"{SEED_TEXT}"}}"#),
+                    1_788_983_600_i64,
+                ],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "update sessions set main_chain_id = 31 where id = 'abounding-crest'",
+                [],
+            )
+            .unwrap();
+        ready_tx.send(()).unwrap();
+
+        write_rx.recv().unwrap();
+        let mut node_id = 32_i64;
+        writer
+            .execute(
+                "insert into message_nodes
+                     (session_id, node_id, parent_node_id, chat_message, created_at)
+                 values (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    "abounding-crest",
+                    node_id,
+                    node_id - 1,
+                    format!(
+                        r#"{{"message_id":"wal-live-{node_id}","role":"user","content":"{LIVE_TEXT_PREFIX} {node_id}"}}"#
+                    ),
+                    1_788_983_600_i64 + node_id,
+                ],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "update sessions set main_chain_id = ?1 where id = 'abounding-crest'",
+                params![node_id],
+            )
+            .unwrap();
+        let _: (i64, i64) = writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        written_tx.send(()).unwrap();
+
+        node_id += 1;
+        while !writer_stop.load(Ordering::Acquire) {
+            writer
+                .execute(
+                    "insert into message_nodes
+                         (session_id, node_id, parent_node_id, chat_message, created_at)
+                     values (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        "abounding-crest",
+                        node_id,
+                        node_id - 1,
+                        format!(
+                            r#"{{"message_id":"wal-live-{node_id}","role":"user","content":"{LIVE_TEXT_PREFIX} {node_id}"}}"#
+                        ),
+                        1_788_983_600_i64 + node_id,
+                    ],
+                )
+                .unwrap();
+            writer
+                .execute(
+                    "update sessions set main_chain_id = ?1 where id = 'abounding-crest'",
+                    params![node_id],
+                )
+                .unwrap();
+            node_id += 1;
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    ready_rx.recv().unwrap();
+    let database = DevinSqliteDatabase::open(data_root.path(), &database_path).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            database.strategy(),
+            SqliteSourceSnapshotStrategy::PinnedReadOnlyWal
+        );
+        assert_eq!(database.copied_bytes(), 0);
+    }
+    let opening = database.evidence().clone();
+    let terminal = database.terminal_revalidator();
+
+    write_tx.send(()).unwrap();
+    written_rx.recv().unwrap();
+
+    let source = devin_source_key_scoped(SourceAnchorScope::Unqualified).unwrap();
+    let selector = database_path.to_string_lossy().into_owned();
+    let mut records = Vec::new();
+    {
+        let connection = database.connection().unwrap();
+        let schema = DevinNativeSchema::probe(connection).unwrap();
+        scan_devin_snapshot(connection, &schema, &source, &selector, &mut |record| {
+            records.push(record);
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert!(
+        records.iter().any(|record| {
+            record
+                .content
+                .normalized_body
+                .as_deref()
+                .is_some_and(|body| body.contains(SEED_TEXT))
+        }),
+        "pinned snapshot must observe rows committed before capture started"
+    );
+    assert!(
+        records.iter().all(|record| {
+            record
+                .content
+                .normalized_body
+                .as_deref()
+                .is_none_or(|body| !body.contains(LIVE_TEXT_PREFIX))
+        }),
+        "pinned snapshot must stay isolated from concurrent post-open WAL appends"
+    );
+
+    database.revalidate().unwrap();
+    let closing = database.finish().unwrap();
+    assert_eq!(closing, opening);
+    terminal().unwrap();
+
+    stop.store(true, Ordering::Release);
+    writer.join().unwrap();
+
+    let followup = DevinSqliteDatabase::open(data_root.path(), &database_path).unwrap();
+    let mut followup_records = Vec::new();
+    {
+        let connection = followup.connection().unwrap();
+        let schema = DevinNativeSchema::probe(connection).unwrap();
+        scan_devin_snapshot(connection, &schema, &source, &selector, &mut |record| {
+            followup_records.push(record);
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert!(
+        followup_records.iter().any(|record| {
+            record
+                .content
+                .normalized_body
+                .as_deref()
+                .is_some_and(|body| body.contains(LIVE_TEXT_PREFIX))
+        }),
+        "successor capture must observe frames appended during the earlier snapshot"
+    );
+    followup.finish().unwrap();
+}
+
+#[test]
+fn pinned_wal_unavailable_falls_back_to_private_copy_and_schema_change_fails_closed() {
+    use ctx_history_source_sqlite::{
+        force_next_pinned_wal_unavailable_for_test, SqliteSourceAccessError,
+        SqliteSourceSnapshotStrategy,
+    };
+    use rusqlite::{params, Connection};
+
+    use super::{database::DevinSqliteDatabase, source_backed::DevinSourceBackedError};
+
+    let data_root = ctx_history_source_sqlite::test_support::tempdir().unwrap();
+    let staged = ctx_history_source_sqlite::test_support::tempdir().unwrap();
+    let database_path = staged.path().join("sessions.db");
+    std::fs::copy(super::schema_tests::fixture_path(), &database_path).unwrap();
+
+    let writer = Connection::open(&database_path).unwrap();
+    writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+    writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    writer
+        .execute(
+            "insert into message_nodes
+                 (session_id, node_id, parent_node_id, chat_message, created_at)
+             values (?1, ?2, ?3, ?4, ?5)",
+            params![
+                "abounding-crest",
+                31_i64,
+                30_i64,
+                r#"{"message_id":"wal-fallback","role":"user","content":"fallback seed"}"#,
+                1_788_983_600_i64,
+            ],
+        )
+        .unwrap();
+
+    force_next_pinned_wal_unavailable_for_test();
+    let fallback = DevinSqliteDatabase::open(data_root.path(), &database_path).unwrap();
+    assert_eq!(
+        fallback.strategy(),
+        SqliteSourceSnapshotStrategy::CopiedFamily
+    );
+    fallback.finish().unwrap();
+
+    #[cfg(target_os = "linux")]
+    {
+        let pinned = DevinSqliteDatabase::open(data_root.path(), &database_path).unwrap();
+        assert_eq!(
+            pinned.strategy(),
+            SqliteSourceSnapshotStrategy::PinnedReadOnlyWal
+        );
+        writer
+            .execute_batch("ALTER TABLE sessions ADD COLUMN synthetic_schema_probe TEXT;")
+            .unwrap();
+        let err = pinned.finish().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DevinSourceBackedError::SqliteSource(SqliteSourceAccessError::SourceChanged)
+            ),
+            "schema mutation under a pinned WAL snapshot must fail closed, got {err:?}"
+        );
+    }
+}

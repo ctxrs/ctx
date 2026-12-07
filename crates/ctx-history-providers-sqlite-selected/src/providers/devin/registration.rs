@@ -235,14 +235,14 @@ fn observe_devin_inventory(data_root: &Path, path: &Path) -> DevinResult<DevinPh
     let leaf = crate::sqlite_common::database_leaf(&path, &DEVIN_SOURCE_PATH_REASONS)?;
     let root = ProviderSourceRoot::open(parent)?;
     let directory = root.directory()?;
-    root.revalidate()?;
-    directory.revalidate()?;
+    root.revalidate_same_object()?;
+    directory.revalidate_same_object()?;
     match directory.open_child(leaf) {
         Ok(OpenedProviderSourcePath::File(file)) => {
             require_devin_sqlite_format(&path, DEVIN_CLI_SESSIONS_SQLITE_SOURCE_FORMAT)?;
-            file.revalidate()?;
-            directory.revalidate()?;
-            root.revalidate()?;
+            file.revalidate_same_object()?;
+            directory.revalidate_same_object()?;
+            root.revalidate_same_object()?;
             drop(file);
             let database = DevinSqliteDatabase::open(data_root, &path)?;
             let observed = (|| {

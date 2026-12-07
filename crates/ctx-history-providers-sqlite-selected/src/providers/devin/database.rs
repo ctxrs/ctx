@@ -22,9 +22,9 @@ use crate::{
     common::io::{open_provider_source_file, ProviderSourceRoot},
     provider::source_backed::SourceBackedRouteError,
     provider_sources::{
-        open_root_handle_sqlite_source_snapshot, retain_sqlite_source_directory_authority,
-        SqliteFailurePhase, SqliteSourceAccessError, SqliteSourceDirectoryAuthority,
-        SqliteSourceEvidence, SqliteSourceReadSnapshot,
+        retain_sqlite_source_directory_authority, SqliteFailurePhase, SqliteSourceAccessError,
+        SqliteSourceDirectoryAuthority, SqliteSourceEvidence, SqliteSourceProgressError,
+        SqliteSourceReadSnapshot,
     },
     CaptureError, Result, DEVIN_CLI_SESSIONS_SQLITE_SOURCE_FORMAT,
 };
@@ -55,11 +55,21 @@ impl DevinSqliteDatabase {
         let authority_handle = parent.try_clone_authority_handle()?;
         let authority =
             retain_sqlite_source_directory_authority(data_root, &authority_handle, parent_path)?;
-        let snapshot = open_root_handle_sqlite_source_snapshot(&authority, database_name)?;
+        let snapshot = authority
+            .open_exhaustive_snapshot_with_progress(database_name, |_| {
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .map_err(|error| match error {
+                SqliteSourceProgressError::Source(error) => error,
+                SqliteSourceProgressError::Progress(never)
+                | SqliteSourceProgressError::ProgressAndFinalization { primary: never, .. } => {
+                    match never {}
+                }
+            })?;
         let configure = (|| {
             snapshot.revalidate()?;
-            parent.revalidate()?;
-            root.revalidate()?;
+            parent.revalidate_same_object()?;
+            root.revalidate_same_object()?;
             let connection = snapshot.connection()?;
             let value_limit = i32::try_from(MAX_PROVIDER_SQLITE_VALUE_BYTES).map_err(|_| {
                 CaptureError::SystemInvariant("Devin SQLite value limit is invalid")
@@ -94,9 +104,19 @@ impl DevinSqliteDatabase {
         self.snapshot.evidence()
     }
 
+    #[cfg(test)]
+    pub(super) fn strategy(&self) -> ctx_history_source_sqlite::SqliteSourceSnapshotStrategy {
+        self.snapshot.strategy()
+    }
+
+    #[cfg(test)]
+    pub(super) fn copied_bytes(&self) -> u64 {
+        self.snapshot.copied_bytes()
+    }
+
     pub(super) fn revalidate(&self) -> DevinResult<()> {
         self.snapshot.revalidate()?;
-        self.root.revalidate()?;
+        self.root.revalidate_same_object()?;
         Ok(())
     }
 
@@ -148,7 +168,7 @@ impl DevinSqliteDatabase {
     pub(super) fn finish(self) -> DevinResult<SqliteSourceEvidence> {
         let Self { root, snapshot, .. } = self;
         let evidence = snapshot.finish()?;
-        root.revalidate()?;
+        root.revalidate_same_object()?;
         Ok(evidence)
     }
 }
@@ -194,7 +214,7 @@ pub(super) fn require_devin_sqlite_format(
     file.seek(SeekFrom::Start(0))?;
     let mut header = [0_u8; SQLITE_HEADER.len()];
     let read = file.read(&mut header)?;
-    opened.revalidate()?;
+    opened.revalidate_same_object()?;
     if read != SQLITE_HEADER.len() || &header != SQLITE_HEADER {
         return Err(DevinSourceBackedError::UnsupportedFormat(
             "the Devin source is not a SQLite database",

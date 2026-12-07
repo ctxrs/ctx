@@ -375,6 +375,115 @@ fn devin_malformed_optional_tool_state_publishes_rejections_and_replays() {
 }
 
 #[test]
+fn devin_landed_route_captures_cleanly_while_a_live_wal_writer_appends() {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    const SEED: &str = "devin route live wal seed";
+
+    let temp = test_support_paths::tempdir().unwrap();
+    let provider = temp.path().join("provider");
+    fs::create_dir(&provider).unwrap();
+    let database = provider.join("sessions.db");
+    fs::copy(
+        test_support_paths::capture_repo_root()
+            .join("tests/fixtures/provider-history/devin/v17/sessions.db"),
+        &database,
+    )
+    .unwrap();
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel(0);
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_stop = Arc::clone(&stop);
+    let writer_database = database.clone();
+    let writer = thread::spawn(move || {
+        let writer = Connection::open(writer_database).unwrap();
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer
+            .execute(
+                "insert into message_nodes
+                     (session_id, node_id, parent_node_id, chat_message, created_at)
+                 values (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    "abounding-crest",
+                    31_i64,
+                    30_i64,
+                    format!(r#"{{"message_id":"route-seed","role":"user","content":"{SEED}"}}"#),
+                    1_788_983_600_i64,
+                ],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "update sessions set main_chain_id = 31 where id = 'abounding-crest'",
+                [],
+            )
+            .unwrap();
+        ready_tx.send(()).unwrap();
+        let mut node_id = 32_i64;
+        while !writer_stop.load(Ordering::Acquire) {
+            writer
+                .execute(
+                    "insert into message_nodes
+                         (session_id, node_id, parent_node_id, chat_message, created_at)
+                     values (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        "abounding-crest",
+                        node_id,
+                        node_id - 1,
+                        format!(
+                            r#"{{"message_id":"route-live-{node_id}","role":"user","content":"live frame {node_id}"}}"#
+                        ),
+                        1_788_983_600_i64 + node_id,
+                    ],
+                )
+                .unwrap();
+            writer
+                .execute(
+                    "update sessions set main_chain_id = ?1 where id = 'abounding-crest'",
+                    params![node_id],
+                )
+                .unwrap();
+            if node_id % 10 == 0 {
+                let _ = writer.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+            }
+            node_id += 1;
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+    ready_rx.recv().unwrap();
+
+    let mut registry = SourceBackedProviderRegistry::new();
+    let source = provider_source_for_path(CaptureProvider::Devin, database);
+    register_landed_source_backed_route_with_data_root(
+        &mut registry,
+        source,
+        SourceBackedRouteSelection::Automatic,
+        &temp.path().join("data-root"),
+    )
+    .unwrap();
+    let index = temp.path().join("index");
+    let published = refresh_source_backed_generation(&index, &registry, writer_options());
+
+    stop.store(true, Ordering::Release);
+    writer.join().unwrap();
+
+    let published = published.expect("live WAL writer must not abort Devin route capture");
+    assert_clean_refresh(&published);
+    assert_eq!(
+        indexed_records_with_exact_text(&index, CaptureProvider::Devin, SEED),
+        1
+    );
+}
+
+#[test]
 fn kiro_schema_failure_reports_cleanup_failure_without_staging_leftovers() {
     let temp = test_support_paths::tempdir().unwrap();
     let provider = temp.path().join("provider");
