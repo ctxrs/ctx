@@ -82,24 +82,7 @@ pub(crate) use ctx_history_index_format::{CommitPayload, COMMIT_PAYLOAD_VERSION}
 pub use ctx_history_index_generation::read_metrics;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub mod test_support {
-    pub use ctx_history_index_format::clear_manifest_cache_for_root;
-    pub use ctx_history_index_generation::{
-        read_metrics, AtomicPublicationStage, AtomicReplacementFailureProbe, PublicationIoProbe,
-        PublicationIoProbeGuard,
-    };
-    pub use ctx_history_index_query::{core_record_decodes, reset_core_record_decodes};
-
-    use super::IndexError;
-
-    pub fn publication_io_error(error: &IndexError) -> Option<&std::io::Error> {
-        match error {
-            IndexError::Io(error) => Some(error),
-            IndexError::Tantivy(tantivy::TantivyError::IoError(error)) => Some(error),
-            _ => None,
-        }
-    }
-}
+pub mod test_support;
 pub(crate) use ctx_history_index_generation::{hex, is_generation_id, MANIFEST_DIRECTORY};
 pub use ctx_history_index_query::{
     AgentScope, ArchivePreviewConversation, ArchiveSelectedSession, ArchiveSelectionPlan,
