@@ -133,6 +133,29 @@ mod tests {
     }
 
     #[test]
+    fn detected_pi_uses_the_universal_default_without_a_duplicate_native_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        fs::create_dir_all(home.join(".pi").join("agent")).unwrap();
+        let context = PathContext::for_tests(home, temp.path().join("repo"));
+
+        assert!(detected_agents(&context).contains(&SkillAgentArg::Pi));
+        assert_eq!(
+            default_noninteractive_agents(&context),
+            (
+                vec![SkillAgentArg::Universal],
+                SkillSelectionSource::Fallback
+            )
+        );
+        assert_eq!(
+            explicit_agent_selection(&[SkillAgentArg::Pi], false)
+                .unwrap()
+                .agents,
+            vec![SkillAgentArg::Pi]
+        );
+    }
+
+    #[test]
     fn detected_grok_build_uses_the_universal_default_without_a_duplicate_native_target() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
