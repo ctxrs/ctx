@@ -186,6 +186,13 @@ impl VerifiedManifestState {
         }
     }
 
+    pub(super) fn codex_revert_rollout_source_tokens(&self) -> Option<Vec<String>> {
+        let Self::Deferred { summary, .. } = self else {
+            return None;
+        };
+        summary.codex_revert_rollout_source_tokens.clone()
+    }
+
     pub(super) fn policy_schema_hash(&self) -> &str {
         match self {
             Self::Loaded(manifest) => &manifest.policy_schema_hash,

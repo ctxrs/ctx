@@ -6,6 +6,14 @@ use ctx_history_core::SourceObservation;
 use crate::{invalid, retained::OwnedMember, ArchiveIdentity, Result, VerifiedIndex};
 
 pub(crate) const OBSERVATION_KIND: &str = "archive-owned-member-v2";
+type LocalCodexAliases = BTreeMap<[u8; 32], (ctx_history_core::StableEntityId, bool)>;
+type LocalCodexSessionAliases = BTreeMap<
+    [u8; 32],
+    (
+        ctx_history_core::StableEntityId,
+        ctx_history_core::StableEntityId,
+    ),
+>;
 
 impl OwnedMember {
     pub(crate) fn decode(observation: &SourceObservation) -> Result<Self> {
@@ -96,7 +104,7 @@ pub fn bind_local_source_identities(
 ) -> Result<BTreeMap<[u8; 32], ArchiveIdentity>> {
     let mut identities = source_identities(index)?;
     if let Some(root) = root {
-        let aliases = local_codex_logical_sessions(root, index)?;
+        let (aliases, session_aliases) = local_codex_logical_sessions(root, index)?;
         for (&source, &(session, _)) in &aliases {
             if let Some(identity) = identities.get(&source).cloned() {
                 identities
@@ -105,6 +113,7 @@ pub fn bind_local_source_identities(
             }
         }
         index.set_archive_logical_sessions(aliases);
+        index.set_archive_session_aliases(session_aliases);
     }
     Ok(identities)
 }
@@ -115,14 +124,15 @@ pub fn bind_local_source_identities(
 fn local_codex_logical_sessions(
     root: &std::path::Path,
     index: &VerifiedIndex,
-) -> Result<BTreeMap<[u8; 32], (ctx_history_core::StableEntityId, bool)>> {
+) -> Result<(LocalCodexAliases, LocalCodexSessionAliases)> {
     use ctx_history_core::codex_session::{
         codex_logical_session_id, CODEX_PROMPT_HISTORY_FORMAT, CODEX_ROLLOUT_FORMAT,
     };
 
     let mut resolved = BTreeMap::new();
+    let mut session_aliases = BTreeMap::new();
     if !index.has_archive_sources() {
-        return Ok(resolved);
+        return Ok((resolved, session_aliases));
     }
     let mut snapshots = BTreeMap::<_, BTreeMap<_, _>>::new();
     for certificate in &index.try_manifest()?.sources {
@@ -184,13 +194,6 @@ fn local_codex_logical_sessions(
                 // logical-session alias so both generations remain readable.
                 let hosted = crate::mapped_source(&binding, &member)?;
                 let local = crate::mapped_source_local(&binding, &member)?;
-                let projection = if hosted.exact_descriptor_eq(source) {
-                    hosted
-                } else if local.exact_descriptor_eq(source) {
-                    local
-                } else {
-                    continue;
-                };
                 if member.sha256 != crate::hex(certificate.content_digest()) {
                     return Err(invalid(
                         "owned archive member differs from committed source",
@@ -204,12 +207,18 @@ fn local_codex_logical_sessions(
                     continue;
                 };
                 if let Some(portable) = codex_logical_session_id(&member.source, native_id)? {
+                    let logical_session = if hosted.exact_descriptor_eq(source) {
+                        crate::mapped_session(&binding, portable)?
+                    } else if local.exact_descriptor_eq(source) {
+                        crate::mapped_session_local(&binding, member.source.provider(), portable)?
+                    } else {
+                        continue;
+                    };
+                    let hosted_alias = crate::mapped_session(&binding, member.session_id)?;
+                    session_aliases.insert(hosted_alias.digest(), (hosted_alias, logical_session));
                     verified_aliases.insert(
                         source.identity().digest(),
-                        (
-                            crate::restore::session_for_source(&projection, portable)?,
-                            format == CODEX_ROLLOUT_FORMAT,
-                        ),
+                        (logical_session, format == CODEX_ROLLOUT_FORMAT),
                     );
                 }
             }
@@ -224,5 +233,5 @@ fn local_codex_logical_sessions(
             }
         }
     }
-    Ok(resolved)
+    Ok((resolved, session_aliases))
 }

@@ -51,10 +51,10 @@ pub struct VerifiedIndex {
     pub(crate) semantic_eligibility_postings: OnceLock<crate::SemanticEligibilityPostings>,
     pub(crate) logical_sessions: OnceLock<crate::execution::LogicalSessions>,
     pub(crate) archive_logical_sessions: crate::ArchiveLogicalSessions,
+    pub(crate) archive_session_aliases: crate::execution::ArchiveSessionAliases,
     _reader_leases: Option<ReaderLeaseBundle>,
     lazy_manifest: bool,
 }
-
 /// Metadata-only authority for one fully verified generation.
 ///
 /// Unlike [`VerifiedIndex`], this snapshot owns no Tantivy searcher or
@@ -425,6 +425,7 @@ impl VerifiedIndex {
             semantic_eligibility_postings: OnceLock::new(),
             logical_sessions: OnceLock::new(),
             archive_logical_sessions: Default::default(),
+            archive_session_aliases: Default::default(),
             _reader_leases: None,
             lazy_manifest: false,
         })
@@ -784,6 +785,7 @@ impl VerifiedIndex {
                 semantic_eligibility_postings: OnceLock::new(),
                 logical_sessions: OnceLock::new(),
                 archive_logical_sessions: Default::default(),
+                archive_session_aliases: Default::default(),
                 _reader_leases: None,
                 lazy_manifest,
             },
@@ -804,6 +806,7 @@ impl VerifiedIndex {
             semantic_eligibility_postings: OnceLock::new(),
             logical_sessions: OnceLock::new(),
             archive_logical_sessions: Default::default(),
+            archive_session_aliases: Default::default(),
             _reader_leases: None,
             lazy_manifest: false,
         }
@@ -869,6 +872,13 @@ impl VerifiedIndex {
 
     pub fn has_archive_sources(&self) -> bool {
         self.manifest.has_archive_sources()
+    }
+
+    /// Returns reverted Codex rollout source tokens from the validated summary
+    /// when available. `None` means that the summary is legacy or bounded out,
+    /// so callers must inspect the authoritative manifest.
+    pub fn codex_revert_rollout_source_tokens(&self) -> Option<Vec<String>> {
+        self.manifest.codex_revert_rollout_source_tokens()
     }
 
     pub fn policy_schema_hash(&self) -> &str {

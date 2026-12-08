@@ -4,14 +4,17 @@ use std::{
 };
 
 use ctx_history_core::codex_session::{
-    codex_logical_session_id, CODEX_PROMPT_HISTORY_FORMAT, CODEX_ROLLOUT_FORMAT,
+    codex_logical_session_id, CODEX_PROMPT_HISTORY_FORMAT, CODEX_REVERT_ROLLOUT_ANCHOR,
+    CODEX_ROLLOUT_FORMAT,
 };
+use ctx_history_core::SourceAnchor;
 
 use super::*;
 
 /// A verified archive adapter may associate an indexed source with the original
 /// logical session mapped into the same destination binding as its records.
 pub type ArchiveLogicalSessions = BTreeMap<[u8; 32], (StableEntityId, bool)>;
+pub(crate) type ArchiveSessionAliases = BTreeMap<[u8; 32], (StableEntityId, StableEntityId)>;
 
 #[derive(Default)]
 pub(crate) struct LogicalSessions {
@@ -78,6 +81,11 @@ impl VerifiedIndex {
         self.logical_sessions.take();
     }
 
+    pub fn set_archive_session_aliases(&mut self, aliases: ArchiveSessionAliases) {
+        self.archive_session_aliases = aliases;
+        self.logical_sessions.take();
+    }
+
     pub fn logical_session_id(&self, id: StableEntityId) -> Result<StableEntityId> {
         Ok(self.logical_sessions()?.full_id(id))
     }
@@ -121,14 +129,36 @@ impl VerifiedIndex {
         }
         // Reverted rollouts have distinct physical IDs even in a root with
         // no prompt history. Ordinary rollouts already carry the canonical ID.
-        // Source-format terms discover both ordinary and revision rollouts
-        // directly from the pinned Tantivy generation. This avoids expanding
-        // a flat-delta manifest merely to recover source aliases.
         if has_rollouts {
-            terms.push(Term::from_field_text(
-                fields.source_format,
-                CODEX_ROLLOUT_FORMAT,
-            ));
+            if let Some(tokens) = self.codex_revert_rollout_source_tokens() {
+                terms.extend(
+                    tokens
+                        .iter()
+                        .map(|token| Term::from_field_text(fields.source_key, token)),
+                );
+            } else {
+                terms.extend(
+                    self.try_manifest()?
+                        .sources
+                        .iter()
+                        .filter_map(|certificate| {
+                            let source = certificate.observation().source();
+                            (source.provider() == "codex"
+                                && source.source_format() == CODEX_ROLLOUT_FORMAT
+                                && matches!(
+                                    source.anchor(),
+                                    SourceAnchor::ProviderNative { namespace, .. }
+                                        if namespace == CODEX_REVERT_ROLLOUT_ANCHOR
+                                ))
+                            .then(|| {
+                                Term::from_field_text(
+                                    fields.source_key,
+                                    &ctx_history_index_format::source_token(source),
+                                )
+                            })
+                        }),
+                );
+            }
         }
         terms.extend(
             self.archive_logical_sessions
@@ -165,6 +195,10 @@ impl VerifiedIndex {
                     id: event.session_id,
                     preferred,
                 });
+        }
+        for &(alias, canonical) in self.archive_session_aliases.values() {
+            aliases.insert(alias.as_uuid(), canonical);
+            aliases.insert(canonical.as_uuid(), canonical);
         }
         // A regular rollout already has the canonical ID. Probe just the
         // sessions referenced by prompts or revisions without decoding
