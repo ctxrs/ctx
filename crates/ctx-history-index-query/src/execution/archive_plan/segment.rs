@@ -282,7 +282,10 @@ where
         selected_docs.dedup_by_key(|entry| entry.0);
 
         let mut doc_ws_flags = vec![0_u8; selected_docs.len()];
-        for &(doc, sel_idx) in &selected_docs {
+        for (pos, &(doc, sel_idx)) in selected_docs.iter().enumerate() {
+            if pos & 0xfff == 0 {
+                control()?;
+            }
             record_selected_doc(
                 segment_ord,
                 doc,
@@ -341,6 +344,9 @@ where
         }
 
         for (pos, &(_, sel_idx)) in selected_docs.iter().enumerate() {
+            if pos & 0xfff == 0 {
+                control()?;
+            }
             apply_workspace_flags(
                 doc_ws_flags[pos],
                 sel_idx,
