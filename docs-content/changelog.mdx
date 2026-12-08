@@ -8,6 +8,25 @@ Entries below describe the behavior of their dated historical releases. A
 feature recorded here may no longer be part of the current product surface.
 See [Blame](/blame) and [Install](/getting-started/install) for current use.
 
+## 2.7.0
+
+Released: 2026-12-07
+
+### Improved
+
+- Local `ctx archive restore` now preserves original provider names and scoped parent/subagent session links by default (within the same archive origin, view, and provider), while keeping multi-user hosted server imports conservative (`provider = "archive"`, relationships cleared). Legacy v2.6.0 archive-owned roots are rejected before mutating configuration so existing roots are not silently duplicated; restore into a fresh archive-owned data root instead.
+- `ctx archive export --preview` now plans paginated selections (`--after`, `--limit`) directly from Tantivy fast fields and inverted indexes instead of decoding and re-serializing every stored Core record per page, keeping stored-record decodes proportional to page size with bounded workspace tracking and periodic cancellation checks.
+- Codex rollout transcripts and prompt-history logs (`history.jsonl`) now unify into a single logical session across `ctx sessions`, `ctx search`, `ctx show`, `ctx list-events`, ATIF export, and local archive restores while preserving physical record authentication, legacy physical transcript cursors, and zero-manifest-read cold queries.
+
+### Fixed
+
+- Claude Code queued prompt entries are now reconciled cleanly with delivered turns (including duplicate identical deliveries in FIFO order and literal human prompts) and handled properly by semantic indexing.
+- Devin SQLite live capture now uses pinned read-only WAL snapshots on Linux (with private-copy fallback when WAL/SHM sidecars are absent, in rollback-journal mode, or on non-Linux platforms), preventing `SourceChanged` failures while active Devin sessions append WAL frames or checkpoint.
+- Local archive restores now keep `ctx blame` working cleanly on restored history and report accurate refresh health in `ctx status` on archive-only roots.
+- Graph search ranking now scores multi-term queries consistently without missing term matches.
+- Pi automatic skill setup now relies on the universal `~/.agents/skills` and `.agents/skills` directories instead of creating a duplicate native Pi skill copy (explicit `--agent pi` installs and maintenance of existing native copies remain unchanged).
+- Windows background subprocesses across daemon refresh, git blame, and non-interactive helpers now set `CREATE_NO_WINDOW` so they no longer flash console windows during background runs.
+
 ## 2.6.0
 
 Released: 2026-12-02
