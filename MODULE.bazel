@@ -266,7 +266,7 @@ crate.annotation(
     patch_args = ["-p1"],
     patches = ["//tools/bazel/patches:serde-json-runtime-features.patch"],
     repositories = ["crates"],
-    version = "=1.0.151",
+    version = "=1.0.157",
 )
 crate.from_cargo(
     name = "crates",

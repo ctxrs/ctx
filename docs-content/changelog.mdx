@@ -26,6 +26,7 @@ Released: 2026-12-07
 - Graph search ranking now scores multi-term queries consistently without missing term matches.
 - Pi automatic skill setup now relies on the universal `~/.agents/skills` and `.agents/skills` directories instead of creating a duplicate native Pi skill copy (explicit `--agent pi` installs and maintenance of existing native copies remain unchanged).
 - Windows background subprocesses across daemon refresh, git blame, and non-interactive helpers now set `CREATE_NO_WINDOW` so they no longer flash console windows during background runs.
+- Updated `serde_json` to `1.0.157` to address the release scan's security advisories.
 
 ## 2.6.0
 
