@@ -20,7 +20,7 @@ DEPS = [
 TEST_DEPS = [
     "//crates/ctx-history-core:lib",
     "//crates/ctx-history-index:test_support_lib",
-    "//crates/ctx-history-index-generation:lib",
+    "//crates/ctx-history-index-generation:test_support_lib",
     "//crates/ctx-history-platform:lib",
 ]
 
