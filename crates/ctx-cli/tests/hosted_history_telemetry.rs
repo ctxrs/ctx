@@ -528,8 +528,13 @@ fn successful_init_connect_and_archives_append_one_terminal_each_without_network
             view: "personal".into(),
         },
     };
-    let id = ctx_history_archive::mapped_event(&binding, expected.session_id, expected.event_id)
-        .unwrap();
+    let id = ctx_history_archive::mapped_event_local(
+        &binding,
+        expected.source.provider(),
+        expected.session_id,
+        expected.event_id,
+    )
+    .unwrap();
     assert_eq!(
         verified
             .core_record_by_id(id.as_uuid())

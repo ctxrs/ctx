@@ -1584,7 +1584,6 @@ dependencies = [
 name = "ctx-history-capture-composition-qualification"
 version = "2.7.0"
 dependencies = [
- "base64 0.22.1",
  "ctx-attribution",
  "ctx-history-capture-composition",
  "ctx-history-capture-model",
@@ -1593,7 +1592,6 @@ dependencies = [
  "ctx-history-index",
  "ctx-history-openclaw-schema",
  "ctx-history-provider-codex",
- "ctx-history-provider-fx",
  "ctx-history-provider-gemini",
  "ctx-history-provider-native-jsonl",
  "ctx-history-provider-openclaw-sqlite",
