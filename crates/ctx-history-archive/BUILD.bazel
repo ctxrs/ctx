@@ -17,6 +17,13 @@ DEPS = [
     "//crates/ctx-history-platform:lib",
 ]
 
+TEST_DEPS = [
+    "//crates/ctx-history-core:lib",
+    "//crates/ctx-history-index:test_support_lib",
+    "//crates/ctx-history-index-generation:lib",
+    "//crates/ctx-history-platform:lib",
+]
+
 rust_library(
     name = "lib",
     srcs = glob(["src/**/*.rs"], exclude = RUST_PROD_SRC_EXCLUDES),
@@ -35,7 +42,7 @@ ctx_rust_test(
     crate_root = "src/lib.rs",
     edition = crate_edition(),
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
-    deps = all_crate_deps(normal = True, normal_dev = True) + DEPS,
+    deps = all_crate_deps(normal = True, normal_dev = True) + TEST_DEPS,
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
 )
 
@@ -52,7 +59,7 @@ ctx_rust_test(
         "tests::history_larger_than_legacy_custom_catalog_streams_and_restores",
         "--test-threads=1",
     ],
-    deps = all_crate_deps(normal = True, normal_dev = True) + DEPS,
+    deps = all_crate_deps(normal = True, normal_dev = True) + TEST_DEPS,
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     tags = ["tier-nightly"],
     timeout = "long",

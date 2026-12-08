@@ -4,20 +4,15 @@ pub mod summary;
 
 use crate::{
     hex, invalid, ArchiveIdentity, ExportReceipt, Result, Selection, SessionMember, SourceKey,
-    StableEntityId, VerifiedIndex,
+    VerifiedIndex,
 };
-use ctx_history_index::{
-    CoreEventRangeDomain, CoreEventRangeFilters, CoreEventRangeSelection,
-    DEFAULT_CORE_EVENT_PAGE_BUDGET,
-};
+use ctx_history_index::{CoreEventRangeDomain, CoreEventRangeFilters, CoreEventRangeSelection};
 use rusqlite::{params, Connection};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
-use summary::{ConversationPreview, ExportPreview, ScopeCounts};
-
-const PAGE_SIZE: usize = 64;
+use summary::{ConversationPreview, ExportPreview};
 pub const DEFAULT_PREVIEW_LIMIT: usize = 100;
 pub const MAX_PREVIEW_LIMIT: usize = 1000;
 
@@ -141,52 +136,85 @@ pub fn plan_export_with_control_and_pagination(
         .filter(|(origin, view)| origin != &identity.origin || view != &identity.view)
         .map(|(origin, view)| ArchiveIdentity { origin, view })
         .collect();
+    let planned = index.plan_archive_selection_with_control(
+        query,
+        limit,
+        after,
+        |session_id, source_digest| {
+            (explicit.sources.is_empty() || explicit.sources.contains(&hex(&source_digest)))
+                && explicit.includes_session(session_id)
+                && !origins
+                    .get(&source_digest)
+                    .is_some_and(|origin| origin != &identity)
+        },
+        &mut control,
+    )?;
+
     // SQLite's temporary database uses OS delete-on-close semantics, including
     // abrupt process termination. Its bounded cache can still spill to disk.
     let db = Connection::open("")?;
     db.execute_batch("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048;
         CREATE TABLE selected_sessions(id TEXT PRIMARY KEY, source TEXT NOT NULL, stable TEXT NOT NULL, matches INTEGER NOT NULL);
         CREATE INDEX selected_sources ON selected_sessions(source); BEGIN;")?;
-    let mut cursor = None;
-    loop {
-        control()?;
-        let page = index.core_event_range_page_with_budget(
-            query,
-            cursor.as_ref(),
-            PAGE_SIZE,
-            DEFAULT_CORE_EVENT_PAGE_BUDGET,
-        )?;
-        for event in page.items {
+    let mut total_member_bytes = 0_u64;
+    let mut aggregate_members = BTreeSet::<(String, String)>::new();
+    {
+        let mut insert = db.prepare("INSERT INTO selected_sessions VALUES (?1,?2,?3,?4)")?;
+        for selected in &planned.selected_sessions {
             control()?;
-            let record = &event.core_record;
-            if !explicit.includes_source(&record.source)
-                || !explicit.includes_session(record.session_id)
-                || origins
-                    .get(&record.source.identity().digest())
-                    .is_some_and(|origin| origin != &identity)
-            {
-                continue;
+            insert.execute(params![
+                selected.session_digest_hex,
+                selected.source_digest_hex,
+                serde_json::to_string(&selected.session_id)?,
+                selected.matched_records
+            ])?;
+            if archive_owned {
+                let member = member_bytes
+                    .get(&(
+                        selected.source_digest_hex.clone(),
+                        selected.session_id.digest(),
+                    ))
+                    .ok_or_else(|| {
+                        invalid(
+                            "committed archive member metadata is missing for selected conversation",
+                        )
+                    })?;
+                if aggregate_members.insert((member.path.clone(), member.sha256.clone())) {
+                    total_member_bytes = total_member_bytes
+                        .checked_add(member.bytes)
+                        .ok_or_else(|| invalid("member byte count overflow"))?;
+                }
+            } else {
+                total_member_bytes = total_member_bytes
+                    .checked_add(selected.native_member_bytes)
+                    .ok_or_else(|| invalid("member byte count overflow"))?;
             }
-            db.execute(
-                "INSERT INTO selected_sessions VALUES (?1,?2,?3,1)
-                ON CONFLICT(id) DO UPDATE SET matches=matches+1",
-                params![
-                    hex(&record.session_id.digest()),
-                    hex(&record.source.identity().digest()),
-                    serde_json::to_string(&record.session_id)?
-                ],
-            )?;
         }
-        if page.terminal {
-            break;
-        }
-        cursor = Some(
-            page.next_cursor
-                .ok_or_else(|| invalid("incomplete event selection: no continuation cursor"))?,
-        );
     }
     db.execute_batch("COMMIT")?;
-    let mut preview = ExportPreview {
+
+    let mut conversations = Vec::with_capacity(planned.conversations.len());
+    for conversation in planned.conversations {
+        control()?;
+        let bytes = if archive_owned {
+            member_bytes
+                .get(&(
+                    conversation.source_digest_hex.clone(),
+                    conversation.session_id.digest(),
+                ))
+                .ok_or_else(|| {
+                    invalid(
+                        "committed archive member metadata is missing for selected conversation",
+                    )
+                })?
+                .bytes
+        } else {
+            conversation.native_member_bytes
+        };
+        conversations.push(ConversationPreview::from_indexed(conversation, bytes));
+    }
+
+    let preview = ExportPreview {
         generation_id: index.generation_id().to_owned(),
         identity,
         excluded_identities,
@@ -194,99 +222,15 @@ pub fn plan_export_with_control_and_pagination(
         since_unix_ms: query.since_unix_ms(),
         until_unix_ms: query.until_unix_ms(),
         selection_complete: true,
-        selected_conversations: 0,
-        member_bytes: 0,
-        scope: ScopeCounts::default(),
-        conversations: Vec::new(),
-        conversations_truncated: false,
-        next_after: None,
+        selected_conversations: planned.selected_sessions.len() as u64,
+        member_bytes: total_member_bytes,
+        scope: planned.aggregate_scope.into(),
+        conversations,
+        conversations_truncated: planned.conversations_truncated,
+        next_after: planned.next_after,
         preview_limit: limit,
         preview_after: after.map(str::to_owned),
     };
-    let mut all_conversations = Vec::new();
-    let mut aggregate_members = BTreeSet::<(String, String)>::new();
-    {
-        let mut sessions =
-            db.prepare("SELECT stable,matches FROM selected_sessions ORDER BY id")?;
-        let mut rows = sessions.query([])?;
-        while let Some(row) = rows.next()? {
-            control()?;
-            let session: StableEntityId = serde_json::from_str(&row.get::<_, String>(0)?)?;
-            let mut conversation = ConversationPreview::new(session, row.get(1)?);
-            let indexed_session_digest = session.digest();
-            let mut cursor = None;
-            loop {
-                control()?;
-                let page = index.core_session_event_page_with_budget(
-                    session.as_uuid(),
-                    cursor.as_ref(),
-                    PAGE_SIZE,
-                    DEFAULT_CORE_EVENT_PAGE_BUDGET,
-                )?;
-                for event in page.items {
-                    control()?;
-                    conversation.member_bytes = conversation
-                        .member_bytes
-                        .checked_add(event.core_record.encode_stored()?.len() as u64 + 1)
-                        .ok_or_else(|| invalid("member byte count overflow"))?;
-                    conversation.observe(&event, query);
-                }
-                if page.terminal {
-                    break;
-                }
-                cursor = Some(page.next_cursor.ok_or_else(|| {
-                    invalid("incomplete conversation scope: no continuation cursor")
-                })?);
-            }
-            preview.selected_conversations += 1;
-            preview.scope.add(&conversation.scope);
-            if archive_owned {
-                let member = member_bytes
-                    .get(&(
-                        conversation.core_source_digest.clone(),
-                        indexed_session_digest,
-                    ))
-                    .ok_or_else(|| {
-                        invalid(
-                        "committed archive member metadata is missing for selected conversation",
-                    )
-                    })?;
-                conversation.member_bytes = member.bytes;
-                if aggregate_members.insert((member.path.clone(), member.sha256.clone())) {
-                    preview.member_bytes = preview
-                        .member_bytes
-                        .checked_add(member.bytes)
-                        .ok_or_else(|| invalid("member byte count overflow"))?;
-                }
-            } else {
-                preview.member_bytes = preview
-                    .member_bytes
-                    .checked_add(conversation.member_bytes)
-                    .ok_or_else(|| invalid("member byte count overflow"))?;
-            }
-            all_conversations.push(conversation);
-        }
-    }
-    let start = after
-        .map(|cursor| {
-            all_conversations
-                .iter()
-                .position(|conversation| conversation.core_session_digest.as_str() > cursor)
-                .unwrap_or(all_conversations.len())
-        })
-        .unwrap_or(0);
-    let end = start.saturating_add(limit).min(all_conversations.len());
-    preview.conversations = all_conversations[start..end].to_vec();
-    preview.conversations_truncated = end < all_conversations.len();
-    preview.next_after = preview
-        .conversations_truncated
-        .then(|| {
-            preview
-                .conversations
-                .last()
-                .map(|conversation| conversation.core_session_digest.clone())
-        })
-        .flatten();
     control()?;
     Ok(ExportPlan {
         root: root.to_owned(),

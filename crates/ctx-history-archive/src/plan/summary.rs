@@ -1,5 +1,5 @@
-use crate::{ArchiveIdentity, StableEntityId};
-use ctx_history_index::{CoreEventRangeSelection, CoreEventRecord};
+use crate::ArchiveIdentity;
+use ctx_history_index::ArchiveSelectionScopeCounts;
 use serde::Serialize;
 
 /// Counts describe selected local conversations before identical retained
@@ -16,16 +16,18 @@ pub struct ScopeCounts {
     pub records_with_other_workspaces: u64,
 }
 
-impl ScopeCounts {
-    pub(super) fn add(&mut self, other: &Self) {
-        self.matched_records += other.matched_records;
-        self.retained_records += other.retained_records;
-        self.records_before_window += other.records_before_window;
-        self.records_after_window += other.records_after_window;
-        self.untimed_records += other.untimed_records;
-        self.records_without_workspace += other.records_without_workspace;
-        self.records_outside_workspace += other.records_outside_workspace;
-        self.records_with_other_workspaces += other.records_with_other_workspaces;
+impl From<ArchiveSelectionScopeCounts> for ScopeCounts {
+    fn from(counts: ArchiveSelectionScopeCounts) -> Self {
+        Self {
+            matched_records: counts.matched_records,
+            retained_records: counts.retained_records,
+            records_before_window: counts.records_before_window,
+            records_after_window: counts.records_after_window,
+            untimed_records: counts.untimed_records,
+            records_without_workspace: counts.records_without_workspace,
+            records_outside_workspace: counts.records_outside_workspace,
+            records_with_other_workspaces: counts.records_with_other_workspaces,
+        }
     }
 }
 
@@ -73,70 +75,31 @@ pub struct ConversationPreview {
 }
 
 impl ConversationPreview {
-    pub(super) fn new(session: StableEntityId, matched_records: u64) -> Self {
-        let ctx_session_id = session.as_uuid().to_string();
+    pub(super) fn from_indexed(
+        conversation: ctx_history_index::ArchivePreviewConversation,
+        member_bytes: u64,
+    ) -> Self {
+        let ctx_session_id = conversation.session_id.as_uuid().to_string();
         Self {
-            core_session_digest: crate::hex(&session.digest()),
-            core_source_digest: String::new(),
-            member_bytes: 0,
+            core_session_digest: conversation.session_digest_hex,
+            core_source_digest: conversation.source_digest_hex,
+            member_bytes,
             show_session_command: format!("ctx show session {ctx_session_id} --mode log"),
             ctx_session_id,
-            provider: String::new(),
-            provider_session_id: None,
-            first_occurred_at_unix_ms: None,
-            last_occurred_at_unix_ms: None,
-            scope: ScopeCounts {
-                matched_records,
-                ..ScopeCounts::default()
-            },
-            workspace_values: Vec::new(),
-            workspace_values_truncated: false,
+            provider: conversation.provider,
+            provider_session_id: conversation.provider_session_id,
+            first_occurred_at_unix_ms: conversation.first_occurred_at_unix_ms,
+            last_occurred_at_unix_ms: conversation.last_occurred_at_unix_ms,
+            scope: conversation.scope.into(),
+            workspace_values: conversation
+                .workspace_values
+                .into_iter()
+                .map(|(value, matches_workspace)| WorkspaceValue {
+                    value,
+                    matches_workspace,
+                })
+                .collect(),
+            workspace_values_truncated: conversation.workspace_values_truncated,
         }
-    }
-
-    pub(super) fn observe(&mut self, event: &CoreEventRecord, query: &CoreEventRangeSelection) {
-        if self.scope.retained_records == 0 {
-            self.provider.clone_from(&event.provider);
-            self.provider_session_id
-                .clone_from(&event.provider_session_id);
-            self.core_source_digest = crate::hex(&event.core_record.source.identity().digest());
-        }
-        self.scope.retained_records += 1;
-        if let Some(time) = event.core_record.occurred_at_unix_ms {
-            self.first_occurred_at_unix_ms = Some(
-                self.first_occurred_at_unix_ms
-                    .map_or(time, |old| old.min(time)),
-            );
-            self.last_occurred_at_unix_ms = Some(
-                self.last_occurred_at_unix_ms
-                    .map_or(time, |old| old.max(time)),
-            );
-            self.scope.records_before_window +=
-                u64::from(query.since_unix_ms().is_some_and(|since| time < since));
-            self.scope.records_after_window +=
-                u64::from(query.until_unix_ms().is_some_and(|until| time >= until));
-        } else {
-            self.scope.untimed_records += 1;
-        }
-        let (mut known, mut matched, mut other) = (false, false, false);
-        for (value, matches_workspace) in query.workspace_metadata(&event.core_record) {
-            known = true;
-            matched |= matches_workspace;
-            other |= !matches_workspace;
-            let evidence = WorkspaceValue {
-                value: value.to_owned(),
-                matches_workspace,
-            };
-            if !self.workspace_values.contains(&evidence) {
-                if self.workspace_values.len() < 8 {
-                    self.workspace_values.push(evidence);
-                } else {
-                    self.workspace_values_truncated = true;
-                }
-            }
-        }
-        self.scope.records_without_workspace += u64::from(!known);
-        self.scope.records_outside_workspace += u64::from(known && !matched);
-        self.scope.records_with_other_workspaces += u64::from(other);
     }
 }

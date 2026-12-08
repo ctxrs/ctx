@@ -22,3 +22,6 @@ serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+ctx-history-index = { path = "../ctx-history-index", features = ["test-support"] }

@@ -82,33 +82,18 @@ pub(crate) use ctx_history_index_format::{CommitPayload, COMMIT_PAYLOAD_VERSION}
 pub use ctx_history_index_generation::read_metrics;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub mod test_support {
-    pub use ctx_history_index_format::clear_manifest_cache_for_root;
-    pub use ctx_history_index_generation::{
-        read_metrics, AtomicPublicationStage, AtomicReplacementFailureProbe, PublicationIoProbe,
-        PublicationIoProbeGuard,
-    };
-
-    use super::IndexError;
-
-    pub fn publication_io_error(error: &IndexError) -> Option<&std::io::Error> {
-        match error {
-            IndexError::Io(error) => Some(error),
-            IndexError::Tantivy(tantivy::TantivyError::IoError(error)) => Some(error),
-            _ => None,
-        }
-    }
-}
+pub mod test_support;
 pub(crate) use ctx_history_index_generation::{hex, is_generation_id, MANIFEST_DIRECTORY};
 pub use ctx_history_index_query::{
-    AgentScope, CompiledSearchFilter, CopiedEventLineage, CopiedEventLineageOccurrence,
-    CopiedEventLineagePolicy, CopiedEventLineageRelationshipCount, CopiedEventLineageResolution,
-    CoreEventBatch, CoreEventPageBudget, CoreEventRangeCursor, CoreEventRangeDirection,
-    CoreEventRangeDomain, CoreEventRangeError, CoreEventRangeFilters, CoreEventRangePage,
-    CoreEventRangeScope, CoreEventRangeSelection, CoreEventRecord, CoreSemanticEventPage,
-    CoreSessionEventPage, CoreSourceEventPage, CoreSourceEventPagePlan, EventRecord,
-    EventSearchCandidate, EventSearchFilters, ExcludedSessionTree, LexicalExecution, LexicalMode,
-    LexicalQueryLimits, RankedEventRef, SearchContentScope, SemanticEligibility,
+    AgentScope, ArchivePreviewConversation, ArchiveSelectedSession, ArchiveSelectionPlan,
+    ArchiveSelectionScopeCounts, CompiledSearchFilter, CopiedEventLineage,
+    CopiedEventLineageOccurrence, CopiedEventLineagePolicy, CopiedEventLineageRelationshipCount,
+    CopiedEventLineageResolution, CoreEventBatch, CoreEventPageBudget, CoreEventRangeCursor,
+    CoreEventRangeDirection, CoreEventRangeDomain, CoreEventRangeError, CoreEventRangeFilters,
+    CoreEventRangePage, CoreEventRangeScope, CoreEventRangeSelection, CoreEventRecord,
+    CoreSemanticEventPage, CoreSessionEventPage, CoreSourceEventPage, CoreSourceEventPagePlan,
+    EventRecord, EventSearchCandidate, EventSearchFilters, ExcludedSessionTree, LexicalExecution,
+    LexicalMode, LexicalQueryLimits, RankedEventRef, SearchContentScope, SemanticEligibility,
     SemanticEventCursor, SemanticEventPage, SemanticFilterProjection, SemanticPassageMember,
     SemanticPassageSource, SemanticSearchEvidence, SemanticTurnAssistant, SessionEventCoordinate,
     SessionEventCursor, SessionListError, SessionListFilters, SessionListPage, SessionRecord,
