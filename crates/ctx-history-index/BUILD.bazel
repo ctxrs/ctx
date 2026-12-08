@@ -55,7 +55,7 @@ rust_library(
 rust_library(
     name = "test_support_lib",
     testonly = True,
-    srcs = PROD_SRCS,
+    srcs = PROD_SRCS + ["src/test_support.rs"],
     crate_name = "ctx_history_index",
     crate_root = "src/lib.rs",
     edition = crate_edition(),
