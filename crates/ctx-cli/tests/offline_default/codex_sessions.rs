@@ -566,7 +566,12 @@ fn codex_rollout_revision_identity_is_root_local_without_prompt_history() {
         ctx_history_archive::visit_members(archive, |member| {
             if member.source.source_format() == "codex_session_jsonl" {
                 aliases.push(
-                    ctx_history_archive::mapped_session(&binding, member.session_id)?.to_string(),
+                    ctx_history_archive::mapped_session_local(
+                        &binding,
+                        member.source.provider(),
+                        member.session_id,
+                    )?
+                    .to_string(),
                 );
             }
             Ok(())

@@ -5,7 +5,6 @@ mod lineage;
 mod logical_sessions;
 mod lookup;
 pub use logical_sessions::ArchiveLogicalSessions;
-pub(crate) use logical_sessions::ArchiveSessionAliases;
 pub(crate) use logical_sessions::LogicalSessions;
 mod pages;
 mod search;

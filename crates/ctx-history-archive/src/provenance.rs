@@ -7,13 +7,6 @@ use crate::{invalid, retained::OwnedMember, ArchiveIdentity, Result, VerifiedInd
 
 pub(crate) const OBSERVATION_KIND: &str = "archive-owned-member-v2";
 type LocalCodexAliases = BTreeMap<[u8; 32], (ctx_history_core::StableEntityId, bool)>;
-type LocalCodexSessionAliases = BTreeMap<
-    [u8; 32],
-    (
-        ctx_history_core::StableEntityId,
-        ctx_history_core::StableEntityId,
-    ),
->;
 
 impl OwnedMember {
     pub(crate) fn decode(observation: &SourceObservation) -> Result<Self> {
@@ -104,7 +97,7 @@ pub fn bind_local_source_identities(
 ) -> Result<BTreeMap<[u8; 32], ArchiveIdentity>> {
     let mut identities = source_identities(index)?;
     if let Some(root) = root {
-        let (aliases, session_aliases) = local_codex_logical_sessions(root, index)?;
+        let aliases = local_codex_logical_sessions(root, index)?;
         for (&source, &(session, _)) in &aliases {
             if let Some(identity) = identities.get(&source).cloned() {
                 identities
@@ -113,7 +106,6 @@ pub fn bind_local_source_identities(
             }
         }
         index.set_archive_logical_sessions(aliases);
-        index.set_archive_session_aliases(session_aliases);
     }
     Ok(identities)
 }
@@ -124,15 +116,14 @@ pub fn bind_local_source_identities(
 fn local_codex_logical_sessions(
     root: &std::path::Path,
     index: &VerifiedIndex,
-) -> Result<(LocalCodexAliases, LocalCodexSessionAliases)> {
+) -> Result<LocalCodexAliases> {
     use ctx_history_core::codex_session::{
         codex_logical_session_id, CODEX_PROMPT_HISTORY_FORMAT, CODEX_ROLLOUT_FORMAT,
     };
 
     let mut resolved = BTreeMap::new();
-    let mut session_aliases = BTreeMap::new();
     if !index.has_archive_sources() {
-        return Ok((resolved, session_aliases));
+        return Ok(resolved);
     }
     let mut snapshots = BTreeMap::<_, BTreeMap<_, _>>::new();
     for certificate in &index.try_manifest()?.sources {
@@ -214,8 +205,6 @@ fn local_codex_logical_sessions(
                     } else {
                         continue;
                     };
-                    let hosted_alias = crate::mapped_session(&binding, member.session_id)?;
-                    session_aliases.insert(hosted_alias.digest(), (hosted_alias, logical_session));
                     verified_aliases.insert(
                         source.identity().digest(),
                         (logical_session, format == CODEX_ROLLOUT_FORMAT),
@@ -233,5 +222,5 @@ fn local_codex_logical_sessions(
             }
         }
     }
-    Ok((resolved, session_aliases))
+    Ok(resolved)
 }

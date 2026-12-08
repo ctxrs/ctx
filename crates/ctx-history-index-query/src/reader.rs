@@ -51,7 +51,6 @@ pub struct VerifiedIndex {
     pub(crate) semantic_eligibility_postings: OnceLock<crate::SemanticEligibilityPostings>,
     pub(crate) logical_sessions: OnceLock<crate::execution::LogicalSessions>,
     pub(crate) archive_logical_sessions: crate::ArchiveLogicalSessions,
-    pub(crate) archive_session_aliases: crate::execution::ArchiveSessionAliases,
     _reader_leases: Option<ReaderLeaseBundle>,
     lazy_manifest: bool,
 }
@@ -425,7 +424,6 @@ impl VerifiedIndex {
             semantic_eligibility_postings: OnceLock::new(),
             logical_sessions: OnceLock::new(),
             archive_logical_sessions: Default::default(),
-            archive_session_aliases: Default::default(),
             _reader_leases: None,
             lazy_manifest: false,
         })
@@ -785,7 +783,6 @@ impl VerifiedIndex {
                 semantic_eligibility_postings: OnceLock::new(),
                 logical_sessions: OnceLock::new(),
                 archive_logical_sessions: Default::default(),
-                archive_session_aliases: Default::default(),
                 _reader_leases: None,
                 lazy_manifest,
             },
@@ -806,7 +803,6 @@ impl VerifiedIndex {
             semantic_eligibility_postings: OnceLock::new(),
             logical_sessions: OnceLock::new(),
             archive_logical_sessions: Default::default(),
-            archive_session_aliases: Default::default(),
             _reader_leases: None,
             lazy_manifest: false,
         }

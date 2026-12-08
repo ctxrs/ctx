@@ -14,7 +14,6 @@ use super::*;
 /// A verified archive adapter may associate an indexed source with the original
 /// logical session mapped into the same destination binding as its records.
 pub type ArchiveLogicalSessions = BTreeMap<[u8; 32], (StableEntityId, bool)>;
-pub(crate) type ArchiveSessionAliases = BTreeMap<[u8; 32], (StableEntityId, StableEntityId)>;
 
 #[derive(Default)]
 pub(crate) struct LogicalSessions {
@@ -78,11 +77,6 @@ impl LogicalSessions {
 impl VerifiedIndex {
     pub fn set_archive_logical_sessions(&mut self, archives: ArchiveLogicalSessions) {
         self.archive_logical_sessions = archives;
-        self.logical_sessions.take();
-    }
-
-    pub fn set_archive_session_aliases(&mut self, aliases: ArchiveSessionAliases) {
-        self.archive_session_aliases = aliases;
         self.logical_sessions.take();
     }
 
@@ -195,10 +189,6 @@ impl VerifiedIndex {
                     id: event.session_id,
                     preferred,
                 });
-        }
-        for &(alias, canonical) in self.archive_session_aliases.values() {
-            aliases.insert(alias.as_uuid(), canonical);
-            aliases.insert(canonical.as_uuid(), canonical);
         }
         // A regular rollout already has the canonical ID. Probe just the
         // sessions referenced by prompts or revisions without decoding
