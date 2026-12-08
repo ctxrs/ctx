@@ -14,10 +14,22 @@ autotests = false
 name = "deepseek_harness"
 path = "tests/deepseek_harness.rs"
 
+[[test]]
+name = "fx_publication"
+path = "tests/fx_publication.rs"
+
 [dev-dependencies]
 assert_cmd.workspace = true
+base64.workspace = true
+ctx-history-capture-composition = { path = "../ctx-history-capture-composition", features = ["test-support"] }
+ctx-history-capture-model = { path = "../ctx-history-capture-model" }
+ctx-history-core = { path = "../ctx-history-core" }
+ctx-history-index = { path = "../ctx-history-index" }
 ctx-history-index-query = { path = "../ctx-history-index-query", features = ["test-support"] }
+ctx-history-provider-fx = { path = "../ctx-history-provider-fx" }
+ctx-history-source-discovery = { path = "../ctx-history-source-discovery" }
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 uuid.workspace = true
 zstd.workspace = true

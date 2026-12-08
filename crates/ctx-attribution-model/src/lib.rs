@@ -61,7 +61,8 @@ pub use progress::{MaterializationPhase, MaterializationProgress};
 pub mod diagnostic;
 pub use diagnostic::{
     BlameDiagnostic, BlameDiagnosticFreshness, BlameFreshnessState, BlameNextAction,
-    BlameNextActionKind,
+    BlameNextActionKind, core_search_for, core_search_for_resolved, import_all, new_diagnostic,
+    projection_diagnostic,
 };
 pub mod evidence_preview;
 pub use evidence_preview::{

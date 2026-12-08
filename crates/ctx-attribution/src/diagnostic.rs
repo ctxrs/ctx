@@ -1,64 +1,10 @@
 //! Diagnostic computation belongs to execution; the model contains only its data.
 use crate::errors::{AdapterError, protocol_error};
-use ctx_attribution_model::*;
+pub use ctx_attribution_model::{
+    core_search_for, core_search_for_resolved, import_all, projection_diagnostic,
+};
+use ctx_attribution_model::{new_diagnostic, *};
 use ctx_history_snapshot_reader::SnapshotError;
-
-pub fn import_all() -> BlameNextAction {
-    BlameNextAction {
-        kind: BlameNextActionKind::ImportAll,
-        argv: ["ctx", "import", "--all"].map(str::to_owned).to_vec(),
-    }
-}
-
-fn diagnostic(
-    code: &'static str,
-    reason: BlameDiagnosticReason,
-    message: &'static str,
-    next_action: Option<BlameNextAction>,
-) -> BlameDiagnostic {
-    BlameDiagnostic {
-        error: code,
-        error_code: code,
-        reason,
-        message,
-        retryable: false,
-        progress: None,
-        freshness: None,
-        next_action,
-        candidates: Vec::new(),
-        candidates_truncated: false,
-    }
-}
-
-pub(crate) fn projection_diagnostic(
-    currentness: CoreProjectionCurrentness,
-) -> Option<BlameDiagnostic> {
-    use BlameDiagnosticReason::*;
-    let (code, reason, message) = match currentness {
-        CoreProjectionCurrentness::Current => return None,
-        CoreProjectionCurrentness::NotMaterialized => (
-            "not_materialized",
-            ProjectionAbsent,
-            "Blame data has not been indexed yet.",
-        ),
-        CoreProjectionCurrentness::Partial => (
-            "partial",
-            ProjectionPartial,
-            "Blame indexing is incomplete.",
-        ),
-        CoreProjectionCurrentness::Stale => (
-            "stale_source",
-            ProjectionStale,
-            "Blame data is behind the current history.",
-        ),
-        CoreProjectionCurrentness::NeedsRebuild => (
-            "needs_rebuild",
-            ProjectionIncompatible,
-            "Blame data must be rebuilt for this version.",
-        ),
-    };
-    Some(diagnostic(code, reason, message, Some(import_all())))
-}
 
 pub(crate) fn from_adapter_error(error: &AdapterError) -> BlameDiagnostic {
     from_protocol_error(&protocol_error(error))
@@ -143,7 +89,7 @@ pub(crate) fn from_protocol_error(error: &ProtocolError) -> BlameDiagnostic {
         error.class,
         E::NotMaterialized | E::ProtocolMismatch | E::RebuildRequired | E::Corrupt
     );
-    let mut result = diagnostic(code, reason, message, repair.then(import_all));
+    let mut result = new_diagnostic(code, reason, message, repair.then(import_all));
     result.retryable = error.retryable;
     // Only canonical validated details can affect reasons/candidates; free-form errors stay internal.
     if error.validate().is_ok()
@@ -181,39 +127,39 @@ pub(crate) fn from_snapshot_error(error: &SnapshotError) -> BlameDiagnostic {
     use BlameDiagnosticReason as R;
     match error {
         SnapshotError::SchemaMismatch { .. } | SnapshotError::FingerprintMismatch { .. } => {
-            diagnostic(
+            new_diagnostic(
                 "protocol_mismatch",
                 R::ProjectionIncompatible,
                 "The retained Core snapshot is incompatible with this ctx version.",
                 Some(import_all()),
             )
         }
-        SnapshotError::Corrupt(_) => diagnostic(
+        SnapshotError::Corrupt(_) => new_diagnostic(
             "corrupt_core",
             R::GraphCorrupt,
             "The retained Core snapshot cannot be read safely.",
             None,
         ),
-        SnapshotError::Bounds(_) => diagnostic(
+        SnapshotError::Bounds(_) => new_diagnostic(
             "bounds",
             R::InvalidBounds,
             "The retained Core snapshot exceeds a supported bound.",
             None,
         ),
-        SnapshotError::UnsafePath(_) => diagnostic(
+        SnapshotError::UnsafePath(_) => new_diagnostic(
             "unsafe_path",
             R::RequestInvalid,
             "The retained Core snapshot path failed safety validation.",
             None,
         ),
-        SnapshotError::NotFound(_) => diagnostic(
+        SnapshotError::NotFound(_) => new_diagnostic(
             "source_unavailable",
             R::SourceUnavailable,
             "The retained history required for this blame request is unavailable.",
             Some(import_all()),
         ),
         SnapshotError::LeaseConflict(_) | SnapshotError::ConcurrentGenerationChange(_) => {
-            let mut result = diagnostic(
+            let mut result = new_diagnostic(
                 "source_busy",
                 R::SourceUnavailable,
                 "The retained Core snapshot is temporarily busy.",
@@ -240,84 +186,6 @@ pub(crate) fn with_search_action(
         diagnostic.next_action = core_search_for(target);
     }
     diagnostic
-}
-
-pub(crate) fn core_search_for(target: &BlameTarget) -> Option<BlameNextAction> {
-    let term = safe_core_search_term(target)?;
-    Some(BlameNextAction {
-        kind: BlameNextActionKind::SearchCore,
-        argv: vec![
-            "ctx".into(),
-            "search".into(),
-            term.to_owned(),
-            "--refresh".into(),
-            "off".into(),
-        ],
-    })
-}
-
-pub(crate) fn core_search_for_resolved(target: &ResolvedBlameTarget) -> Option<BlameNextAction> {
-    let target = match target {
-        ResolvedBlameTarget::File {
-            path,
-            repository,
-            requested_lines,
-        } => BlameTarget::File {
-            path: path.clone(),
-            repository: Some(repository.display.clone()),
-            lines: requested_lines.clone(),
-        },
-        ResolvedBlameTarget::Commit { commit, repository } => BlameTarget::Commit {
-            oid: commit.display.clone(),
-            repository: Some(repository.display.clone()),
-        },
-        ResolvedBlameTarget::PullRequest {
-            selector,
-            repository,
-            ..
-        } => BlameTarget::PullRequest {
-            selector: selector.clone(),
-            repository: Some(repository.display.clone()),
-        },
-    };
-    core_search_for(&target)
-}
-
-fn safe_core_search_term(target: &BlameTarget) -> Option<&str> {
-    match target {
-        BlameTarget::File { path, .. } if safe_repository_relative_path(path) => Some(path),
-        BlameTarget::Commit { oid, .. }
-            if (4..=64).contains(&oid.len())
-                && oid.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
-        {
-            Some(oid)
-        }
-        BlameTarget::PullRequest { selector, .. } if target.validate().is_ok() => Some(selector),
-        _ => None,
-    }
-}
-
-fn safe_repository_relative_path(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    let lowercase = path.to_ascii_lowercase();
-    !path.is_empty()
-        && path.len() <= MAX_BLAME_TARGET_BYTES
-        && path.trim() == path
-        && !path.starts_with(['/', '\\', '~'])
-        && !lowercase.starts_with("$home/")
-        && !lowercase
-            .strip_prefix('$')
-            .is_some_and(|remainder| remainder.starts_with("{home}/"))
-        && !lowercase.starts_with("%userprofile%/")
-        && !lowercase.starts_with("%homepath%/")
-        && !lowercase.starts_with("%homedrive%")
-        && !lowercase.starts_with("file:")
-        && !path.contains('\\')
-        && !path.chars().any(char::is_control)
-        && !bytes.get(1).is_some_and(|byte| *byte == b':')
-        && path
-            .split('/')
-            .all(|component| !component.is_empty() && !matches!(component, "." | ".."))
 }
 
 /// Projects a verified revision mismatch while the caller observes automatic maintenance.
