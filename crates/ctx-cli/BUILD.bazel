@@ -468,12 +468,17 @@ ctx_cli_integration_test(
     src = "tests/offline_default.rs",
     extra_srcs = [
         "tests/offline_default/schema_upgrade.rs",
+        "tests/offline_default/codex_sessions.rs",
         "tests/offline_default/attribution_upgrade.rs",
         "tests/offline_default/attribution_catchup.rs",
     ],
     extra_crates = ["fs2"],
     extra_data = ["//crates/ctx-history-index:schema_22_fixture"],
-    extra_deps = ["//crates/ctx-history-index:lib"],
+    extra_deps = [
+        "//crates/ctx-history-archive:lib",
+        "//crates/ctx-history-index:lib",
+        "//crates/ctx-history-read-application:lib",
+    ],
     tags = ["privacy", "security"],
 )
 

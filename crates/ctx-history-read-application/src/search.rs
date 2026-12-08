@@ -71,7 +71,17 @@ pub(crate) fn search_filters_with_refs(
             resolve_session_with_refs(references, id).map(|session| session.session_id.as_uuid())
         })
         .transpose()?;
-    let excluded_session_ids = resolved_manual_session_exclusion_ids(request, references)?;
+    let physical_session_ids = session_id
+        .map(|id| index.logical_session_members(id))
+        .transpose()?
+        .filter(|members| members.len() != 1 || members.first().copied() != session_id)
+        .unwrap_or_default();
+    let mut excluded_session_ids = Vec::new();
+    for id in resolved_manual_session_exclusion_ids(request, references)? {
+        excluded_session_ids.extend(index.logical_session_members(id)?);
+    }
+    excluded_session_ids.sort_unstable();
+    excluded_session_ids.dedup();
     let event_type = request
         .event_type
         .as_deref()
@@ -105,6 +115,7 @@ pub(crate) fn search_filters_with_refs(
     Ok(EventSearchFilters {
         allowed_source_keys,
         session_id,
+        physical_session_ids,
         provider: request
             .provider
             .or_else(|| (!source_identity.is_empty()).then_some(CaptureProvider::Custom))
@@ -449,6 +460,7 @@ fn collect_lexical_search_hits(
         dense,
         |coordinates| index.session_grouping_claims_for_search(coordinates),
         tracker.work,
+        Some(index),
     )
 }
 
@@ -479,6 +491,7 @@ where
         dense,
         grouping_claims,
         SearchWorkReceipt::default(),
+        None,
     )
 }
 
@@ -488,6 +501,7 @@ fn shape_lexical_batch_using<GroupingClaims>(
     dense: bool,
     grouping_claims: GroupingClaims,
     work: SearchWorkReceipt,
+    index: Option<&VerifiedIndex>,
 ) -> SearchExecutionResult<RankedSearchCollection>
 where
     GroupingClaims: FnOnce(
@@ -507,8 +521,14 @@ where
         .into_iter()
         .map(Into::into)
         .collect::<Vec<_>>();
-    let (mut result_window, diversification) =
-        shape_search_candidates_using(&candidates, limit, dense, completeness, grouping_claims)?;
+    let (mut result_window, diversification) = shape_search_candidates_using(
+        &candidates,
+        limit,
+        dense,
+        completeness,
+        grouping_claims,
+        index,
+    )?;
     if dense && batch.complete && !batch.candidate_set_exhaustive && candidate_pool == limit {
         // At the maximum retained horizon, completed heap truncation proves an
         // additional event even though no lookahead slot can be retained.
@@ -583,6 +603,7 @@ fn shape_search_candidates_using<GroupingClaims>(
     dense: bool,
     completeness: DiversificationCompleteness,
     grouping_claims: GroupingClaims,
+    index: Option<&VerifiedIndex>,
 ) -> SearchExecutionResult<(RankedSearchResultWindow, SearchDiversificationDecision)>
 where
     GroupingClaims: FnOnce(
@@ -611,8 +632,17 @@ where
             coordinates.push(coordinate);
         }
     }
-    let claims = grouping_claims(&coordinates)?;
+    let mut claims = grouping_claims(&coordinates)?;
     validate_grouping_claims(&coordinates, &claims)?;
+    if let Some(index) = index {
+        for claim in &mut claims {
+            claim.session_id = index.logical_session_id(claim.session_id)?;
+            claim.root_session_id = claim
+                .root_session_id
+                .map(|id| index.logical_session_id(id))
+                .transpose()?;
+        }
+    }
     let champions = session_champions_by(candidates, |candidate| {
         claims[coordinate_positions[&candidate.event.session_coordinate()]].session_id
     });

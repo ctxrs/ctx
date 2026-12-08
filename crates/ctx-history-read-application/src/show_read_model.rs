@@ -212,7 +212,7 @@ pub fn render_show_event_read_model(
         "source_id": view.source_id,
         "provider_session_id": event.provider_session_id,
         "source_format": event.source_format,
-        "archive_provenance": provenance.for_session(event.session_id),
+        "archive_provenance": provenance.for_source(event.source.identity().digest()),
         "parent_ctx_session_id": event.parent_session_id.map(|id| id.as_uuid()),
         "root_ctx_session_id": event.root_session_id.map(|id| id.as_uuid()),
         "session_relationship": event.session_relationship,

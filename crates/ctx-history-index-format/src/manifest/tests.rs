@@ -1027,6 +1027,7 @@ fn manifest_summary_sidecar_requires_pinned_digest_and_rejects_tampering() {
     );
     assert_eq!(summary.source_count, manifest.sources.len() as u64);
     assert_eq!(summary.archive_source_count, 0);
+    assert_eq!(summary.codex_revert_rollout_source_tokens, Some(Vec::new()));
 
     // Tampering with certified_source_bytes or source_count (even with 0600 mode
     // and canonical JSON) MUST be rejected by the pinned digest check!
@@ -1056,6 +1057,29 @@ fn manifest_summary_sidecar_requires_pinned_digest_and_rejects_tampering() {
             "tampered summary sidecar must be rejected by digest check"
         );
     }
+
+    // A canonically encoded but invalid reverted-rollout token list is rejected
+    // after authenticating its replacement digest.
+    let mut invalid_tokens = summary.clone();
+    invalid_tokens.codex_revert_rollout_source_tokens = Some(vec!["f".repeat(64), "0".repeat(64)]);
+    let invalid_bytes = serde_json::to_vec(&invalid_tokens).unwrap();
+    let invalid_digest = sha256_hex(&invalid_bytes);
+    ctx_history_index_generation::write_manifest_summary_bytes(
+        temp.path(),
+        &generation_id,
+        &invalid_bytes,
+    )
+    .unwrap();
+    assert!(
+        summary::try_load_validated_manifest_summary(
+            temp.path(),
+            &generation_id,
+            Some(&invalid_digest),
+        )
+        .unwrap()
+        .is_none(),
+        "non-canonical reverted-rollout token list must be rejected"
+    );
 
     // Non-canonical whitespace in sidecar is rejected.
     let mut padded = raw_summary.clone();

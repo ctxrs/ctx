@@ -119,12 +119,19 @@ fn build_trajectory_recursive(
     }
 
     let mut ordered_records: Vec<&CoreRecord> = session.records.iter().collect();
-    ordered_records.sort_by(|left, right| {
-        left.event_sequence
-            .cmp(&right.event_sequence)
-            .then_with(|| left.occurred_at_unix_ms.cmp(&right.occurred_at_unix_ms))
-            .then_with(|| left.event_id.as_uuid().cmp(&right.event_id.as_uuid()))
-    });
+    // One physical stream can be sorted by its native ordinal. A logical
+    // session already supplies an interleaved order across physical streams.
+    if ordered_records
+        .iter()
+        .all(|record| record.session_id == ordered_records[0].session_id)
+    {
+        ordered_records.sort_by(|left, right| {
+            left.event_sequence
+                .cmp(&right.event_sequence)
+                .then_with(|| left.occurred_at_unix_ms.cmp(&right.occurred_at_unix_ms))
+                .then_with(|| left.event_id.as_uuid().cmp(&right.event_id.as_uuid()))
+        });
+    }
 
     let mut trajectory = if let Some(reconstructed) =
         try_reconstruct_atif_trajectory(session, &ordered_records, embedded_trajectory_id.clone())

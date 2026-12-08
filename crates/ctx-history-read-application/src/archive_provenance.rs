@@ -24,7 +24,11 @@ pub struct ArchiveProvenanceMap(pub BTreeMap<[u8; 32], ArchiveProvenance>);
 
 impl ArchiveProvenanceMap {
     pub fn for_session(&self, session: StableEntityId) -> Option<&ArchiveProvenance> {
-        self.0.get(&session.source_digest())
+        self.for_source(session.source_digest())
+    }
+
+    pub(crate) fn for_source(&self, digest: [u8; 32]) -> Option<&ArchiveProvenance> {
+        self.0.get(&digest)
     }
 
     pub fn decorate(&self, value: &mut Value, session: StableEntityId) {

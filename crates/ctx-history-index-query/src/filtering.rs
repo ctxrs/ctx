@@ -166,35 +166,45 @@ pub(super) fn compile_lexical_filter_adapter(
         "provider_session_id",
         filters.provider_session_id.as_deref(),
         meter,
-    )? || !push_optional_uuid_group(&mut required, fields.session_id, filters.session_id, meter)
-        || !push_optional_uuid_group(
-            &mut required,
-            fields.parent_session_id,
-            filters.parent_session_id,
-            meter,
-        )
-        || !push_optional_uuid_group(
-            &mut required,
-            fields.root_session_id,
-            filters.root_session_id,
-            meter,
-        )
-        || !push_optional_validated_text_group(
-            &mut required,
-            fields.fact_branch,
-            "branch",
-            filters.branch.as_deref(),
-            meter,
-        )?
-        || !push_optional_validated_text_group(
-            &mut required,
-            fields.event_type,
-            "event_type",
-            filters.event_type.as_deref(),
-            meter,
-        )?
-    {
+    )? || !push_optional_uuid_group(
+        &mut required,
+        fields.parent_session_id,
+        filters.parent_session_id,
+        meter,
+    ) || !push_optional_uuid_group(
+        &mut required,
+        fields.root_session_id,
+        filters.root_session_id,
+        meter,
+    ) || !push_optional_validated_text_group(
+        &mut required,
+        fields.fact_branch,
+        "branch",
+        filters.branch.as_deref(),
+        meter,
+    )? || !push_optional_validated_text_group(
+        &mut required,
+        fields.event_type,
+        "event_type",
+        filters.event_type.as_deref(),
+        meter,
+    )? {
         return Ok(None);
+    }
+
+    let mut session_terms = Vec::new();
+    for session in filters.selected_session_ids() {
+        if !push_text_term(
+            &mut session_terms,
+            fields.session_id,
+            &session.to_string(),
+            meter,
+        ) {
+            return Ok(None);
+        }
+    }
+    if !session_terms.is_empty() {
+        push_group(&mut required, session_terms);
     }
 
     if let Some(event_types) = content_scope_event_types(filters.content_scope) {
@@ -505,7 +515,13 @@ pub(super) fn filtered_event_query(
         "provider_session_id",
         filters.provider_session_id.as_deref(),
     )?;
-    add_optional_uuid_filter(&mut clauses, fields.session_id, filters.session_id);
+    let selected_sessions = filters
+        .selected_session_ids()
+        .map(|session| Term::from_field_text(fields.session_id, &session.to_string()))
+        .collect::<Vec<_>>();
+    if !selected_sessions.is_empty() {
+        add_filter_clause(&mut clauses, Box::new(TermSetQuery::new(selected_sessions)));
+    }
     if !filters.excluded_session_ids.is_empty() {
         clauses.push((
             Occur::MustNot,

@@ -69,13 +69,58 @@ impl CoreEventRangeSelection {
             .as_deref()
             .map(parse_history_source)
             .transpose()?;
-        let digest = selection_digest(domain, &filters);
+        let digest = selection_digest(domain, &filters, &[]);
         Ok(Self {
             domain,
             filters,
             history_source_parts,
+            physical_session_ids: Vec::new(),
             digest,
         })
+    }
+
+    /// Bind a session selector to the physical members of this logical
+    /// session. Continuations remain bound to the original selector and pin.
+    pub fn bind_logical_session(&mut self, index: &VerifiedIndex) -> Result<()> {
+        self.bind_logical_session_for_cursor(index, None)
+    }
+
+    /// Bind a logical session while preserving the physical selector used by
+    /// pre-2.7 cursors. New cursors carry the resolved member set in their
+    /// selection digest, so an old cursor can never silently resume a merged
+    /// stream.
+    pub fn bind_logical_session_for_cursor(
+        &mut self,
+        index: &VerifiedIndex,
+        cursor: Option<&CoreEventRangeCursor>,
+    ) -> Result<()> {
+        if !self.physical_session_ids.is_empty() {
+            return Ok(());
+        }
+        if let Some(id) = self.filters.session_id {
+            let members = index.logical_session_members(id)?;
+            if members.as_slice() != [id] {
+                let legacy_digest = self.digest;
+                if cursor.is_some_and(|cursor| cursor.selection_digest() == legacy_digest) {
+                    self.physical_session_ids = vec![id];
+                    return Ok(());
+                }
+                self.physical_session_ids = members;
+                self.digest =
+                    selection_digest(self.domain, &self.filters, &self.physical_session_ids);
+            }
+        }
+        Ok(())
+    }
+
+    fn excludes_session(&self, id: Uuid) -> bool {
+        if self.physical_session_ids.is_empty() {
+            self.filters
+                .session_id
+                .is_some_and(|expected| id != expected)
+        } else {
+            !self.physical_session_ids.contains(&id)
+        }
     }
 
     pub fn domain(&self) -> CoreEventRangeDomain {
@@ -193,9 +238,7 @@ impl CoreEventRangeSelection {
                 .provider_session_id
                 .as_deref()
                 .is_some_and(|expected| event.provider_session_id.as_deref() != Some(expected))
-            || filters
-                .session_id
-                .is_some_and(|expected| event.session_id.as_uuid() != expected)
+            || self.excludes_session(event.session_id.as_uuid())
             || filters.parent_session_id.is_some_and(|expected| {
                 event.parent_session_id.map(|id| id.as_uuid()) != Some(expected)
             })
@@ -311,7 +354,11 @@ fn parse_history_source(value: &str) -> CoreEventRangeResult<(String, String)> {
     Ok((provider.to_owned(), source.to_owned()))
 }
 
-fn selection_digest(domain: CoreEventRangeDomain, filters: &CoreEventRangeFilters) -> [u8; 32] {
+fn selection_digest(
+    domain: CoreEventRangeDomain,
+    filters: &CoreEventRangeFilters,
+    physical_session_ids: &[Uuid],
+) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(SELECTION_DOMAIN);
     match domain {
@@ -357,6 +404,12 @@ fn selection_digest(domain: CoreEventRangeDomain, filters: &CoreEventRangeFilter
         CoreEventRangeDirection::Ascending => 0,
         CoreEventRangeDirection::Descending => 1,
     }]);
+    if !physical_session_ids.is_empty() {
+        digest.update((physical_session_ids.len() as u64).to_be_bytes());
+        for id in physical_session_ids {
+            digest.update(id.as_bytes());
+        }
+    }
     digest.finalize().into()
 }
 

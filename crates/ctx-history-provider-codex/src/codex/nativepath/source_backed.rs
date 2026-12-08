@@ -5,9 +5,9 @@ use std::{
 };
 
 use ctx_history_core::{
-    derive_event_id, derive_native_session_id, CaptureProvider, CertifiedSource, CoreRecord,
-    CoreRecordError, EventIdentityInput, NativeItemKey, ProjectionContractError, SourceAnchorScope,
-    SourceKey, StableEntityId, TypedKey,
+    derive_event_id, CaptureProvider, CertifiedSource, CoreRecord, CoreRecordError,
+    EventIdentityInput, NativeItemKey, ProjectionContractError, SourceAnchorScope, SourceKey,
+    StableEntityId, TypedKey,
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -38,12 +38,9 @@ use crate::{
     CaptureError, CODEX_SESSION_SOURCE_FORMAT,
 };
 
-const CODEX_SOURCE_ANCHOR_NAMESPACE: &str = "codex.session";
 const CODEX_SOURCE_ROOT_LINEAGE_DOMAIN: &[u8] = b"ctx-codex-source-root-lineage-v1\0";
-const CODEX_NATIVE_SESSION_NAMESPACE: &str = "codex.session";
-const CODEX_LOGICAL_SESSION_KIND: &str = "codex-session";
 const CODEX_LOGICAL_EVENT_KIND: &str = "codex-event";
-const CODEX_SOURCE_SCHEMA_VARIANT: &str = "codex-nativepath-jsonl-v0";
+use ctx_history_core::codex_session::CODEX_ROLLOUT_SCHEMA as CODEX_SOURCE_SCHEMA_VARIANT;
 const CODEX_PARSER_REVISION: &str = "codex-nativepath-core-activity-v17-code-mode-output";
 
 type CodexSessionPlanV0 = (CodexCatalogSource, SourceKey, String);

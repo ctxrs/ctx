@@ -8,6 +8,7 @@ mod records;
 pub use contract::*;
 pub use ctx_history_index_format::{IndexError, Result};
 pub use event_range::*;
+pub use execution::ArchiveLogicalSessions;
 use filtering::*;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]

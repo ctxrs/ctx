@@ -735,7 +735,12 @@ impl VerifiedIndex {
     }
 
     pub fn session_by_id(&self, session_id: Uuid) -> Result<Option<SessionRecord>> {
-        self.session_record_by_id(session_id)
+        let logical = self.logical_sessions()?;
+        let mut session = self.session_record_by_id(logical.preferred(session_id))?;
+        if let Some(session) = &mut session {
+            session.session_id = logical.full_id(session.session_id);
+        }
+        Ok(session)
     }
 
     /// Returns at most two UUID-prefix matches, enough to distinguish a unique
@@ -744,7 +749,7 @@ impl VerifiedIndex {
         let session_ids = self.session_ids_by_id_prefix(prefix)?;
         let mut sessions = Vec::with_capacity(session_ids.len());
         for session_id in session_ids {
-            let Some(session) = self.session_record_by_id(session_id)? else {
+            let Some(session) = self.session_by_id(session_id)? else {
                 return Err(IndexError::InvalidStoredDocumentField("session_id"));
             };
             sessions.push(session);
@@ -757,13 +762,19 @@ impl VerifiedIndex {
     /// resolution and preserves UUID-ascending ambiguity order.
     pub fn session_ids_by_id_prefix(&self, prefix: &str) -> Result<Vec<Uuid>> {
         let fields = fields_from_schema(self.searcher.schema())?;
-        let query = RegexQuery::from_pattern(
-            &format!("{}.*", canonical_uuid_prefix(prefix)?),
-            fields.session_id,
-        )?;
-        Ok(self
+        let prefix = canonical_uuid_prefix(prefix)?;
+        let query = RegexQuery::from_pattern(&format!("{prefix}.*"), fields.session_id)?;
+        let logical = self.logical_sessions()?;
+        let mut matches: BTreeSet<_> = self
             .searcher
-            .search(&query, &SessionIdCollector::new(ID_PREFIX_MATCH_LIMIT))?)
+            .search(
+                &query,
+                &SessionIdCollector::logical(ID_PREFIX_MATCH_LIMIT, logical),
+            )?
+            .into_iter()
+            .collect();
+        matches.extend(logical.matching_prefix(&prefix).take(ID_PREFIX_MATCH_LIMIT));
+        Ok(matches.into_iter().take(ID_PREFIX_MATCH_LIMIT).collect())
     }
 
     /// Returns at most two sessions for an exact provider-native session key.
@@ -822,12 +833,13 @@ impl VerifiedIndex {
     }
 
     fn session_records_for_ambiguity_query(&self, query: &dyn Query) -> Result<Vec<SessionRecord>> {
-        let session_ids = self
-            .searcher
-            .search(query, &SessionIdCollector::new(ID_PREFIX_MATCH_LIMIT))?;
+        let session_ids = self.searcher.search(
+            query,
+            &SessionIdCollector::logical(ID_PREFIX_MATCH_LIMIT, self.logical_sessions()?),
+        )?;
         let mut sessions = Vec::with_capacity(session_ids.len());
         for session_id in session_ids {
-            let Some(session) = self.session_record_by_id(session_id)? else {
+            let Some(session) = self.session_by_id(session_id)? else {
                 return Err(IndexError::InvalidStoredDocumentField("session_id"));
             };
             sessions.push(session);
