@@ -7,10 +7,11 @@ use super::*;
 mod segment;
 use segment::{
     aggregate_segment_for_archive_plan, collect_matched_session_counts,
-    validate_archive_plan_fast_fields, DocAnchor, PageSessionState, SPARSE_SESSION_THRESHOLD,
+    collect_workspace_first_seen, validate_archive_plan_fast_fields, DocAnchor, PageSessionState,
+    WorkspaceFirstSeen, SPARSE_SESSION_THRESHOLD,
 };
 
-const MAX_WORKSPACE_VALUES: usize = 8;
+pub(super) const MAX_WORKSPACE_VALUES: usize = 8;
 
 /// Whole-conversation and aggregate scope counts derived from indexed fields.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -232,6 +233,20 @@ impl VerifiedIndex {
                 &mut selected,
                 &mut aggregate_scope,
                 &mut page_states,
+                &mut control,
+            )?;
+        }
+
+        if start < end {
+            collect_workspace_first_seen(
+                &self.searcher,
+                fields,
+                start,
+                end,
+                &uuid_to_sel,
+                &mut page_states,
+                workspace_needle.as_ref(),
+                &mut control,
             )?;
         }
 
@@ -303,13 +318,22 @@ impl VerifiedIndex {
                 .inverted_index(fields.session_authority)
                 .map_err(IndexError::from)?;
             let mut terms = inverted.terms().stream().map_err(IndexError::from)?;
+            let mut steps = 0_u64;
             while terms.advance() {
+                if steps & 0xfff == 0 {
+                    control()?;
+                }
+                steps = steps.wrapping_add(1);
                 let mut postings = inverted
                     .read_postings_from_terminfo(terms.value(), IndexRecordOption::Basic)
                     .map_err(IndexError::from)?;
                 let mut has_live = false;
                 let mut doc = postings.doc();
                 while doc != TERMINATED {
+                    if steps & 0xfff == 0 {
+                        control()?;
+                    }
+                    steps = steps.wrapping_add(1);
                     if !segment.is_deleted(doc) {
                         has_live = true;
                         break;
@@ -343,16 +367,13 @@ impl VerifiedIndex {
         fields: Fields,
         first_address: DocAddress,
         first_core_record: &CoreRecord,
-        first_seen: HashMap<String, (bool, DocAnchor)>,
+        first_seen: WorkspaceFirstSeen,
     ) -> Result<(Vec<(String, bool)>, bool)> {
-        let total_distinct = first_seen.len();
+        let total_distinct = first_seen.total_distinct;
         if total_distinct == 0 {
             return Ok((Vec::new(), false));
         }
-        let mut ordered: Vec<(String, bool, DocAnchor)> = first_seen
-            .into_iter()
-            .map(|(value, (matches, anchor))| (value, matches, anchor))
-            .collect();
+        let mut ordered = first_seen.entries;
         ordered.sort_by(|left, right| {
             (
                 left.2.event_sequence,
@@ -369,6 +390,46 @@ impl VerifiedIndex {
         });
 
         let mut values = Vec::with_capacity(total_distinct.min(MAX_WORKSPACE_VALUES));
+        let append_group = |group_addr: DocAddress,
+                            group: &[(String, bool, DocAnchor)],
+                            values: &mut Vec<(String, bool)>|
+         -> Result<()> {
+            if group.is_empty() || values.len() == MAX_WORKSPACE_VALUES {
+                return Ok(());
+            }
+            if group.len() == 1 {
+                values.push((group[0].0.clone(), group[0].1));
+                return Ok(());
+            }
+            let mut remaining: HashSet<&str> =
+                group.iter().map(|(value, _, _)| value.as_str()).collect();
+            let owned_record;
+            let core_record = if group_addr == first_address {
+                first_core_record
+            } else {
+                owned_record = stored_core_event_record(&self.searcher, group_addr, fields)?;
+                &owned_record.core_record
+            };
+            for (value, matches) in selection.workspace_metadata(core_record) {
+                if remaining.remove(value) {
+                    values.push((value.to_owned(), matches));
+                    if values.len() == MAX_WORKSPACE_VALUES {
+                        break;
+                    }
+                }
+            }
+            if !remaining.is_empty() && values.len() < MAX_WORKSPACE_VALUES {
+                for (value, matches, _) in group {
+                    if remaining.remove(value.as_str()) {
+                        values.push((value.clone(), *matches));
+                        if values.len() == MAX_WORKSPACE_VALUES {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
         let mut idx = 0;
         while idx < ordered.len() && values.len() < MAX_WORKSPACE_VALUES {
             let group_addr = ordered[idx].2.address;
@@ -376,40 +437,30 @@ impl VerifiedIndex {
             while end < ordered.len() && ordered[end].2.address == group_addr {
                 end += 1;
             }
-            if end - idx == 1 {
-                values.push((ordered[idx].0.clone(), ordered[idx].1));
-            } else {
-                let mut remaining: HashSet<&str> = ordered[idx..end]
-                    .iter()
-                    .map(|(value, _, _)| value.as_str())
-                    .collect();
+            append_group(group_addr, &ordered[idx..end], &mut values)?;
+            idx = end;
+        }
+        if let Some(tie_anchor) = first_seen.tie_anchor {
+            if values.len() < MAX_WORKSPACE_VALUES {
                 let owned_record;
-                let core_record = if group_addr == first_address {
+                let core_record = if tie_anchor.address == first_address {
                     first_core_record
                 } else {
-                    owned_record = stored_core_event_record(&self.searcher, group_addr, fields)?;
+                    owned_record =
+                        stored_core_event_record(&self.searcher, tie_anchor.address, fields)?;
                     &owned_record.core_record
                 };
+                let mut existing: HashSet<&str> =
+                    ordered.iter().map(|entry| entry.0.as_str()).collect();
                 for (value, matches) in selection.workspace_metadata(core_record) {
-                    if remaining.remove(value) {
+                    if existing.insert(value) {
                         values.push((value.to_owned(), matches));
                         if values.len() == MAX_WORKSPACE_VALUES {
                             break;
                         }
                     }
                 }
-                if !remaining.is_empty() && values.len() < MAX_WORKSPACE_VALUES {
-                    for (value, matches, _) in &ordered[idx..end] {
-                        if remaining.remove(value.as_str()) {
-                            values.push((value.clone(), *matches));
-                            if values.len() == MAX_WORKSPACE_VALUES {
-                                break;
-                            }
-                        }
-                    }
-                }
             }
-            idx = end;
         }
         Ok((values, total_distinct > MAX_WORKSPACE_VALUES))
     }

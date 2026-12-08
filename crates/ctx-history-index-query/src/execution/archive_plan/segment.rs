@@ -1,9 +1,6 @@
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
-use super::{ArchiveSelectedSession, ArchiveSelectionScopeCounts};
+use super::{ArchiveSelectedSession, ArchiveSelectionScopeCounts, MAX_WORKSPACE_VALUES};
 use crate::*;
 
 pub(super) const SPARSE_SESSION_THRESHOLD: usize = 256;
@@ -31,136 +28,19 @@ impl DocAnchor {
 }
 
 #[derive(Default)]
+pub(super) struct WorkspaceFirstSeen {
+    pub(super) entries: Vec<(String, bool, DocAnchor)>,
+    pub(super) total_distinct: usize,
+    pub(super) tie_anchor: Option<DocAnchor>,
+}
+
+#[derive(Default)]
 pub(super) struct PageSessionState {
     pub(super) first_event: Option<DocAnchor>,
     pub(super) first_occurred_at_unix_ms: Option<i64>,
     pub(super) last_occurred_at_unix_ms: Option<i64>,
     pub(super) scope: ArchiveSelectionScopeCounts,
-    pub(super) workspace_first_seen: HashMap<String, (bool, DocAnchor)>,
-}
-
-type SegmentBitsets = Arc<Vec<Option<Arc<Vec<u64>>>>>;
-
-struct MatchedSessionCountsCollector {
-    admitted: Arc<HashSet<Uuid>>,
-    workspace_bitsets: Option<SegmentBitsets>,
-    file_bitsets: Option<SegmentBitsets>,
-}
-
-struct MatchedSessionCountsSegmentCollector {
-    admitted: Arc<HashSet<Uuid>>,
-    workspace_bits: Option<Arc<Vec<u64>>>,
-    file_bits: Option<Arc<Vec<u64>>>,
-    skip_segment: bool,
-    high: tantivy::columnar::Column<u64>,
-    low: tantivy::columnar::Column<u64>,
-    counts: HashMap<Uuid, u64>,
-    invalid: bool,
-}
-
-struct MatchedSessionCountsFruit {
-    counts: HashMap<Uuid, u64>,
-    invalid: bool,
-}
-
-impl Collector for MatchedSessionCountsCollector {
-    type Fruit = Result<HashMap<Uuid, u64>>;
-    type Child = MatchedSessionCountsSegmentCollector;
-
-    fn for_segment(
-        &self,
-        segment_local_id: SegmentOrdinal,
-        segment: &SegmentReader,
-    ) -> tantivy::Result<Self::Child> {
-        let idx = segment_local_id as usize;
-        let (workspace_bits, ws_empty) = match self.workspace_bitsets.as_ref() {
-            Some(bitsets) => match bitsets.get(idx).and_then(Option::as_ref) {
-                Some(bits) => (Some(Arc::clone(bits)), false),
-                None => (None, true),
-            },
-            None => (None, false),
-        };
-        let (file_bits, file_empty) = match self.file_bitsets.as_ref() {
-            Some(bitsets) => match bitsets.get(idx).and_then(Option::as_ref) {
-                Some(bits) => (Some(Arc::clone(bits)), false),
-                None => (None, true),
-            },
-            None => (None, false),
-        };
-        let fast = segment.fast_fields();
-        Ok(MatchedSessionCountsSegmentCollector {
-            admitted: Arc::clone(&self.admitted),
-            workspace_bits,
-            file_bits,
-            skip_segment: ws_empty || file_empty,
-            high: fast.u64(SESSION_ID_HIGH_FIELD)?,
-            low: fast.u64(SESSION_ID_LOW_FIELD)?,
-            counts: HashMap::new(),
-            invalid: false,
-        })
-    }
-
-    fn requires_scoring(&self) -> bool {
-        false
-    }
-
-    fn merge_fruits(
-        &self,
-        segment_fruits: Vec<MatchedSessionCountsFruit>,
-    ) -> tantivy::Result<Self::Fruit> {
-        let mut merged: HashMap<Uuid, u64> = HashMap::new();
-        for fruit in segment_fruits {
-            if fruit.invalid {
-                return Ok(Err(IndexError::InvalidStoredDocumentField(
-                    SESSION_ID_HIGH_FIELD,
-                )));
-            }
-            for (session_id, count) in fruit.counts {
-                let entry = merged.entry(session_id).or_insert(0);
-                match entry.checked_add(count) {
-                    Some(next) => *entry = next,
-                    None => return Ok(Err(IndexError::CountOverflow)),
-                }
-            }
-        }
-        Ok(Ok(merged))
-    }
-}
-
-impl SegmentCollector for MatchedSessionCountsSegmentCollector {
-    type Fruit = MatchedSessionCountsFruit;
-
-    fn collect(&mut self, doc: DocId, _score: Score) {
-        if self.skip_segment || self.invalid {
-            return;
-        }
-        if let Some(bits) = self.workspace_bits.as_deref() {
-            if !doc_bit_is_set(bits, doc) {
-                return;
-            }
-        }
-        if let Some(bits) = self.file_bits.as_deref() {
-            if !doc_bit_is_set(bits, doc) {
-                return;
-            }
-        }
-        let (Some(high), Some(low)) = (self.high.first(doc), self.low.first(doc)) else {
-            self.invalid = true;
-            return;
-        };
-        let session_id = Uuid::from_u128((u128::from(high) << 64) | u128::from(low));
-        if self.admitted.contains(&session_id) {
-            let entry = self.counts.entry(session_id).or_insert(0);
-            *entry = entry.saturating_add(1);
-        }
-    }
-
-    fn harvest(self) -> Self::Fruit {
-        MatchedSessionCountsFruit {
-            counts: self.counts,
-            invalid: self.invalid,
-        }
-    }
+    pub(super) workspace_first_seen: WorkspaceFirstSeen,
 }
 
 pub(super) fn validate_archive_plan_fast_fields(searcher: &tantivy::Searcher) -> Result<()> {
@@ -226,14 +106,54 @@ where
     } else {
         base_query
     };
-    let collector = MatchedSessionCountsCollector {
-        admitted: Arc::new(admitted.keys().copied().collect()),
-        workspace_bitsets,
-        file_bitsets,
-    };
-    let counts = searcher
-        .search(query.as_ref(), &collector)
-        .map_err(IndexError::from)??;
+    let weight = query
+        .weight(tantivy::query::EnableScoring::disabled_from_searcher(
+            searcher,
+        ))
+        .map_err(IndexError::from)?;
+    let mut counts: HashMap<Uuid, u64> = HashMap::new();
+    let mut steps = 0_u64;
+    for (segment_ord, segment) in searcher.segment_readers().iter().enumerate() {
+        control()?;
+        let mut scorer = weight.scorer(segment, 1.0).map_err(IndexError::from)?;
+        let alive = segment.alive_bitset();
+        let fast = segment.fast_fields();
+        let session_high = fast.u64(SESSION_ID_HIGH_FIELD).map_err(IndexError::from)?;
+        let session_low = fast.u64(SESSION_ID_LOW_FIELD).map_err(IndexError::from)?;
+        let mut doc = scorer.doc();
+        while doc != TERMINATED {
+            if steps & 0xfff == 0 {
+                control()?;
+            }
+            steps = steps.wrapping_add(1);
+            let workspace_match = workspace_bitsets.as_ref().is_none_or(|bitsets| {
+                bitsets
+                    .get(segment_ord)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|bits| doc_bit_is_set(bits, doc))
+            });
+            let file_match = file_bitsets.as_ref().is_none_or(|bitsets| {
+                bitsets
+                    .get(segment_ord)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|bits| doc_bit_is_set(bits, doc))
+            });
+            if alive.is_none_or(|bits| bits.is_alive(doc)) && workspace_match && file_match {
+                let (Some(high), Some(low)) = (session_high.first(doc), session_low.first(doc))
+                else {
+                    return Err(
+                        IndexError::InvalidStoredDocumentField(SESSION_ID_HIGH_FIELD).into(),
+                    );
+                };
+                let session_id = Uuid::from_u128((u128::from(high) << 64) | u128::from(low));
+                if admitted.contains_key(&session_id) {
+                    let entry = counts.entry(session_id).or_insert(0);
+                    *entry = (*entry).saturating_add(1);
+                }
+            }
+            doc = scorer.advance();
+        }
+    }
     Ok(counts)
 }
 
@@ -255,10 +175,15 @@ where
             .div_ceil(u64::BITS as usize);
         let mut bits = vec![0_u64; word_count];
         let mut any = false;
+        let mut steps = 0_u64;
         for &field in target_fields {
             let inverted = segment.inverted_index(field).map_err(IndexError::from)?;
             let mut terms = inverted.terms().stream().map_err(IndexError::from)?;
             while terms.advance() {
+                if steps & 0xfff == 0 {
+                    control()?;
+                }
+                steps = steps.wrapping_add(1);
                 let key = terms.key();
                 std::str::from_utf8(key)
                     .map_err(|_| IndexError::InvalidStoredDocumentField("literal_fact"))?;
@@ -270,6 +195,10 @@ where
                     .map_err(IndexError::from)?;
                 let mut doc = postings.doc();
                 while doc != TERMINATED {
+                    if steps & 0xfff == 0 {
+                        control()?;
+                    }
+                    steps = steps.wrapping_add(1);
                     if !segment.is_deleted(doc) {
                         let idx = doc as usize;
                         bits[idx / 64] |= 1_u64 << (idx % 64);
@@ -285,7 +214,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn aggregate_segment_for_archive_plan(
+pub(super) fn aggregate_segment_for_archive_plan<C, E>(
     segment_ord: SegmentOrdinal,
     segment: &SegmentReader,
     fields: Fields,
@@ -300,29 +229,46 @@ pub(super) fn aggregate_segment_for_archive_plan(
     selected: &mut [ArchiveSelectedSession],
     aggregate_scope: &mut ArchiveSelectionScopeCounts,
     page_states: &mut [PageSessionState],
-) -> Result<()> {
+    control: &mut C,
+) -> std::result::Result<(), E>
+where
+    C: FnMut() -> std::result::Result<(), E>,
+    E: From<IndexError>,
+{
     let fast = segment.fast_fields();
-    let session_high = fast.u64(SESSION_ID_HIGH_FIELD)?;
-    let session_low = fast.u64(SESSION_ID_LOW_FIELD)?;
-    let event_high = fast.u64(EVENT_ID_HIGH_FIELD)?;
-    let event_low = fast.u64(EVENT_ID_LOW_FIELD)?;
-    let event_sequence = fast.u64(EVENT_SEQUENCE_FIELD)?;
-    let occurred_at = fast.i64(OCCURRED_AT_UNIX_MS_FIELD)?;
-    let encoded_bytes = fast.u64(CORE_RECORD_ENCODED_BYTES_FIELD)?;
+    let session_high = fast.u64(SESSION_ID_HIGH_FIELD).map_err(IndexError::from)?;
+    let session_low = fast.u64(SESSION_ID_LOW_FIELD).map_err(IndexError::from)?;
+    let event_high = fast.u64(EVENT_ID_HIGH_FIELD).map_err(IndexError::from)?;
+    let event_low = fast.u64(EVENT_ID_LOW_FIELD).map_err(IndexError::from)?;
+    let event_sequence = fast.u64(EVENT_SEQUENCE_FIELD).map_err(IndexError::from)?;
+    let occurred_at = fast
+        .i64(OCCURRED_AT_UNIX_MS_FIELD)
+        .map_err(IndexError::from)?;
+    let encoded_bytes = fast
+        .u64(CORE_RECORD_ENCODED_BYTES_FIELD)
+        .map_err(IndexError::from)?;
 
     if use_sparse_session_postings {
-        let session_inverted = segment.inverted_index(fields.session_id)?;
+        let session_inverted = segment
+            .inverted_index(fields.session_id)
+            .map_err(IndexError::from)?;
         let mut selected_docs: Vec<(DocId, usize)> = Vec::new();
+        let mut selected_steps = 0_u64;
         for (sel_idx, entry) in selected.iter().enumerate() {
             let term =
                 Term::from_field_text(fields.session_id, &entry.session_id.as_uuid().to_string());
-            let Some(mut postings) =
-                session_inverted.read_postings(&term, IndexRecordOption::Basic)?
+            let Some(mut postings) = session_inverted
+                .read_postings(&term, IndexRecordOption::Basic)
+                .map_err(IndexError::from)?
             else {
                 continue;
             };
             let mut doc = postings.doc();
             while doc != TERMINATED {
+                if selected_steps & 0xfff == 0 {
+                    control()?;
+                }
+                selected_steps = selected_steps.wrapping_add(1);
                 if !segment.is_deleted(doc) {
                     selected_docs.push((doc, sel_idx));
                 }
@@ -358,21 +304,29 @@ pub(super) fn aggregate_segment_for_archive_plan(
         }
 
         let max_target_doc = selected_docs.last().map(|&(doc, _)| doc).unwrap_or(0);
+        let mut workspace_steps = 0_u64;
         for field in workspace_fact_fields(fields) {
-            let inverted = segment.inverted_index(field)?;
-            let mut terms = inverted.terms().stream()?;
+            let inverted = segment.inverted_index(field).map_err(IndexError::from)?;
+            let mut terms = inverted.terms().stream().map_err(IndexError::from)?;
             while terms.advance() {
+                if workspace_steps & 0xfff == 0 {
+                    control()?;
+                }
+                workspace_steps = workspace_steps.wrapping_add(1);
                 let key = terms.key();
-                let value_str = std::str::from_utf8(key)
-                    .map_err(|_| IndexError::InvalidStoredDocumentField("literal_fact"))?;
                 let matches = workspace_needle
                     .as_ref()
                     .is_none_or(|needle| needle.matches(key));
                 let bit = WS_KNOWN | if matches { WS_MATCHED } else { WS_OTHER };
                 let mut postings = inverted
-                    .read_postings_from_terminfo(terms.value(), IndexRecordOption::Basic)?;
+                    .read_postings_from_terminfo(terms.value(), IndexRecordOption::Basic)
+                    .map_err(IndexError::from)?;
                 let mut doc = postings.doc();
-                for (pos, &(target_doc, sel_idx)) in selected_docs.iter().enumerate() {
+                for (pos, &(target_doc, _)) in selected_docs.iter().enumerate() {
+                    if workspace_steps & 0xfff == 0 {
+                        control()?;
+                    }
+                    workspace_steps = workspace_steps.wrapping_add(1);
                     if doc == TERMINATED || doc > max_target_doc {
                         break;
                     }
@@ -381,21 +335,6 @@ pub(super) fn aggregate_segment_for_archive_plan(
                     }
                     if doc == target_doc {
                         doc_ws_flags[pos] |= bit;
-                        if sel_idx >= start && sel_idx < end {
-                            record_page_workspace_hit(
-                                &mut page_states[sel_idx - start],
-                                value_str,
-                                matches,
-                                read_doc_anchor(
-                                    segment_ord,
-                                    doc,
-                                    &event_sequence,
-                                    &occurred_at,
-                                    &event_high,
-                                    &event_low,
-                                )?,
-                            );
-                        }
                     }
                 }
             }
@@ -417,13 +356,14 @@ pub(super) fn aggregate_segment_for_archive_plan(
         let mut any_selected = false;
 
         for doc in 0..segment.max_doc() {
+            if doc & 0xfff == 0 {
+                control()?;
+            }
             if segment.is_deleted(doc) {
                 continue;
             }
             let (Some(high), Some(low)) = (session_high.first(doc), session_low.first(doc)) else {
-                return Err(IndexError::InvalidStoredDocumentField(
-                    SESSION_ID_HIGH_FIELD,
-                ));
+                return Err(IndexError::InvalidStoredDocumentField(SESSION_ID_HIGH_FIELD).into());
             };
             let session_uuid = Uuid::from_u128((u128::from(high) << 64) | u128::from(low));
             let Some(&sel_idx) = uuid_to_sel.get(&session_uuid) else {
@@ -457,40 +397,32 @@ pub(super) fn aggregate_segment_for_archive_plan(
         }
 
         let mut doc_ws_flags = vec![0_u8; max_doc];
+        let mut workspace_steps = 0_u64;
         for field in workspace_fact_fields(fields) {
-            let inverted = segment.inverted_index(field)?;
-            let mut terms = inverted.terms().stream()?;
+            let inverted = segment.inverted_index(field).map_err(IndexError::from)?;
+            let mut terms = inverted.terms().stream().map_err(IndexError::from)?;
             while terms.advance() {
+                if workspace_steps & 0xfff == 0 {
+                    control()?;
+                }
+                workspace_steps = workspace_steps.wrapping_add(1);
                 let key = terms.key();
-                let value_str = std::str::from_utf8(key)
-                    .map_err(|_| IndexError::InvalidStoredDocumentField("literal_fact"))?;
                 let matches = workspace_needle
                     .as_ref()
                     .is_none_or(|needle| needle.matches(key));
                 let bit = WS_KNOWN | if matches { WS_MATCHED } else { WS_OTHER };
                 let mut postings = inverted
-                    .read_postings_from_terminfo(terms.value(), IndexRecordOption::Basic)?;
+                    .read_postings_from_terminfo(terms.value(), IndexRecordOption::Basic)
+                    .map_err(IndexError::from)?;
                 let mut doc = postings.doc();
                 while doc != TERMINATED {
+                    if workspace_steps & 0xfff == 0 {
+                        control()?;
+                    }
+                    workspace_steps = workspace_steps.wrapping_add(1);
                     let sel_raw = doc_to_sel[doc as usize];
                     if sel_raw != u32::MAX {
                         doc_ws_flags[doc as usize] |= bit;
-                        let sel_idx = sel_raw as usize;
-                        if sel_idx >= start && sel_idx < end {
-                            record_page_workspace_hit(
-                                &mut page_states[sel_idx - start],
-                                value_str,
-                                matches,
-                                read_doc_anchor(
-                                    segment_ord,
-                                    doc,
-                                    &event_sequence,
-                                    &occurred_at,
-                                    &event_high,
-                                    &event_low,
-                                )?,
-                            );
-                        }
                     }
                     doc = postings.advance();
                 }
@@ -498,6 +430,9 @@ pub(super) fn aggregate_segment_for_archive_plan(
         }
 
         for (doc_idx, &sel_raw) in doc_to_sel.iter().enumerate() {
+            if doc_idx & 0xfff == 0 {
+                control()?;
+            }
             if sel_raw != u32::MAX {
                 apply_workspace_flags(
                     doc_ws_flags[doc_idx],
@@ -520,6 +455,189 @@ fn workspace_fact_fields(fields: Fields) -> [Field; 4] {
         fields.fact_tool_workdir,
         fields.fact_project,
     ]
+}
+
+struct WorkspaceTermMerger<'a> {
+    mergers: Vec<TermMerger<'a>>,
+    active: Vec<bool>,
+    current_fields: Vec<usize>,
+    current_key: Vec<u8>,
+    initialized: bool,
+}
+
+impl<'a> WorkspaceTermMerger<'a> {
+    fn new(mergers: Vec<TermMerger<'a>>) -> Self {
+        let active = vec![false; mergers.len()];
+        Self {
+            mergers,
+            active,
+            current_fields: Vec::new(),
+            current_key: Vec::new(),
+            initialized: false,
+        }
+    }
+
+    fn advance(&mut self) -> bool {
+        for field in self.current_fields.drain(..) {
+            self.active[field] = self.mergers[field].advance();
+        }
+        if !self.initialized {
+            for field in 0..self.mergers.len() {
+                self.active[field] = self.mergers[field].advance();
+            }
+            self.initialized = true;
+        }
+        let Some(key) = self
+            .active
+            .iter()
+            .enumerate()
+            .filter(|(_, active)| **active)
+            .map(|(field, _)| (field, self.mergers[field].key()))
+            .map(|(_, key)| key)
+            .min()
+        else {
+            return false;
+        };
+        self.current_key.clear();
+        self.current_key.extend_from_slice(key);
+        self.current_fields = self
+            .active
+            .iter()
+            .enumerate()
+            .filter_map(|(field, active)| {
+                (*active && self.mergers[field].key() == self.current_key.as_slice())
+                    .then_some(field)
+            })
+            .collect();
+        true
+    }
+
+    fn key(&self) -> &[u8] {
+        &self.current_key
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_workspace_first_seen<C, E>(
+    searcher: &tantivy::Searcher,
+    fields: Fields,
+    start: usize,
+    end: usize,
+    uuid_to_sel: &HashMap<Uuid, usize>,
+    page_states: &mut [PageSessionState],
+    workspace_needle: Option<&AsciiFoldSubstring>,
+    control: &mut C,
+) -> std::result::Result<(), E>
+where
+    C: FnMut() -> std::result::Result<(), E>,
+    E: From<IndexError>,
+{
+    let segments = searcher.segment_readers();
+    let workspace_fields = workspace_fact_fields(fields);
+    let inverted_indexes: Vec<Vec<_>> = workspace_fields
+        .iter()
+        .map(|&field| {
+            segments
+                .iter()
+                .map(|segment| segment.inverted_index(field).map_err(IndexError::from))
+                .collect::<std::result::Result<Vec<_>, _>>()
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    let mergers = inverted_indexes
+        .iter()
+        .map(|field_indexes| {
+            let streams = field_indexes
+                .iter()
+                .map(|inverted| inverted.terms().stream().map_err(IndexError::from))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(TermMerger::new(streams))
+        })
+        .collect::<std::result::Result<Vec<_>, E>>()?;
+    let mut terms = WorkspaceTermMerger::new(mergers);
+    let mut steps = 0_u64;
+    while terms.advance() {
+        if steps & 0xfff == 0 {
+            control()?;
+        }
+        steps = steps.wrapping_add(1);
+        let key = terms.key();
+        let value = std::str::from_utf8(key)
+            .map_err(|_| IndexError::InvalidStoredDocumentField("literal_fact"))?
+            .to_owned();
+        let matches = workspace_needle.is_none_or(|needle| needle.matches(key));
+        let mut earliest_by_session: HashMap<usize, DocAnchor> = HashMap::new();
+        for &field_idx in &terms.current_fields {
+            for (segment_idx, term_info) in
+                terms.mergers[field_idx].current_segment_ords_and_term_infos()
+            {
+                let segment = segments
+                    .get(segment_idx)
+                    .ok_or(IndexError::InvalidStoredDocumentField("literal_fact"))?;
+                let inverted = inverted_indexes
+                    .get(field_idx)
+                    .and_then(|indexes| indexes.get(segment_idx))
+                    .ok_or(IndexError::InvalidStoredDocumentField("literal_fact"))?;
+                let mut postings = inverted
+                    .read_postings_from_terminfo(&term_info, IndexRecordOption::Basic)
+                    .map_err(IndexError::from)?;
+                let segment_ord =
+                    SegmentOrdinal::try_from(segment_idx).map_err(|_| IndexError::CountOverflow)?;
+                let fast = segment.fast_fields();
+                let event_sequence = fast.u64(EVENT_SEQUENCE_FIELD).map_err(IndexError::from)?;
+                let occurred_at = fast
+                    .i64(OCCURRED_AT_UNIX_MS_FIELD)
+                    .map_err(IndexError::from)?;
+                let event_high = fast.u64(EVENT_ID_HIGH_FIELD).map_err(IndexError::from)?;
+                let event_low = fast.u64(EVENT_ID_LOW_FIELD).map_err(IndexError::from)?;
+                let session_high = fast.u64(SESSION_ID_HIGH_FIELD).map_err(IndexError::from)?;
+                let session_low = fast.u64(SESSION_ID_LOW_FIELD).map_err(IndexError::from)?;
+                let mut doc = postings.doc();
+                while doc != TERMINATED {
+                    if steps & 0xfff == 0 {
+                        control()?;
+                    }
+                    steps = steps.wrapping_add(1);
+                    if !segment.is_deleted(doc) {
+                        let (Some(high), Some(low)) =
+                            (session_high.first(doc), session_low.first(doc))
+                        else {
+                            return Err(IndexError::InvalidStoredDocumentField(
+                                SESSION_ID_HIGH_FIELD,
+                            )
+                            .into());
+                        };
+                        let session_uuid =
+                            Uuid::from_u128((u128::from(high) << 64) | u128::from(low));
+                        if let Some(&sel_idx) = uuid_to_sel.get(&session_uuid) {
+                            if sel_idx >= start && sel_idx < end {
+                                let anchor = read_doc_anchor(
+                                    segment_ord,
+                                    doc,
+                                    &event_sequence,
+                                    &occurred_at,
+                                    &event_high,
+                                    &event_low,
+                                )?;
+                                earliest_by_session
+                                    .entry(sel_idx - start)
+                                    .and_modify(|existing| {
+                                        if anchor.is_earlier_than(*existing) {
+                                            *existing = anchor;
+                                        }
+                                    })
+                                    .or_insert(anchor);
+                            }
+                        }
+                    }
+                    doc = postings.advance();
+                }
+            }
+        }
+        for (page_idx, anchor) in earliest_by_session {
+            record_page_workspace_hit(&mut page_states[page_idx], &value, matches, anchor);
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -641,14 +759,77 @@ fn record_page_workspace_hit(
     matches: bool,
     anchor: DocAnchor,
 ) {
-    if let Some((_, existing_anchor)) = state.workspace_first_seen.get_mut(value) {
+    let workspace = &mut state.workspace_first_seen;
+    if let Some((_, existing_matches, existing_anchor)) = workspace
+        .entries
+        .iter_mut()
+        .find(|(existing, _, _)| existing == value)
+    {
         if anchor.is_earlier_than(*existing_anchor) {
             *existing_anchor = anchor;
+            *existing_matches = matches;
         }
-    } else {
-        state
-            .workspace_first_seen
-            .insert(value.to_owned(), (matches, anchor));
+        return;
+    }
+    workspace.total_distinct = workspace.total_distinct.saturating_add(1);
+    if let Some(tie_anchor) = workspace.tie_anchor {
+        if anchor.is_earlier_than(tie_anchor) {
+            workspace.entries.push((value.to_owned(), matches, anchor));
+            workspace.entries.sort_by_key(|(_, _, existing)| {
+                (
+                    existing.event_sequence,
+                    existing.occurred_at_unix_ms,
+                    existing.event_id,
+                )
+            });
+            if workspace.entries.len() == MAX_WORKSPACE_VALUES {
+                workspace.tie_anchor = None;
+            }
+        }
+        return;
+    }
+    if workspace.entries.len() < MAX_WORKSPACE_VALUES {
+        workspace.entries.push((value.to_owned(), matches, anchor));
+        return;
+    }
+    workspace.entries.sort_by_key(|(_, _, existing)| {
+        (
+            existing.event_sequence,
+            existing.occurred_at_unix_ms,
+            existing.event_id,
+        )
+    });
+    let worst = workspace.entries.last().map(|(_, _, existing)| *existing);
+    if let Some(worst) = worst {
+        if anchor.is_earlier_than(worst) {
+            workspace.entries.push((value.to_owned(), matches, anchor));
+            workspace.entries.sort_by_key(|(_, _, existing)| {
+                (
+                    existing.event_sequence,
+                    existing.occurred_at_unix_ms,
+                    existing.event_id,
+                )
+            });
+            let cutoff = workspace.entries[MAX_WORKSPACE_VALUES].2;
+            let tied_cutoff = workspace
+                .entries
+                .iter()
+                .filter(|(_, _, existing)| *existing == cutoff)
+                .count()
+                > 1;
+            workspace.entries.truncate(MAX_WORKSPACE_VALUES);
+            if tied_cutoff {
+                workspace
+                    .entries
+                    .retain(|(_, _, existing)| *existing != cutoff);
+                workspace.tie_anchor = Some(cutoff);
+            }
+        } else if anchor == worst {
+            workspace
+                .entries
+                .retain(|(_, _, existing)| *existing != worst);
+            workspace.tie_anchor = Some(worst);
+        }
     }
 }
 

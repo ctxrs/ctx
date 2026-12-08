@@ -175,6 +175,36 @@ fn empty_intersection_and_interrupted_selection_never_publish_all_history() {
 }
 
 #[test]
+fn interrupted_selection_checks_control_inside_a_single_segment_scan() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("root");
+    let records: Vec<_> = (0..20_000)
+        .map(|sequence| {
+            event(
+                "large-cancel",
+                sequence,
+                Some(150),
+                Some("/workspace/alpha"),
+            )
+        })
+        .collect();
+    publish(&root.join("search/lexical"), &records, 1);
+
+    let query = CoreEventRangeSelection::all(Default::default()).unwrap();
+    let mut calls = 0;
+    let result = plan_export_with_control(&root, identity(), &Selection::default(), &query, || {
+        calls += 1;
+        if calls >= 8 {
+            Err(invalid("interrupted"))
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(result, Err(ArchiveError::Invalid(message)) if message == "interrupted"));
+    assert!(calls >= 8);
+}
+
+#[test]
 fn selection_exceeds_query_default_and_preview_limit_without_limiting_export() {
     let temp = tempdir().unwrap();
     let root = temp.path().join("root");
@@ -514,5 +544,77 @@ fn filtered_and_explicit_session_previews_preserve_workspace_order_truncation_an
     assert_eq!(
         sparse.preview().conversations[0].member_bytes,
         conv.member_bytes
+    );
+}
+
+#[test]
+fn workspace_preview_counts_distinct_values_once_and_keeps_a_bounded_top_eight() {
+    use ctx_history_index::test_support::{core_record_decodes, reset_core_record_decodes};
+
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("root");
+    let mut records = Vec::new();
+    for sequence in 1..=8_u64 {
+        records.push(event(
+            "exact-eight",
+            sequence,
+            Some(100 + sequence as i64),
+            Some(&format!("/workspace/small-{sequence:02}")),
+        ));
+    }
+    let mut first_large = event("many-workspaces", 1, Some(100), Some("/workspace/large-00"));
+    for index in 1..10 {
+        first_large
+            .content
+            .activity
+            .as_mut()
+            .unwrap()
+            .facts
+            .push(ProviderDeclaredFact {
+                kind: LiteralFactKind::Project,
+                value: format!("/workspace/large-{index:02}"),
+            });
+    }
+    records.push(first_large);
+    for sequence in 2..=50_u64 {
+        records.push(event(
+            "many-workspaces",
+            sequence,
+            Some(100 + sequence as i64),
+            Some(&format!("/workspace/later-{sequence:02}")),
+        ));
+    }
+    publish(&root.join("search/lexical"), &records, 1);
+
+    let query = CoreEventRangeSelection::all(Default::default()).unwrap();
+    reset_core_record_decodes();
+    let preview = plan_export(&root, identity(), &Selection::default(), &query).unwrap();
+    assert!(core_record_decodes() <= 4);
+    let exact_eight = preview
+        .preview()
+        .conversations
+        .iter()
+        .find(|conversation| conversation.provider_session_id.as_deref() == Some("exact-eight"))
+        .unwrap();
+    assert!(!exact_eight.workspace_values_truncated);
+    assert_eq!(exact_eight.workspace_values.len(), 8);
+    let many = preview
+        .preview()
+        .conversations
+        .iter()
+        .find(|conversation| conversation.provider_session_id.as_deref() == Some("many-workspaces"))
+        .unwrap();
+    assert!(many.workspace_values_truncated);
+    assert_eq!(
+        many.workspace_values
+            .iter()
+            .map(|value| value.value.as_str())
+            .collect::<Vec<_>>(),
+        (0..8)
+            .map(|index| format!("/workspace/large-{index:02}"))
+            .collect::<Vec<_>>()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
     );
 }
