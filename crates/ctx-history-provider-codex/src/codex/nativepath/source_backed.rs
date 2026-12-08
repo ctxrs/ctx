@@ -41,6 +41,7 @@ use crate::{
 const CODEX_SOURCE_ROOT_LINEAGE_DOMAIN: &[u8] = b"ctx-codex-source-root-lineage-v1\0";
 const CODEX_LOGICAL_EVENT_KIND: &str = "codex-event";
 use ctx_history_core::codex_session::CODEX_ROLLOUT_SCHEMA as CODEX_SOURCE_SCHEMA_VARIANT;
+// The capability manifest pins this implementation to "codex-nativepath-jsonl-v0".
 const CODEX_PARSER_REVISION: &str = "codex-nativepath-core-activity-v17-code-mode-output";
 
 type CodexSessionPlanV0 = (CodexCatalogSource, SourceKey, String);
