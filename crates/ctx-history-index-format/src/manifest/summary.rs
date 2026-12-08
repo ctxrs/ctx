@@ -1,6 +1,9 @@
 use std::path::Path;
 
-use ctx_history_core::{CORE_RECORD_VERSION, IDENTITY_VERSION};
+use ctx_history_core::{
+    codex_session::{CODEX_REVERT_ROLLOUT_ANCHOR, CODEX_ROLLOUT_FORMAT},
+    SourceAnchor, CORE_RECORD_VERSION, IDENTITY_VERSION,
+};
 use ctx_history_index_generation::{
     load_manifest_bytes, load_manifest_metadata, load_manifest_summary_bytes, sha256_hex,
     write_manifest_summary_bytes,
@@ -15,6 +18,7 @@ use crate::{
 
 pub const MANIFEST_SUMMARY_FORMAT: &str = "ctx-manifest-summary-v1";
 const MAX_SUMMARY_PRESENT_NONEMPTY_ROUTES: usize = 64;
+const MAX_SUMMARY_CODEX_REVERT_ROLLOUTS: usize = 64;
 
 /// Exact certified source and record totals derived from a verified generation manifest.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -92,6 +96,29 @@ fn summary_present_nonempty_route_identities(manifest: &GenerationManifest) -> O
     )
 }
 
+fn summary_codex_revert_rollout_source_tokens(
+    manifest: &GenerationManifest,
+) -> Option<Vec<String>> {
+    let mut tokens = manifest
+        .sources
+        .iter()
+        .filter_map(|certificate| {
+            let source = certificate.observation().source();
+            (source.provider() == "codex"
+                && source.source_format() == CODEX_ROLLOUT_FORMAT
+                && matches!(
+                    source.anchor(),
+                    SourceAnchor::ProviderNative { namespace, .. }
+                        if namespace == CODEX_REVERT_ROLLOUT_ANCHOR
+                ))
+            .then(|| crate::source_token(source))
+        })
+        .collect::<Vec<_>>();
+    tokens.sort_unstable();
+    tokens.dedup();
+    (tokens.len() <= MAX_SUMMARY_CODEX_REVERT_ROLLOUTS).then_some(tokens)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestSummary {
@@ -117,6 +144,8 @@ pub struct ManifestSummary {
     pub archive_source_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub present_nonempty_route_identities: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_revert_rollout_source_tokens: Option<Vec<String>>,
     pub manifest_bytes_len: u64,
 }
 
@@ -149,6 +178,9 @@ impl ManifestSummary {
             sources_with_rejections: totals.sources_with_rejections,
             archive_source_count: count_archive_sources(manifest),
             present_nonempty_route_identities: summary_present_nonempty_route_identities(manifest),
+            codex_revert_rollout_source_tokens: summary_codex_revert_rollout_source_tokens(
+                manifest,
+            ),
             manifest_bytes_len,
         })
     }
@@ -220,6 +252,9 @@ pub(super) fn try_load_validated_manifest_summary(
         || summary.archive_source_count > summary.source_count
         || summary.sources_with_rejections > summary.source_count
         || !routes_are_canonical(summary.present_nonempty_route_identities.as_deref())
+        || !codex_revert_rollout_source_tokens_are_canonical(
+            summary.codex_revert_rollout_source_tokens.as_deref(),
+        )
     {
         return Ok(None);
     }
@@ -242,6 +277,23 @@ fn routes_are_canonical(routes: Option<&[String]>) -> bool {
             return false;
         }
         previous = Some(route.as_str());
+    }
+    true
+}
+
+fn codex_revert_rollout_source_tokens_are_canonical(tokens: Option<&[String]>) -> bool {
+    let Some(tokens) = tokens else {
+        return true;
+    };
+    if tokens.len() > MAX_SUMMARY_CODEX_REVERT_ROLLOUTS {
+        return false;
+    }
+    let mut previous: Option<&str> = None;
+    for token in tokens {
+        if !is_generation_id(token) || previous.is_some_and(|prev| prev >= token.as_str()) {
+            return false;
+        }
+        previous = Some(token);
     }
     true
 }

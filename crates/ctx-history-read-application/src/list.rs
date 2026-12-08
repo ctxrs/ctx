@@ -112,9 +112,6 @@ fn generation_target(cursor: Option<&CoreEventRangeCursor>) -> GenerationReadTar
 }
 
 fn validate_page_request(request: &ListEventsPageRequest) -> Result<(), ListEventsError> {
-    if let Some(cursor) = request.cursor.as_ref() {
-        cursor.validate_selection(&request.selection)?;
-    }
     validated_event_limit(request.limit)?;
     Ok(())
 }
@@ -320,30 +317,39 @@ impl PinnedHistoryQuery<'_> {
         &self,
         request: &ListEventsPageRequest,
     ) -> Result<ListEventsResult, ListEventsError> {
-        if let Some(cursor) = request.cursor.as_ref() {
-            cursor.validate_selection(&request.selection)?;
-        }
         let limit = validated_event_limit(request.limit)?;
         let page_items = request.page_items.min(limit);
         let budget = CoreEventPageBudget::new(
             request.byte_budget,
             request.byte_budget.min(MAX_CORE_CONTENT_BYTES),
         );
-        let page = match request.strict_budget {
+        let mut selection = request.selection.clone();
+        selection
+            .bind_logical_session_for_cursor(self.index, request.cursor.as_ref())
+            .map_err(CoreEventRangeError::from)?;
+        if let Some(cursor) = request.cursor.as_ref() {
+            cursor.validate_selection(&selection)?;
+        }
+        let mut page = match request.strict_budget {
             Some(strict_budget) => self.index.core_event_range_page_with_strict_budget(
-                &request.selection,
+                &selection,
                 request.cursor.as_ref(),
                 page_items,
                 budget,
                 strict_budget,
             ),
             None => self.index.core_event_range_page_with_budget(
-                &request.selection,
+                &selection,
                 request.cursor.as_ref(),
                 page_items,
                 budget,
             ),
         }?;
+        for event in &mut page.items {
+            self.index
+                .project_logical_event_session(&mut event.event)
+                .map_err(CoreEventRangeError::from)?;
+        }
         Ok(ListEventsResult {
             selection: request.selection.clone(),
             limit,

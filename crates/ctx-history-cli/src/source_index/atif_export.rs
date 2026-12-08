@@ -507,7 +507,11 @@ fn collect_matching_session_ids(
             DEFAULT_CORE_EVENT_PAGE_BUDGET,
         )?;
         for event in page.items {
-            ids.insert(event.core_record.session_id.as_uuid());
+            ids.insert(
+                index
+                    .logical_session_id(event.core_record.session_id)?
+                    .as_uuid(),
+            );
         }
         if page.terminal {
             break;
@@ -615,7 +619,7 @@ fn load_session_core_records(
                 .saturating_sub(records.len())
                 .clamp(1, EXPORT_PAGE_SIZE)
         });
-        let page = index.core_session_event_page_with_budget(
+        let page = index.logical_session_event_page(
             session_id,
             cursor.as_ref(),
             page_limit,

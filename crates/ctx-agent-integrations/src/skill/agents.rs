@@ -169,7 +169,7 @@ impl SkillAgentArg {
     }
 
     pub fn needs_agent_specific_default(self) -> bool {
-        self != Self::GrokBuild && self.project_skills_dir() != ".agents/skills"
+        !matches!(self, Self::GrokBuild | Self::Pi) && self.project_skills_dir() != ".agents/skills"
     }
 
     pub fn detect_dir(self, context: &PathContext) -> Option<PathBuf> {

@@ -9,13 +9,21 @@ use ctx_history_read_application::{
 pub(super) fn generation_read(
     mut index: VerifiedIndex,
     request: &GenerationReadRequest,
+    data_root: Option<&Path>,
 ) -> Result<GenerationRead> {
-    let retained_peer = match request.retained_peer {
+    let mut retained_peer = match request.retained_peer {
         RetainedPeerRead::Omit => None,
         RetainedPeerRead::IfAvailable => open_retained_peer(&mut index)?,
         RetainedPeerRead::Deferred => None,
     };
-    let provenance = crate::archive_provenance::load(&index)?;
+    let provenance = crate::archive_provenance::load_generation(&mut index, data_root)?;
+    if let Some(peer) = retained_peer.as_mut() {
+        // Compact references resolve against logical session IDs. Bind the
+        // retained reader with the same archive provenance as the active one
+        // before probing it, otherwise a restored physical prefix can create a
+        // false ambiguity with its logical active-generation counterpart.
+        let _ = crate::archive_provenance::load_generation(peer, data_root)?;
+    }
     Ok(GenerationRead::new(index, retained_peer).with_archive_provenance(provenance))
 }
 
@@ -43,7 +51,7 @@ pub(crate) fn open_generation_read(
             }
         },
     };
-    generation_read(index, request)
+    generation_read(index, request, Some(data_root))
 }
 
 fn open_retained_peer(current: &mut VerifiedIndex) -> Result<Option<VerifiedIndex>> {

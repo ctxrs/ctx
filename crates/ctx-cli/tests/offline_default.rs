@@ -2,6 +2,8 @@
 mod attribution_catchup;
 #[path = "offline_default/attribution_upgrade.rs"]
 mod attribution_upgrade;
+#[path = "offline_default/codex_sessions.rs"]
+mod codex_sessions;
 #[path = "offline_default/schema_upgrade.rs"]
 mod schema_upgrade;
 mod support;
