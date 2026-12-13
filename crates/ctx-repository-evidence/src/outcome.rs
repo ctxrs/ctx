@@ -628,6 +628,13 @@ fn exact_commit_result(
     {
         return Some((vec![object_id], Vec::new()));
     }
+    if exact_oid_output
+        && let Some(text) = exact_result_text(output)
+        && let Some(object_id) =
+            exact_machine_oid_output(&Value::String(text), producer, machine_output_isolated)
+    {
+        return Some((vec![object_id], Vec::new()));
+    }
     let object = exact_json_object(output)?;
     if exact_keys(object, &["commit_oid"]) || exact_keys(object, &["new_oid"]) {
         let key = if object.contains_key("commit_oid") {

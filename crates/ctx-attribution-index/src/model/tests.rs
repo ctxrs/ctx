@@ -236,3 +236,47 @@ fn possible_commit_production_evidence_rejects_pull_request_merge_outcomes() {
     );
     assert!(!record.is_possible_commit_production_evidence());
 }
+
+#[test]
+fn projected_records_reject_list_valued_attributes() {
+    let record = ServingRecord {
+        record_id: String::new(),
+        event_owner: EventOwner {
+            source_id: String::new(),
+            event_id: String::new(),
+            direct_session_id: String::new(),
+            root_session_id: None,
+            event_sequence: 0,
+        },
+        repository_id: String::new(),
+        fact_family: FactFamily::new(FILE_TOUCHED).expect("family"),
+        subject: ServingResource {
+            kind: ResourceKind::File.wire_name().to_owned(),
+            id: "file".to_owned(),
+            repository_id: None,
+            worktree_id: None,
+        },
+        object: None,
+        scope: None,
+        direct_actor: None,
+        occurred_at_unix_ms: None,
+        confidence: ServingConfidence::Verified,
+        state: ServingFactState::Asserted,
+        detector_id: "detector".to_owned(),
+        detector_revision: "revision".to_owned(),
+        origin: ObservationOrigin::Direct,
+        line_range: None,
+        index_terms: Vec::new(),
+        attributes: BTreeMap::from([(
+            "list".to_owned(),
+            AttributeValue::Strings(vec!["value".to_owned()]),
+        )]),
+        citations: Vec::new(),
+    };
+    assert_eq!(
+        record.validate_projected(),
+        Err(ServingModelError::InvalidText {
+            field: "attribute list value"
+        })
+    );
+}

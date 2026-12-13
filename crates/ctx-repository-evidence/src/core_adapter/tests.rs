@@ -253,6 +253,135 @@ fn neutral_adapter_preserves_exact_literals_and_rejects_ambiguous_context() {
 }
 
 #[test]
+fn unsafe_provider_paths_abstain_from_repository_projection_without_losing_core_data() {
+    let unsafe_record = record(
+        3,
+        vec![
+            fact(LiteralFactKind::SessionCwd, "/repo\u{0}"),
+            fact(LiteralFactKind::ToolWorkdir, "/repo\nwork"),
+            fact(LiteralFactKind::File, "src\u{0}lib.rs"),
+        ],
+        false,
+    );
+
+    let facts = neutral_facts(&unsafe_record);
+    assert!(facts.session_cwd.is_none());
+    assert!(facts.declared_tool_workdir.is_none());
+    assert!(facts.file_observations.is_empty());
+    assert!(facts.provider_native_context_ambiguous);
+}
+
+#[test]
+fn conflicting_tool_workdirs_do_not_keep_an_earlier_safe_value() {
+    let record = record(
+        4,
+        vec![
+            fact(LiteralFactKind::ToolWorkdir, "/repo-a"),
+            fact(LiteralFactKind::ToolWorkdir, "/repo-b\n"),
+        ],
+        false,
+    );
+    let facts = neutral_facts(&record);
+    assert!(facts.declared_tool_workdir.is_none());
+    assert!(facts.provider_native_context_ambiguous);
+}
+
+#[test]
+fn multiline_non_codex_command_remains_linked_to_commit_output() {
+    let (_temporary, repository, _short) = initialize_repository();
+    let oid = run_git(&repository, &["rev-parse", "HEAD"]);
+    let workdir = repository.to_string_lossy();
+    let command = "git commit -m \"title\n\nbody\" && git rev-parse HEAD";
+    let invocation = record(
+        1,
+        vec![
+            fact(LiteralFactKind::SessionCwd, &workdir),
+            fact(LiteralFactKind::Command, command),
+            fact(LiteralFactKind::File, "bad\npath"),
+        ],
+        true,
+    );
+    let output =
+        format!("Process exited with code 0\nFinal output:\n[main {oid}] title\n\nbody\n{oid}\n");
+    let mut result = record(2, vec![fact(LiteralFactKind::SessionCwd, &workdir)], false);
+    result.content.activity.as_mut().unwrap().result = Some(ActivityResult {
+        status: Some("success".to_owned()),
+        completed_at_unix_ms: Some(1_787_126_404_000),
+        duration_ns: None,
+        text: ActivityTextCapture::Present {
+            value: output.clone(),
+        },
+        structured_content: ActivityJsonCapture::Present {
+            value: serde_json::json!({"output": output}),
+        },
+    });
+    let mut adapter = CoreRepositoryEvidenceAdapter::default();
+    adapter.begin_source();
+    let _ = adapter.evaluate_record(&invocation, &"a".repeat(64));
+    let evaluation = adapter.evaluate_record(&result, &"b".repeat(64));
+    assert!(
+        evaluation
+            .repository_vcs_observations
+            .iter()
+            .any(|observation| matches!(
+                observation.kind,
+                RepositoryVcsObservationKind::Outcome(_)
+            ))
+    );
+}
+
+#[test]
+fn multiline_codex_exec_command_remains_linked_to_commit_output() {
+    let (_temporary, repository, _short) = initialize_repository();
+    let oid = run_git(&repository, &["rev-parse", "HEAD"]);
+    let workdir = repository.to_string_lossy();
+    let command = "git commit -m \"title\n\nbody\" && git rev-parse HEAD";
+    let mut invocation = codex_record(
+        1,
+        "multiline-codex-call",
+        Some(codex_exec_invocation(
+            serde_json::json!({"cmd": command, "workdir": workdir}).to_string(),
+        )),
+        None,
+        vec![fact(LiteralFactKind::SessionCwd, &workdir)],
+    );
+    invocation.parser_revision = CODEX_CORE_ACTIVITY_REVISION.to_owned();
+    let output =
+        format!("Process exited with code 0\nFinal output:\n[main {oid}] title\n\nbody\n{oid}\n");
+    let mut result = codex_record(
+        2,
+        "multiline-codex-call",
+        None,
+        Some(ActivityResult {
+            status: Some("success".to_owned()),
+            completed_at_unix_ms: Some(1_787_126_404_000),
+            duration_ns: None,
+            text: ActivityTextCapture::Present {
+                value: output.clone(),
+            },
+            structured_content: ActivityJsonCapture::Present {
+                value: Value::String(output),
+            },
+        }),
+        vec![fact(LiteralFactKind::SessionCwd, &workdir)],
+    );
+    result.parser_revision = CODEX_CORE_ACTIVITY_REVISION.to_owned();
+    let mut adapter = CoreRepositoryEvidenceAdapter::default();
+    adapter.begin_source();
+    let _ = adapter.evaluate_record(&invocation, &"a".repeat(64));
+    let evaluation = adapter.evaluate_record(&result, &"b".repeat(64));
+    assert!(
+        evaluation
+            .repository_vcs_observations
+            .iter()
+            .any(|observation| matches!(
+                observation.kind,
+                RepositoryVcsObservationKind::Outcome(_)
+            ))
+    );
+}
+
+#[test]
 fn duplicate_call_ids_fail_closed_and_source_reset_clears_linkage() {
     let mut adapter = CoreRepositoryEvidenceAdapter::default();
     let invocation = record(1, Vec::new(), true);

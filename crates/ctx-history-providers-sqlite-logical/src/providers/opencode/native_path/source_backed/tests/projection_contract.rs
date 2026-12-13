@@ -5,6 +5,7 @@ fn direct_core_projection_uses_neutral_v3_content() {
     let production = [
         include_str!("../../source_backed.rs"),
         include_str!("../projection.rs"),
+        include_str!("../activity.rs"),
     ]
     .join("\n");
     assert!(production.contains("CoreRecord::new_selected"));

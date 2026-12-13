@@ -6,7 +6,161 @@ use ctx_attribution::protocol::{
 };
 use ctx_history_index::{GenerationWriter, WriterOptions};
 use ctx_history_snapshot_reader::{CoreSnapshot, SnapshotContract};
+use rusqlite::{params, Connection};
 use support::*;
+
+#[test]
+fn opencode_v2_multiline_shell_reaches_core_attribution_with_safe_omission() {
+    let temp = daemon_test_root();
+    let repository = temp.path().join("opencode-repository");
+    fs::create_dir_all(&repository).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&repository)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(&["init", "-q", "--initial-branch=main"]);
+    git(&["config", "user.name", "Fixture"]);
+    git(&["config", "user.email", "fixture@example.invalid"]);
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/example/opencode-v2.git",
+    ]);
+    fs::write(repository.join("witness.txt"), "opencode v2 witness\n").unwrap();
+    git(&["add", "witness.txt"]);
+    let command = "git commit -m \"title\n\nbody\" && git rev-parse HEAD";
+    let shell_output = std::process::Command::new("sh")
+        .current_dir(&repository)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .args(["-c", command])
+        .output()
+        .unwrap();
+    assert!(
+        shell_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shell_output.stderr)
+    );
+    let output = String::from_utf8(shell_output.stdout).unwrap();
+    let oid = output.lines().last().unwrap().to_owned();
+
+    let database = temp.path().join("opencode.db");
+    let connection = Connection::open(&database).unwrap();
+    connection
+        .execute_batch(
+            r#"create table session_v2 (
+                 id text primary key, project_id text not null, parent_id text, slug text not null,
+                 directory text not null, title text, version text not null, agent text,
+                 time_created integer not null, time_updated integer not null
+             );
+             create table session_message (
+                 id text primary key, session_id text not null, type text not null, seq integer not null,
+                 time_created integer not null, time_updated integer not null, data text not null
+             );
+             create table session (id text primary key, time_created integer not null, time_updated integer not null);
+             create table message (id text primary key, session_id text not null, time_created integer not null, time_updated integer not null, data text not null);
+             create table part (id text primary key, message_id text not null, session_id text not null, time_created integer not null, time_updated integer not null, data text not null);
+             create table session_part (
+                 message_id text not null, session_id text not null, ordinal integer not null, type text not null, call_id text,
+                 time_created integer not null, time_updated integer not null, data text not null,
+                 primary key (message_id, ordinal)
+             );
+             create index session_part_session_message_idx on session_part (session_id, message_id, ordinal);
+             create table kv (key text primary key, value text not null, time_created integer not null, time_updated integer not null);
+             insert into kv values ('migration.v1-v2','{"phase":"completed"}',1,1);"#,
+        )
+        .unwrap();
+    let timestamp = 1_782_259_200_000_i64;
+    connection
+        .execute(
+            "insert into session_v2 values (?1, 'project-1', null, 'fixture', ?2, 'Fixture', '2.4.3', 'build', ?3, ?3)",
+            params!["opencode-session", repository.to_string_lossy().as_ref(), timestamp],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "insert into session_message values ('opencode-user', 'opencode-session', 'user', 0, ?1, ?1, ?2)",
+            params![timestamp, json!({"text":"please make the fixture commit", "time":{"created":timestamp}}).to_string()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "insert into session_message values ('opencode-assistant', 'opencode-session', 'assistant', 1, ?1, ?1, ?2)",
+            params![timestamp + 1_000, json!({"content":[], "time":{"created":timestamp + 1_000}}).to_string()],
+        )
+        .unwrap();
+    let text_part = json!({"type":"text", "id":"prt-0", "text":"running fixture"});
+    connection
+        .execute(
+            "insert into session_part values ('opencode-assistant', 'opencode-session', 0, 'text', null, ?1, ?1, ?2)",
+            params![timestamp + 1_000, text_part.to_string()],
+        )
+        .unwrap();
+    let part = json!({
+        "type":"tool", "id":"prt-1", "callID":"commit-call", "tool":"bash",
+        "state": {
+            "status":"completed",
+            "input": {"command": command, "file":"bad\npath"},
+            "output": output,
+            "metadata": {"output": output}
+        }
+    });
+    connection
+        .execute(
+            "insert into session_part values ('opencode-assistant', 'opencode-session', 1, 'tool', 'commit-call', ?1, ?1, ?2)",
+            params![timestamp + 1_000, part.to_string()],
+        )
+        .unwrap();
+    drop(connection);
+
+    let root = data_root(&temp);
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("config.toml"),
+        "[indexing]\nmode = \"manual\"\n[sources]\nautomatic = false\n",
+    )
+    .unwrap();
+    let report = json_output(ctx(&temp).args([
+        "import",
+        "--provider",
+        "opencode",
+        "--path",
+        database.to_str().unwrap(),
+        "--format=json",
+        "--progress",
+        "none",
+    ]));
+    let source = assert_explicit_source_publication(&report, "opencode", "opencode_sqlite");
+    assert_eq!(source["rejected_record_total"], 0, "{report:#}");
+    assert_eq!(source["status"], "published", "{report:#}");
+    let blame =
+        json_output(ctx(&temp).args(["blame", "commit", &oid, "--format=json", "--limit=8"]));
+    assert_eq!(blame["outcome"]["attribution"], "possible", "{blame:#}");
+    assert!(
+        blame["matches"]
+            .as_array()
+            .is_some_and(|matches| !matches.is_empty()),
+        "{blame:#}"
+    );
+}
 
 #[test]
 fn authored_commit_has_identical_native_cli_mcp_results_citations_and_one_terminal_per_call() {

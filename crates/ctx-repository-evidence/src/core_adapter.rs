@@ -112,7 +112,9 @@ impl CoreRepositoryEvidenceAdapter {
             let code_mode_output = reconcile_codex_exec_command(record, invocation, &mut facts);
             match exact_file_invocations(record, invocation) {
                 FileInvocationExtraction::Exact(evidence) => {
+                    let (evidence, unsafe_value) = retain_safe_file_invocations(evidence);
                     facts.repository_file_invocation_evidence = evidence;
+                    facts.provider_native_context_ambiguous |= unsafe_value;
                 }
                 FileInvocationExtraction::Rejected => {
                     facts.provider_native_context_ambiguous = true;
@@ -410,11 +412,14 @@ fn neutral_facts(record: &CoreRecord) -> NeutralRepositoryFacts {
 
     for fact in &activity.facts {
         match fact.kind {
-            LiteralFactKind::File => neutral.file_observations.push(LiteralFileObservation {
-                path: fact.value.clone(),
-                prior_path: None,
-                kind: RepositoryFileObservationKind::Unknown,
-            }),
+            LiteralFactKind::File if serving_literal_is_safe(&fact.value) => {
+                neutral.file_observations.push(LiteralFileObservation {
+                    path: fact.value.clone(),
+                    prior_path: None,
+                    kind: RepositoryFileObservationKind::Unknown,
+                })
+            }
+            LiteralFactKind::File => neutral.provider_native_context_ambiguous = true,
             LiteralFactKind::Vcs => neutral.vcs_observations.push(LiteralVcsObservation {
                 path: None,
                 kind: RepositoryVcsObservationKind::Reference,
@@ -456,19 +461,54 @@ fn neutral_facts(record: &CoreRecord) -> NeutralRepositoryFacts {
 
 fn unique_literal(activity: &CoreActivity, kind: LiteralFactKind) -> (Option<String>, bool) {
     let mut value: Option<&str> = None;
+    let unsafe_value = false;
     for candidate in activity
         .facts
         .iter()
         .filter(|fact| fact.kind == kind)
         .map(|fact| fact.value.as_str())
     {
+        // Commands are parsed by the shell evidence adapter, whose contract
+        // intentionally permits tabs, newlines, and up to MAX_COMMAND_BYTES.
+        // They never become serving resource IDs or attributes. Path carriers
+        // still abstain when their serving text contract is unsafe.
+        if kind != LiteralFactKind::Command && !serving_literal_is_safe(candidate) {
+            return (None, true);
+        }
         match value {
             None => value = Some(candidate),
             Some(existing) if existing == candidate => {}
             Some(_) => return (None, true),
         }
     }
-    (value.map(str::to_owned), false)
+    (value.map(str::to_owned), unsafe_value)
+}
+
+/// Core retains provider literals verbatim, while repository conclusions are
+/// later encoded into the serving model, whose text contract rejects controls
+/// and oversized identifiers. Unsafe literals must abstain from repository
+/// interpretation at this boundary instead of poisoning the attribution page.
+fn serving_literal_is_safe(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64 * 1024 && !value.chars().any(char::is_control)
+}
+
+fn retain_safe_file_invocations(
+    evidence: Vec<crate::LiteralRepositoryFileInvocation>,
+) -> (Vec<crate::LiteralRepositoryFileInvocation>, bool) {
+    let mut unsafe_value = false;
+    let retained = evidence
+        .into_iter()
+        .filter(|invocation| {
+            let safe = serving_literal_is_safe(&invocation.path)
+                && invocation
+                    .prior_path
+                    .as_deref()
+                    .is_none_or(serving_literal_is_safe);
+            unsafe_value |= !safe;
+            safe
+        })
+        .collect();
+    (retained, unsafe_value)
 }
 
 fn literal_object_id(value: &str) -> Option<GitObjectId> {

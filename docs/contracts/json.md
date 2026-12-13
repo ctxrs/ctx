@@ -268,7 +268,7 @@ The six coverage fields are `repository_candidate_events`,
 `logical_binding_events`, `certified_live_root_access_events`,
 `file_evidence_events`, `exact_commit_evidence_events`, and
 `exact_pull_request_evidence_events`. `bounded_omission_events` counts events
-whose prepared facts or Flat records exceeded a size limit. A current receipt
+whose prepared facts or Flat records exceeded a size limit or serving-model bound. A current receipt
 with such omissions reports `materialized_coverage: "partial"`; retained Blame
 facts remain queryable according to `availability`.
 

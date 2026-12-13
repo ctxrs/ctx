@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io;
 
 use sha2::{Digest as _, Sha256};
@@ -6,18 +7,16 @@ use thiserror::Error;
 
 use crate::envelope::{Confidence, Fact, FactState, ResourceRef};
 use crate::graph::identity::GraphRecordId;
-use crate::graph::is_serving_fact_family;
 use crate::ingest::{PreparedCoreProjectionBatch, PreparedCoreUnit};
 use crate::protocol::{ResourceKind, StableEntityId};
 
-use super::model::ServingRecordQueryExt as _;
-use super::model::{
+use ctx_attribution_index::{
     AttributeValue, EventOwner, EventTombstone, EvidenceRelationship, FactFamily, LineRange,
-    ObservationOrigin, PREDICATE_ATTRIBUTE, ServingCitation, ServingConfidence, ServingFactState,
-    ServingModelError, ServingRecord, ServingResource, fact_type_may_confer_producer_authority,
-    logical_repository_graph_id,
+    MAX_FLAT_RECORD_PAYLOAD_BYTES, MAX_INDEX_TERM_BYTES, ObservationOrigin, PREDICATE_ATTRIBUTE,
+    SCHEMA_CRITICAL_FACT_FAMILIES, ServingCitation, ServingConfidence, ServingFactState,
+    ServingModelError, ServingRecord, ServingResource, core_source_storage_id,
+    fact_type_may_confer_producer_authority, logical_repository_graph_id,
 };
-use ctx_attribution_index::{MAX_FLAT_RECORD_PAYLOAD_BYTES, core_source_storage_id};
 
 const INTEGER_ATTRIBUTES: [&str; 6] = [
     "end_line_inclusive",
@@ -40,6 +39,16 @@ pub enum ProjectionError {
     Encoding,
     #[error(transparent)]
     Model(#[from] ServingModelError),
+    #[error(
+        "Core projection failed for provider {provider}, source {source_id}, event {event_id}, fact {fact_id:?}: {cause}"
+    )]
+    Context {
+        provider: String,
+        source_id: String,
+        event_id: String,
+        fact_id: Option<String>,
+        cause: Box<ProjectionError>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -48,6 +57,28 @@ pub enum ProjectionOmissionReason {
     MissingRepository,
     OversizedFlatRecord,
     UnsupportedFactFamily,
+    InvalidServingModel(ServingModelViolation),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ServingModelViolation {
+    InvalidTimestamp,
+    InvalidText { field: &'static str },
+    InvalidLineRange,
+    InvalidOrigin,
+    CollectionBound,
+}
+
+impl fmt::Display for ServingModelViolation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidTimestamp => "invalid timestamp",
+            Self::InvalidText { field } => field,
+            Self::InvalidLineRange => "invalid line range",
+            Self::InvalidOrigin => "invalid observation origin",
+            Self::CollectionBound => "serving-model collection bound",
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -199,20 +230,35 @@ fn project_core_units<'a>(
 
     for unit in units {
         metrics.unit_traversals = metrics.unit_traversals.saturating_add(1);
-        let Some(owner) = event_owner(core_generation_id, source, unit)? else {
+        let Some(owner) = event_owner(core_generation_id, source, unit)
+            .map_err(|error| contextualize_projection_error(error, source, unit, None))?
+        else {
             continue;
         };
         if !owner_keys.insert(owner.key()) {
-            return Err(ProjectionError::Invalid("duplicate event owner"));
+            return Err(contextualize_projection_error(
+                ProjectionError::Invalid("duplicate event owner"),
+                source,
+                unit,
+                None,
+            ));
         }
         for fact in &unit.facts {
             metrics.fact_traversals = metrics.fact_traversals.saturating_add(1);
             if fact.direct_actor_session_id != owner.direct_session_id
                 || fact.root_session_id != owner.root_session_id
             {
-                return Err(ProjectionError::Invalid("fact event ownership"));
+                return Err(contextualize_projection_error(
+                    ProjectionError::Invalid("fact event ownership"),
+                    source,
+                    unit,
+                    Some(fact.fact_id.as_str()),
+                ));
             }
-            let Some(family) = shipping_family(&fact.fact_type)? else {
+            let Some(family) = shipping_family(&fact.fact_type).map_err(|error| {
+                contextualize_projection_error(error, source, unit, Some(fact.fact_id.as_str()))
+            })?
+            else {
                 projected.omissions.push(omission(
                     &source_id,
                     unit,
@@ -234,7 +280,10 @@ fn project_core_units<'a>(
                 ));
                 continue;
             }
-            let Some(repository_id) = fact_repository(fact)? else {
+            let Some(repository_id) = fact_repository(fact).map_err(|error| {
+                contextualize_projection_error(error, source, unit, Some(fact.fact_id.as_str()))
+            })?
+            else {
                 projected.omissions.push(omission(
                     &source_id,
                     unit,
@@ -243,7 +292,7 @@ fn project_core_units<'a>(
                 ));
                 continue;
             };
-            let record = project_fact(
+            let record = match project_fact(
                 source,
                 unit,
                 fact,
@@ -251,7 +300,28 @@ fn project_core_units<'a>(
                 &repository_id,
                 &owner,
                 &stable_entities,
-            )?;
+            ) {
+                Ok(record) => record,
+                Err(error) if is_record_local_projection_error(&error) => {
+                    projected.omissions.push(omission(
+                        &source_id,
+                        unit,
+                        fact,
+                        ProjectionOmissionReason::InvalidServingModel(serving_model_violation(
+                            &error,
+                        )),
+                    ));
+                    continue;
+                }
+                Err(error) => {
+                    return Err(contextualize_projection_error(
+                        error,
+                        source,
+                        unit,
+                        Some(fact.fact_id.as_str()),
+                    ));
+                }
+            };
             match projected_record_evidence(&record) {
                 Ok(evidence) => records.push((record, evidence)),
                 Err(ProjectionError::FlatRecordBounds) => projected.omissions.push(omission(
@@ -260,7 +330,14 @@ fn project_core_units<'a>(
                     fact,
                     ProjectionOmissionReason::OversizedFlatRecord,
                 )),
-                Err(error) => return Err(error),
+                Err(error) => {
+                    return Err(contextualize_projection_error(
+                        error,
+                        source,
+                        unit,
+                        Some(fact.fact_id.as_str()),
+                    ));
+                }
             }
         }
         projected.owners.push(owner);
@@ -285,6 +362,57 @@ fn project_core_units<'a>(
     projected.owners.sort();
     projected.omissions.sort();
     Ok((projected, record_evidence, metrics))
+}
+
+fn contextualize_projection_error(
+    error: ProjectionError,
+    source: &crate::protocol::CoreSourceState,
+    unit: &PreparedCoreUnit,
+    fact_id: Option<&str>,
+) -> ProjectionError {
+    ProjectionError::Context {
+        provider: source.source.provider().to_owned(),
+        source_id: core_source_storage_id(&source.source),
+        event_id: unit.origin_event_id.clone(),
+        fact_id: fact_id.map(str::to_owned),
+        cause: Box::new(error),
+    }
+}
+
+/// A provider can retain complete Core text and structured content that is
+/// not representable as one serving fact. Such a fact is record-local input
+/// loss and must become an omission. Citation ownership and authority checks
+/// remain fatal because they protect the integrity of the materializer.
+fn is_record_local_projection_error(error: &ProjectionError) -> bool {
+    matches!(
+        error,
+        ProjectionError::InvalidTimestamp
+            | ProjectionError::Model(
+                ServingModelError::InvalidText { .. }
+                    | ServingModelError::InvalidLineRange
+                    | ServingModelError::InvalidOrigin
+                    | ServingModelError::CollectionBound
+            )
+    )
+}
+
+fn serving_model_violation(error: &ProjectionError) -> ServingModelViolation {
+    match error {
+        ProjectionError::InvalidTimestamp => ServingModelViolation::InvalidTimestamp,
+        ProjectionError::Model(ServingModelError::InvalidText { field }) => {
+            ServingModelViolation::InvalidText { field }
+        }
+        ProjectionError::Model(ServingModelError::InvalidLineRange) => {
+            ServingModelViolation::InvalidLineRange
+        }
+        ProjectionError::Model(ServingModelError::InvalidOrigin) => {
+            ServingModelViolation::InvalidOrigin
+        }
+        ProjectionError::Model(ServingModelError::CollectionBound) => {
+            ServingModelViolation::CollectionBound
+        }
+        _ => unreachable!("non-local projection error has no serving-model violation"),
+    }
 }
 
 /// Converts persisted event ownership into a replacement/deletion tombstone.
@@ -465,11 +593,6 @@ fn project_fact(
         record.index_terms.dedup();
     }
     record.validate_projected()?;
-    record
-        .to_query_fact()
-        .map_err(|_| ServingModelError::InvalidText {
-            field: "query fact",
-        })?;
     Ok(record)
 }
 
@@ -572,7 +695,7 @@ fn fact_repository(fact: &Fact) -> Result<Option<String>, ProjectionError> {
 }
 
 fn shipping_family(value: &str) -> Result<Option<FactFamily>, ProjectionError> {
-    if is_serving_fact_family(value) {
+    if SCHEMA_CRITICAL_FACT_FAMILIES.contains(&value) {
         FactFamily::new(value.to_owned())
             .map(Some)
             .map_err(ProjectionError::from)
@@ -592,9 +715,7 @@ fn index_terms(
     ]);
     for resource in resources {
         let display = resource.display()?;
-        if display.len() <= crate::graph::segment::model::MAX_INDEX_TERM_BYTES
-            && !display.chars().any(char::is_control)
-        {
+        if display.len() <= MAX_INDEX_TERM_BYTES && !display.chars().any(char::is_control) {
             terms.insert(display.clone());
         }
         terms.insert(resource.graph_id()?);

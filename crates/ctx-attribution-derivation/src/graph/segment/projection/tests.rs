@@ -9,8 +9,8 @@ use crate::protocol::{
     CoreSourceState, EvidenceCitation, IDENTITY_VERSION, SourceKey, StableEntityKind,
 };
 
-use super::super::model::AuthorityBoundary;
 use super::*;
+use ctx_attribution_index::AuthorityBoundary;
 
 const REPOSITORY: &str = "forge:github.com/ctxrs/ctx";
 const COMMIT: &str = "1234567890abcdef1234567890abcdef12345678";
@@ -450,6 +450,154 @@ fn oversized_flat_fact_does_not_discard_neighboring_attribution() {
         page.record_evidence,
         projected_core_record_evidence(&page.projected.records).unwrap()
     );
+}
+
+#[test]
+fn record_local_serving_model_violations_are_omitted_with_a_safe_rule() {
+    let records = records(1);
+    let invalid_text = Fact::create(
+        super::super::FILE_TOUCHED,
+        ResourceRef::in_repository(ResourceKind::File, "bad\u{0}path", REPOSITORY),
+        "observed_in_core",
+        Some(ResourceRef::new(
+            ResourceKind::Session,
+            records[0].session_id.to_string(),
+        )),
+        records[0]
+            .occurred_at_unix_ms
+            .map(|value| value.to_string()),
+        Confidence::Verified,
+        FactState::Asserted,
+        "test.detector",
+        "7",
+        records[0].session_id.to_string(),
+        records[0].root_session_id.map(|root| root.to_string()),
+        Vec::new(),
+        BTreeMap::new(),
+    );
+    let invalid_timestamp = Fact::create(
+        super::super::FILE_TOUCHED,
+        ResourceRef::in_repository(ResourceKind::File, "src/bad-time.rs", REPOSITORY),
+        "observed_in_core",
+        None,
+        Some("not-a-timestamp".to_owned()),
+        Confidence::Verified,
+        FactState::Asserted,
+        "test.detector",
+        "7",
+        records[0].session_id.to_string(),
+        records[0].root_session_id.map(|root| root.to_string()),
+        Vec::new(),
+        BTreeMap::new(),
+    );
+    let ordinary = commit_fact(&records[0]);
+    let projected = project_core_batch(&batch(
+        &records,
+        vec![vec![invalid_text, invalid_timestamp, ordinary]],
+    ))
+    .expect("record-local serving violations must not brick a page");
+
+    assert_eq!(projected.records.len(), 1);
+    assert_eq!(projected.omissions.len(), 2);
+    assert!(projected.omissions.iter().all(|omission| matches!(
+        omission.reason,
+        ProjectionOmissionReason::InvalidServingModel(_)
+    )));
+    assert!(projected.omissions.iter().any(|omission| matches!(
+        omission.reason,
+        ProjectionOmissionReason::InvalidServingModel(ServingModelViolation::InvalidText {
+            field: "resource id"
+        })
+    )));
+    assert!(projected.omissions.iter().any(|omission| matches!(
+        omission.reason,
+        ProjectionOmissionReason::InvalidServingModel(ServingModelViolation::InvalidTimestamp)
+    )));
+}
+
+#[test]
+fn every_record_local_serving_model_rule_is_an_omission() {
+    let records = records(1);
+    let mut invalid_line = BTreeMap::new();
+    invalid_line.insert("start_line".to_owned(), "0".to_owned());
+    invalid_line.insert("end_line_inclusive".to_owned(), "1".to_owned());
+    let line = fact(
+        &records[0],
+        super::super::FILE_TOUCHED,
+        ResourceRef::in_repository(ResourceKind::File, "src/line.rs", REPOSITORY),
+        invalid_line,
+    );
+    let origin = fact(
+        &records[0],
+        super::super::FILE_TOUCHED,
+        ResourceRef::in_repository(ResourceKind::File, "src/origin.rs", REPOSITORY),
+        BTreeMap::from([(String::from("observation_origin"), String::from("later"))]),
+    );
+    let bound = fact(
+        &records[0],
+        super::super::FILE_TOUCHED,
+        ResourceRef::in_repository(ResourceKind::File, "src/bound.rs", REPOSITORY),
+        (0..129)
+            .map(|index| (format!("attribute_{index}"), String::from("value")))
+            .collect(),
+    );
+    let projected = project_core_batch(&batch(&records, vec![vec![line, origin, bound]]))
+        .expect("record-local model rules must not abort projection");
+    assert_eq!(projected.records.len(), 0);
+    assert_eq!(projected.omissions.len(), 3);
+    assert!(projected.omissions.iter().any(|omission| matches!(
+        omission.reason,
+        ProjectionOmissionReason::InvalidServingModel(ServingModelViolation::InvalidLineRange)
+    )));
+    assert!(projected.omissions.iter().any(|omission| matches!(
+        omission.reason,
+        ProjectionOmissionReason::InvalidServingModel(ServingModelViolation::InvalidOrigin)
+    )));
+    assert!(projected.omissions.iter().any(|omission| matches!(
+        omission.reason,
+        ProjectionOmissionReason::InvalidServingModel(ServingModelViolation::CollectionBound)
+    )));
+}
+
+#[test]
+fn fatal_projection_errors_identify_source_event_and_fact_without_payload_text() {
+    let records = records(2);
+    let valid_unit_0_event_id = records[0].event_id.to_string();
+    let conflicting = Fact::create(
+        super::super::FILE_TOUCHED,
+        ResourceRef::in_repository(ResourceKind::File, "src/private.rs", "repo-a"),
+        "observed_in_core",
+        Some(ResourceRef::new(
+            ResourceKind::Session,
+            records[0].session_id.to_string(),
+        )),
+        records[1]
+            .occurred_at_unix_ms
+            .map(|value| value.to_string()),
+        Confidence::Verified,
+        FactState::Asserted,
+        "test.detector",
+        "7",
+        records[1].session_id.to_string(),
+        records[1].root_session_id.map(|root| root.to_string()),
+        Vec::new(),
+        BTreeMap::from([(String::from("_ctx.predicate"), String::from("private"))]),
+    );
+    let conflicting_fact_id = conflicting.fact_id.clone();
+    let error = project_core_batch(&batch(
+        &records,
+        vec![vec![commit_fact(&records[0])], vec![conflicting]],
+    ))
+    .unwrap_err();
+    let rendered = error.to_string();
+    assert!(rendered.contains("provider"));
+    assert!(rendered.contains("source"));
+    assert!(rendered.contains("event"));
+    assert!(rendered.contains("fact"));
+    assert!(rendered.contains(&conflicting_fact_id));
+    assert!(!rendered.contains(&valid_unit_0_event_id));
+    assert!(rendered.contains("reserved fact attribute"));
+    assert!(!rendered.contains("private.rs"));
 }
 
 #[test]

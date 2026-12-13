@@ -162,10 +162,7 @@ impl StagedPage {
         let oversized_events = projected
             .omissions
             .iter()
-            .filter(|omission| {
-                omission.reason
-                    == crate::graph::segment::ProjectionOmissionReason::OversizedFlatRecord
-            })
+            .filter(|omission| omission_is_partial(&omission.reason))
             .map(|omission| (omission.source_id.clone(), omission.event_id.clone()))
             .collect::<BTreeSet<_>>();
         populate_output_commitments(
@@ -258,18 +255,29 @@ pub(super) fn apply_event_pages(
     let projections = prepare_page_projections(preparer, prepared_pages)?
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
-    let oversized = projections
+    let partial_omissions = projections
         .iter()
         .filter_map(|projection| {
-            let mut omitted = projection.projected.omissions.iter().filter(|omission| {
-                omission.reason
-                    == crate::graph::segment::ProjectionOmissionReason::OversizedFlatRecord
-            });
+            let mut omitted = projection
+                .projected
+                .omissions
+                .iter()
+                .filter(|omission| omission_is_partial(&omission.reason));
             omitted.next().map(|first| {
                 (
                     first.source_id.clone(),
+                    first.event_id.clone(),
                     first.fact_id.clone(),
                     1 + omitted.count(),
+                    match first.reason {
+                        crate::graph::segment::ProjectionOmissionReason::OversizedFlatRecord => {
+                            "flat record size".to_owned()
+                        }
+                        crate::graph::segment::ProjectionOmissionReason::InvalidServingModel(
+                            violation,
+                        ) => violation.to_string(),
+                        _ => "bounded projection omission".to_owned(),
+                    },
                 )
             })
         })
@@ -294,10 +302,7 @@ pub(super) fn apply_event_pages(
             .projected
             .omissions
             .iter()
-            .any(|omission| {
-                omission.reason
-                    == crate::graph::segment::ProjectionOmissionReason::OversizedFlatRecord
-            })
+            .any(|omission| omission_is_partial(&omission.reason))
             .then(|| {
                 validated
                     .output
@@ -355,10 +360,9 @@ pub(super) fn apply_event_pages(
     }
     super::lifecycle::support::stage_direct_pages(direct, &mut next, staged)?;
     *candidate = next;
-    for (source_id, fact_id, count) in oversized {
+    for (source_id, event_id, fact_id, count, rule) in partial_omissions {
         eprintln!(
-            "warning: Blame omitted {count} oversized fact(s) from source {source_id} (first fact {fact_id}); Flat record limit is {} bytes",
-            crate::graph::segment::MAX_FLAT_RECORD_PAYLOAD_BYTES
+            "warning: Blame omitted {count} fact(s) from source {source_id}, event {event_id}, first fact {fact_id}, rule {rule}",
         );
     }
     Ok(())
@@ -429,17 +433,43 @@ fn prepare_page_projection(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    prepare_core_page_projection(&page.core_generation_id, source, &units).map_err(projection_error)
+    prepare_core_page_projection(&page.core_generation_id, source, &units)
+        .map_err(|error| projection_error(error, source))
 }
 
-fn projection_error(error: ProjectionError) -> SegmentMaterializerError {
+fn projection_error(error: ProjectionError, source: &CoreSourceState) -> SegmentMaterializerError {
     match error {
         ProjectionError::FlatRecordBounds => SegmentMaterializerError::Bounds,
         ProjectionError::Encoding => SegmentMaterializerError::Encoding,
+        ProjectionError::Context {
+            provider,
+            source_id,
+            event_id,
+            fact_id,
+            cause,
+        } => {
+            let fact = fact_id.map_or_else(String::new, |fact_id| format!(", fact {fact_id}"));
+            SegmentMaterializerError::ProjectionFailure(format!(
+                "provider {provider}, source {source_id}, event {event_id}{fact}: {cause}"
+            ))
+        }
         ProjectionError::Invalid(_)
         | ProjectionError::InvalidTimestamp
-        | ProjectionError::Model(_) => SegmentMaterializerError::Corrupt("Core projection failed"),
+        | ProjectionError::Model(_) => SegmentMaterializerError::ProjectionFailure(format!(
+            "provider {}, source {}, scope page: {}",
+            source.source.provider(),
+            ctx_attribution_index::core_source_storage_id(&source.source),
+            error
+        )),
     }
+}
+
+fn omission_is_partial(reason: &crate::graph::segment::ProjectionOmissionReason) -> bool {
+    matches!(
+        reason,
+        crate::graph::segment::ProjectionOmissionReason::OversizedFlatRecord
+            | crate::graph::segment::ProjectionOmissionReason::InvalidServingModel(_)
+    )
 }
 
 fn record_projection_metrics(

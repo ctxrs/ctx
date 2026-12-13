@@ -45,7 +45,7 @@ use crate::{
 
 const SOURCE_ANCHOR_KEY: &str = "active-database";
 const SOURCE_IDENTITY_VERSION: u32 = 1;
-const PARSER_REVISION: &str = "opencode-family-source-backed-v16-completed-v2-authority";
+const PARSER_REVISION: &str = "opencode-family-source-backed-v17-completed-v2-authority";
 const LOGICAL_SESSION_KIND: &str = "opencode-family-session";
 const LOGICAL_EVENT_KIND: &str = "opencode-family-event";
 const NATIVE_SESSION_NAMESPACE: &str = "opencode-family.session-id";
@@ -99,6 +99,7 @@ impl SqliteSourceErrorComposition for OpenCodeSourceBackedError {
     }
 }
 
+mod activity;
 mod adapter;
 mod authority;
 mod diagnostics;
