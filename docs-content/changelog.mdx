@@ -8,6 +8,19 @@ Entries below describe the behavior of their dated historical releases. A
 feature recorded here may no longer be part of the current product surface.
 See [Blame](/blame) and [Install](/getting-started/install) for current use.
 
+## 2.7.1
+
+Released: 2026-12-13
+
+### Improved
+
+- Default `ctx status` and lexical `ctx search` now query the running `ctx` daemon over local IPC by default, reusing pointer-checked generation caches and cached status counters instead of reopening Tantivy per CLI invocation while silently falling back to the direct cold path whenever the daemon is disabled, unavailable, stale, or serving filtered, verbose, semantic, or `--refresh wait` requests.
+
+### Fixed
+
+- Large-repository `ctx blame` queries no longer fail with `graph_corrupt` when active repositories accumulate more than 65,536 historical `git.remote.alias` or `_ctx.repository.live_access` rows or span multiple publication layers: metadata and live-root authority scans now stream newest-first with reverse exact-lookup pagination and graph-ID deduplication, cached tombstone pages are no longer re-charged across multi-layer scans, and deterministic query-bound overflows now report `invalid_bounds` instead of `graph_corrupt`.
+- OpenCode v2 attribution materialization no longer aborts the entire pass with an opaque `"Core projection failed"` error when valid `session_part` rows carry unsafe path literals or record-local serving-model violations: record-local violations are now isolated as bounded omissions (`materialized_coverage = partial`) that clear on replacement or tombstoning, fatal projection errors report locatable privacy-safe source/event/fact diagnostics, and OpenCode v2 single-part `tool` rows now preserve call-ID and terminal output linkage cleanly within Core content bounds.
+
 ## 2.7.0
 
 Released: 2026-12-07
