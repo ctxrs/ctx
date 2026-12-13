@@ -1,8 +1,8 @@
 use super::*;
+use activity::{fit_opencode_content_within_limit, opencode_activity};
 use ctx_history_core::{
-    admit_optional_metadata_text, admit_optional_provider_call_id, admit_provider_declared_fact,
-    ActivityInvocation, ActivityJsonCapture, ActivityResult, ActivityTextCapture, AgentScope,
-    CoreActivity, LiteralFactKind, ProviderDeclaredFact, ProviderNativeSessionRelationship,
+    admit_optional_metadata_text, admit_provider_declared_fact, AgentScope, CoreActivity,
+    LiteralFactKind, ProviderDeclaredFact, ProviderNativeSessionRelationship,
     CORE_ACTIVITY_REVISION,
 };
 
@@ -632,15 +632,7 @@ pub(super) fn core_record(
     record
         .content
         .omit_provider_declared_facts_if_aggregate_exceeds_limit()?;
-    if !matches!(
-        kind,
-        OpenCodeNativeEventKind::ToolCall | OpenCodeNativeEventKind::ToolOutput
-    ) || retained_linked_activity
-    {
-        record
-            .content
-            .omit_structured_content_if_aggregate_exceeds_limit()?;
-    }
+    fit_opencode_content_within_limit(kind, retained_linked_activity, &mut record.content)?;
     record.validate_contract()?;
     *next_sequence = checked_add(*next_sequence, 1)?;
     Ok(record)
@@ -735,122 +727,9 @@ fn collect_opencode_fact_values(
     }
 }
 
-fn opencode_activity(
-    kind: OpenCodeNativeEventKind,
-    body: &serde_json::Value,
-    occurred_at_unix_ms: i64,
-) -> (
-    Option<TypedKey>,
-    Option<ActivityInvocation>,
-    Option<ActivityResult>,
-) {
-    let provider_call_id = admit_optional_provider_call_id(unique_opencode_string(
-        body,
-        &[
-            "/call_id",
-            "/callId",
-            "/callID",
-            "/tool_call_id",
-            "/toolCallId",
-            "/state/call_id",
-            "/state/callId",
-            "/id",
-        ],
-    ));
-    let Some(provider_call_id) = provider_call_id else {
-        return (None, None, None);
-    };
-    if kind == OpenCodeNativeEventKind::ToolCall {
-        let tool = admit_optional_metadata_text(unique_opencode_string(
-            body,
-            &["/tool", "/tool_name", "/toolName", "/name"],
-        ));
-        let Some(tool) = tool else {
-            return (None, None, None);
-        };
-        let arguments =
-            opencode_json_alias_capture(body, &["/state/input", "/input", "/arguments"]);
-        return (
-            Some(provider_call_id),
-            Some(ActivityInvocation {
-                protocol: None,
-                server: None,
-                tool,
-                arguments,
-                started_at_unix_ms: Some(occurred_at_unix_ms),
-            }),
-            None,
-        );
-    }
-    if kind != OpenCodeNativeEventKind::ToolOutput {
-        return (None, None, None);
-    }
-    (
-        Some(provider_call_id),
-        None,
-        Some(ActivityResult {
-            status: admit_optional_metadata_text(unique_opencode_string(
-                body,
-                &["/state/status", "/status", "/state/outcome", "/outcome"],
-            )),
-            completed_at_unix_ms: Some(occurred_at_unix_ms),
-            duration_ns: None,
-            text: ActivityTextCapture::NormalizedBody,
-            structured_content: ActivityJsonCapture::Present {
-                value: body.clone(),
-            },
-        }),
-    )
-}
-
-fn unique_opencode_string(body: &serde_json::Value, pointers: &[&str]) -> Option<String> {
-    let mut selected = None::<&str>;
-    for pointer in pointers {
-        let Some(value) = body.pointer(pointer).and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        if value.is_empty() {
-            continue;
-        }
-        if selected.is_some_and(|selected| selected != value) {
-            return None;
-        }
-        selected = Some(value);
-    }
-    selected.map(str::to_owned)
-}
-
-fn opencode_json_alias_capture(body: &serde_json::Value, pointers: &[&str]) -> ActivityJsonCapture {
-    let mut selected = None::<&serde_json::Value>;
-    for pointer in pointers {
-        let Some(value) = body.pointer(pointer) else {
-            continue;
-        };
-        if selected.is_some_and(|selected| selected != value) {
-            return ActivityJsonCapture::Unavailable;
-        }
-        selected = Some(value);
-    }
-    selected
-        .cloned()
-        .map_or(ActivityJsonCapture::Absent, |value| {
-            ActivityJsonCapture::Present { value }
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn unique_string_treats_empty_aliases_as_absent() {
-        let body = serde_json::json!({"callID": "", "call_id": "call-valid"});
-        assert_eq!(
-            unique_opencode_string(&body, &["/callID", "/call_id"]),
-            Some("call-valid".to_owned())
-        );
-        assert_eq!(unique_opencode_string(&body, &["/callID"]), None);
-    }
 
     #[test]
     fn fact_admission_uses_value_bounds_and_current_fact_count() {

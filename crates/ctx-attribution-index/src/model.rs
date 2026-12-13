@@ -455,6 +455,15 @@ impl ServingRecord {
     /// Flat's focused codec tests may use synthetic structural records, but a
     /// projected answer record must pass this method before it can be written.
     pub fn validate_projected(&self) -> Result<(), ServingModelError> {
+        if self
+            .attributes
+            .values()
+            .any(|value| matches!(value, AttributeValue::Strings(_)))
+        {
+            return Err(ServingModelError::InvalidText {
+                field: "attribute list value",
+            });
+        }
         self.validate()?;
         for resource in [
             Some(&self.subject),

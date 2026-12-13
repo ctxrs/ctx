@@ -8,6 +8,9 @@ pub(crate) mod support;
 mod completion;
 #[path = "lifecycle/currentness.rs"]
 mod currentness;
+#[cfg(test)]
+#[path = "lifecycle/test_support.rs"]
+mod test_support;
 #[path = "lifecycle/validation.rs"]
 pub(crate) mod validation;
 

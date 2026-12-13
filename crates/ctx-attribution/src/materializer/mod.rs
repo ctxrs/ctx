@@ -61,6 +61,8 @@ pub enum SegmentMaterializerError {
     Bounds,
     #[error("segment materializer bound exceeded: {0}")]
     BoundDetail(String),
+    #[error("segment materializer Core projection failed: {0}")]
+    ProjectionFailure(String),
     #[error("segment materializer requires a complete projection rebuild")]
     RebuildRequired,
     #[error("segment materializer compare-and-swap failed")]

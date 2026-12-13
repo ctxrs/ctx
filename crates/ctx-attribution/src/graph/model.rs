@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use super::identity::GraphRecordId;
+use ctx_attribution_derivation::graph::identity::GraphRecordId;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct ResourceWrite {

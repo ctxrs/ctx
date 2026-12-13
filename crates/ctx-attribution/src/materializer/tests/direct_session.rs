@@ -361,6 +361,226 @@ fn bounded_event_omission_survives_reopen_and_clears_on_tombstone() -> TestResul
 }
 
 #[test]
+fn serving_model_omission_survives_reopen_and_clears_on_replacement() -> TestResult {
+    use crate::graph::segment_graph::SegmentGraph;
+    use crate::query::{BlameGraph, ResourceSelector};
+
+    let directory = tempfile::tempdir()?;
+    let repository = directory.path().join("repository");
+    std::fs::create_dir_all(repository.join("src"))?;
+    super::native_shell::git(&repository, &["init", "-q"])?;
+    super::native_shell::git(&repository, &["config", "user.name", "ctx fixture"])?;
+    super::native_shell::git(
+        &repository,
+        &["config", "user.email", "fixture@example.invalid"],
+    )?;
+    std::fs::write(repository.join("src/witness.rs"), "// witness\n")?;
+    super::native_shell::git(&repository, &["add", "."])?;
+    super::native_shell::git(&repository, &["commit", "-qm", "fixture"])?;
+    let oid = super::native_shell::git(&repository, &["rev-parse", "HEAD"])?;
+    let template = super::optional_root::record(&repository, &oid)?;
+    let records = [indexed_record(&template, 0)?, indexed_record(&template, 1)?];
+    for record in &records {
+        record.validate_contract()?;
+    }
+    let mut first_source = source_state(&template, 0x68);
+    first_source.event_count = 2;
+    let first = head(0x68, std::slice::from_ref(&first_source))?;
+    let root = directory.path().join("graph");
+    let mut materializer = SegmentMaterializer::open(&root)?;
+    let mut session = match materializer.start_core_generation(first.clone())? {
+        CoreGenerationStart::Started(session) => session,
+        CoreGenerationStart::Current(_) => panic!("fresh generation"),
+    };
+    let reconciliations = session.reconcile_source_page(protocol(CoreSourceDeltaPage::new(
+        "0".repeat(64),
+        first.core_generation_id.clone(),
+        0,
+        true,
+        vec![CoreSourceDelta::Present(first_source.clone())],
+    ))?)?;
+    let page = CoreEventDeltaPage {
+        materialization_id: session.materialization_id().to_owned(),
+        core_generation_id: first.core_generation_id.clone(),
+        reconciliation: reconciliations[0].clone(),
+        page_index: 0,
+        terminal: true,
+        deltas: records.iter().cloned().map(CoreEventDelta::Added).collect(),
+    };
+    let mut prepared = prepared_page(page.clone())?;
+    let valid_fact = |record: &CoreRecord, path: &str| {
+        Fact::create(
+            FILE_TOUCHED,
+            ResourceRef::in_repository(ResourceKind::File, path, "forge:github.com/ctxrs/ctx"),
+            "observed_in_core",
+            Some(ResourceRef::new(
+                ResourceKind::Session,
+                record.session_id.to_string(),
+            )),
+            record.occurred_at_unix_ms.map(|value| value.to_string()),
+            Confidence::Verified,
+            FactState::Asserted,
+            "materializer.test",
+            "1",
+            record.session_id.to_string(),
+            record.root_session_id.map(|value| value.to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+        )
+    };
+    for (index, record) in records.iter().enumerate() {
+        let unit = prepared
+            .units
+            .get_mut(&record.event_id.to_string())
+            .unwrap();
+        unit.facts = vec![valid_fact(record, &format!("src/neighbor-{index}.rs"))];
+        unit.coverage.logical_binding_events = 1;
+        unit.coverage.file_evidence_events = 1;
+        unit.evidence = Some(PreparedCoreEvidence {
+            citation: EvidenceCitation {
+                core_generation_id: first.core_generation_id.clone(),
+                source: record.source.clone(),
+                session_id: record.session_id,
+                event_id: record.event_id,
+                event_sequence: record.event_sequence,
+                byte_range: None,
+                evidence_sha256: Some("33".repeat(32)),
+            },
+        });
+    }
+    prepared
+        .units
+        .get_mut(&records[0].event_id.to_string())
+        .unwrap()
+        .facts
+        .push(Fact::create(
+            FILE_TOUCHED,
+            ResourceRef::in_repository(
+                ResourceKind::File,
+                "bad\0path",
+                "forge:github.com/ctxrs/ctx",
+            ),
+            "observed_in_core",
+            Some(ResourceRef::new(
+                ResourceKind::Session,
+                records[0].session_id.to_string(),
+            )),
+            records[0]
+                .occurred_at_unix_ms
+                .map(|value| value.to_string()),
+            Confidence::Verified,
+            FactState::Asserted,
+            "materializer.test",
+            "1",
+            records[0].session_id.to_string(),
+            records[0].root_session_id.map(|value| value.to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+        ));
+    let prepared = PreparedCoreEventDeltaPage::for_test(page, prepared.units)
+        .map_err(|error| io::Error::other(error.message))?;
+    session.ingest_prepared_event_pages_for_test(vec![prepared])?;
+    session.activate()?;
+    drop(materializer);
+
+    let mut reopened = SegmentMaterializer::open(&root)?;
+    let status = reopened.projection_status(&StatusRequest {
+        requested_core_generation_id: Some(first.core_generation_id),
+    })?;
+    assert_eq!(status.currentness, CoreProjectionCurrentness::Current);
+    assert_eq!(
+        status.materialized_coverage,
+        crate::protocol::MaterializedCoverage::Partial
+    );
+    assert_eq!(status.coverage.bounded_omission_events, 1);
+    let graph = SegmentGraph::from_pinned(
+        crate::graph::segment::FlatStore::new(&root)
+            .open_active(SegmentGraph::flat_open_policy())?,
+        None,
+    );
+    let files = (&graph).resolve(
+        &ResourceSelector {
+            kind: ResourceKind::File,
+            value: "src/neighbor-0.rs".to_owned(),
+            repository: None,
+        },
+        10,
+    )?;
+    assert_eq!(files.len(), 1);
+    let neighboring = (&graph).resolve(
+        &ResourceSelector {
+            kind: ResourceKind::File,
+            value: "src/neighbor-1.rs".to_owned(),
+            repository: None,
+        },
+        10,
+    )?;
+    assert_eq!(neighboring.len(), 1);
+    drop(graph);
+
+    let mut next_source = first_source;
+    next_source.event_count = 2;
+    next_source.core_record_accumulator = hex::encode([0x69; 32]);
+    let next = head(0x69, std::slice::from_ref(&next_source))?;
+    let mut update = match reopened.start_core_generation(next.clone())? {
+        CoreGenerationStart::Started(session) => session,
+        CoreGenerationStart::Current(_) => panic!("next generation"),
+    };
+    let reconciliations = update.reconcile_source_page(protocol(CoreSourceDeltaPage::new(
+        "0".repeat(64),
+        next.core_generation_id.clone(),
+        0,
+        true,
+        vec![CoreSourceDelta::Present(next_source)],
+    ))?)?;
+    let (states, terminal) = update.event_states(&reconciliations[0], None)?;
+    assert!(terminal);
+    let omitted = states
+        .iter()
+        .find(|state| state.event_id == records[0].event_id)
+        .unwrap();
+    update.ingest_event_pages(vec![CoreEventDeltaPage {
+        materialization_id: "0".repeat(64),
+        core_generation_id: next.core_generation_id.clone(),
+        reconciliation: reconciliations[0].clone(),
+        page_index: 0,
+        terminal: true,
+        deltas: vec![CoreEventDelta::Replaced(
+            crate::protocol::CoreEventReplacement {
+                prior_core_record_sha256: omitted.core_record_sha256.clone(),
+                record: records[0].clone(),
+            },
+        )],
+    }])?;
+    update.activate()?;
+    drop(reopened);
+    let mut reopened = SegmentMaterializer::open(&root)?;
+    let status = reopened.projection_status(&StatusRequest {
+        requested_core_generation_id: Some(next.core_generation_id),
+    })?;
+    assert_eq!(
+        status.materialized_coverage,
+        crate::protocol::MaterializedCoverage::Complete
+    );
+    assert_eq!(status.coverage.bounded_omission_events, 0);
+    let graph = SegmentGraph::from_pinned(
+        crate::graph::segment::FlatStore::new(&root)
+            .open_active(SegmentGraph::flat_open_policy())?,
+        None,
+    );
+    let files = (&graph).resolve(
+        &ResourceSelector {
+            kind: ResourceKind::File,
+            value: "src/neighbor-1.rs".to_owned(),
+            repository: None,
+        },
+        10,
+    )?;
+    assert_eq!(files.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn multi_page_batch_publishes_and_reopens_every_event_in_order() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path().join("graph");
@@ -459,6 +679,98 @@ fn ordinary_full_event_page_retains_all_events() -> TestResult {
         deltas: records.iter().cloned().map(CoreEventDelta::Added).collect(),
     }])?;
     assert_eq!(session.activate()?.event_count, records.len() as u64);
+    Ok(())
+}
+
+#[test]
+fn invalid_serving_model_fact_is_omitted_without_dropping_neighboring_page_facts() -> TestResult {
+    let template = one_record()?;
+    let records = [indexed_record(&template, 0)?, indexed_record(&template, 1)?];
+    let source = source_state(&template, 0x6a);
+    let generation = head(0x6a, std::slice::from_ref(&source))?;
+    let reconciliation = CoreSourceReconciliation {
+        materialize_index: 0,
+        delta: CoreSourceDelta::Present(source.clone()),
+    };
+    let page = CoreEventDeltaPage {
+        materialization_id: "0".repeat(64),
+        core_generation_id: generation.core_generation_id,
+        reconciliation,
+        page_index: 0,
+        terminal: true,
+        deltas: records.iter().cloned().map(CoreEventDelta::Added).collect(),
+    };
+    let mut prepared = prepared_page(page.clone())?;
+    let valid_fact = |record: &CoreRecord, path: &str| {
+        Fact::create(
+            FILE_TOUCHED,
+            ResourceRef::in_repository(ResourceKind::File, path, "forge:github.com/ctxrs/ctx"),
+            "observed_in_core",
+            Some(ResourceRef::new(
+                ResourceKind::Session,
+                record.session_id.to_string(),
+            )),
+            record.occurred_at_unix_ms.map(|value| value.to_string()),
+            Confidence::Verified,
+            FactState::Asserted,
+            "materializer.test",
+            "1",
+            record.session_id.to_string(),
+            record.root_session_id.map(|value| value.to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+        )
+    };
+    prepared
+        .units
+        .get_mut(&records[0].event_id.to_string())
+        .unwrap()
+        .facts = vec![valid_fact(&records[0], "src/neighbor-a.rs")];
+    prepared
+        .units
+        .get_mut(&records[1].event_id.to_string())
+        .unwrap()
+        .facts = vec![valid_fact(&records[1], "src/neighbor-b.rs")];
+    prepared
+        .units
+        .get_mut(&records[0].event_id.to_string())
+        .unwrap()
+        .facts
+        .push(Fact::create(
+            FILE_TOUCHED,
+            ResourceRef::in_repository(
+                ResourceKind::File,
+                "bad\0path",
+                "forge:github.com/ctxrs/ctx",
+            ),
+            "observed_in_core",
+            Some(ResourceRef::new(
+                ResourceKind::Session,
+                records[0].session_id.to_string(),
+            )),
+            records[0]
+                .occurred_at_unix_ms
+                .map(|value| value.to_string()),
+            Confidence::Verified,
+            FactState::Asserted,
+            "materializer.test",
+            "1",
+            records[0].session_id.to_string(),
+            records[0].root_session_id.map(|value| value.to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+        ));
+    let prepared = PreparedCoreEventDeltaPage::for_test(page, prepared.units)
+        .map_err(|error| io::Error::other(error.message))?;
+    let projections =
+        crate::materializer::staging::prepare_page_projections_for_test(&[prepared], 1)?;
+    let projection = &projections[0];
+    assert_eq!(projection.projected.records.len(), 2);
+    assert_eq!(projection.projected.omissions.len(), 1);
+    assert!(matches!(
+        projection.projected.omissions[0].reason,
+        crate::graph::segment::ProjectionOmissionReason::InvalidServingModel(_)
+    ));
     Ok(())
 }
 
