@@ -86,6 +86,7 @@ fn query_failures_preserve_actionable_protocol_classes() {
         ),
         (QueryError::LineOutOfRange, ErrorClass::LineOutOfRange, None),
         (QueryError::StaleSnapshot, ErrorClass::StaleSnapshot, None),
+        (QueryError::Bounds, ErrorClass::Bounds, None),
     ] {
         let protocol = protocol_error(&AdapterError::Query(error));
         assert_eq!(protocol.class, expected_class);
@@ -95,6 +96,15 @@ fn query_failures_preserve_actionable_protocol_classes() {
         );
         protocol.validate().expect("valid typed query diagnostic");
     }
+}
+
+#[test]
+fn graph_work_bounds_are_not_reported_as_corrupt_graphs() {
+    let protocol = protocol_error(&AdapterError::Query(QueryError::Bounds));
+    assert_eq!(protocol.class, ErrorClass::Bounds);
+    let diagnostic = crate::diagnostic::from_protocol_error(&protocol);
+    assert_eq!(diagnostic.error_code, "invalid_request");
+    assert_eq!(diagnostic.reason, BlameDiagnosticReason::InvalidBounds);
 }
 
 #[test]

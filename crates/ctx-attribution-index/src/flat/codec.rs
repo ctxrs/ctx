@@ -110,6 +110,107 @@ pub fn read_posting_page(
     Ok((posting_index < count).then_some(posting_index))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn read_posting_page_reverse(
+    file: &mut SegmentFile,
+    read_bytes: &mut u64,
+    range_reads: &mut u64,
+    layout: &Layout,
+    posting_offset: u64,
+    posting_index: usize,
+    indexed_term: &str,
+    selector: &QuerySelector<'_>,
+    limit: usize,
+    query: &mut QueryState,
+) -> Result<Option<usize>, FlatSegmentError> {
+    let count_end = posting_offset
+        .checked_add(4)
+        .ok_or(FlatSegmentError::Corrupt("posting offset overflow"))?;
+    if count_end > layout.postings_bytes {
+        return Err(FlatSegmentError::Corrupt("posting offset"));
+    }
+    let count_start = layout
+        .postings_start
+        .checked_add(posting_offset)
+        .ok_or(FlatSegmentError::Corrupt("posting offset overflow"))?;
+    let count_bytes = tracked_read(file, read_bytes, range_reads, count_start, 4)?;
+    let count = usize::try_from(read_u32(count_bytes.as_slice(), 0)?)
+        .map_err(|_| FlatSegmentError::Corrupt("posting count"))?;
+    if count > MAX_RECORDS {
+        return Err(FlatSegmentError::Corrupt("posting count bound"));
+    }
+    let offsets_bytes = count
+        .checked_mul(8)
+        .ok_or(FlatSegmentError::Corrupt("posting list length"))?;
+    let posting_end = count_end
+        .checked_add(
+            u64::try_from(offsets_bytes)
+                .map_err(|_| FlatSegmentError::Corrupt("posting list length"))?,
+        )
+        .ok_or(FlatSegmentError::Corrupt("posting list length"))?;
+    if posting_end > layout.postings_bytes {
+        return Err(FlatSegmentError::Corrupt("posting list range"));
+    }
+    let mut end = if posting_index == usize::MAX {
+        count
+    } else {
+        posting_index
+    };
+    if end > count {
+        return Err(FlatSegmentError::Corrupt(
+            "query continuation posting index",
+        ));
+    }
+    let offsets_start = count_start
+        .checked_add(4)
+        .ok_or(FlatSegmentError::Corrupt("posting list offset"))?;
+    while end > 0 && query.results.len() < limit {
+        let chunk_count = end.min(MAX_QUERY_RESULTS);
+        let start = end
+            .checked_sub(chunk_count)
+            .ok_or(FlatSegmentError::Corrupt("posting record offset"))?;
+        let chunk_byte_offset = start
+            .checked_mul(8)
+            .ok_or(FlatSegmentError::Corrupt("posting record offset"))?;
+        let chunk_start = offsets_start
+            .checked_add(
+                u64::try_from(chunk_byte_offset)
+                    .map_err(|_| FlatSegmentError::Corrupt("posting record offset"))?,
+            )
+            .ok_or(FlatSegmentError::Corrupt("posting record offset"))?;
+        let chunk_bytes = chunk_count
+            .checked_mul(8)
+            .ok_or(FlatSegmentError::Corrupt("posting list length"))?;
+        let encoded_offsets =
+            tracked_read(file, read_bytes, range_reads, chunk_start, chunk_bytes)?;
+        for index in (0..chunk_count).rev() {
+            if query.results.len() == limit {
+                break;
+            }
+            query.postings_scanned = query
+                .postings_scanned
+                .checked_add(1)
+                .ok_or(FlatSegmentError::Bound("query postings scanned"))?;
+            if query.postings_scanned > MAX_QUERY_POSTINGS_SCANNED {
+                return Err(FlatSegmentError::Bound("query postings scanned"));
+            }
+            let byte_offset = index
+                .checked_mul(8)
+                .ok_or(FlatSegmentError::Corrupt("posting record offset"))?;
+            let record_offset = read_u64(encoded_offsets.as_slice(), byte_offset)?;
+            let record = read_record(file, read_bytes, range_reads, layout, record_offset)?;
+            if selector.selects_indexed_term(&record, indexed_term)? {
+                query.consider(record);
+            }
+            end = start + index;
+        }
+        if query.results.len() < limit {
+            end = start;
+        }
+    }
+    Ok((end > 0).then_some(end))
+}
+
 fn read_record(
     file: &mut SegmentFile,
     read_bytes: &mut u64,

@@ -179,6 +179,58 @@ fn physical_continuations_cover_256_and_257_rows_without_prefix_duplicates()
     assert_eq!(second.records.len(), 1);
     assert!(second.continuation.is_none());
 
+    let reverse_first = reader.query_exact_page_reverse("repo", &family, "needle", None, 128)?;
+    assert!(matches!(
+        reader.query_exact_page(
+            "repo",
+            &family,
+            "needle",
+            reverse_first.continuation.as_ref(),
+            128,
+        ),
+        Err(FlatSegmentError::Corrupt("query continuation scope"))
+    ));
+    assert!(matches!(
+        reader.query_exact_page_reverse(
+            "repo",
+            &family,
+            "needle",
+            first.continuation.as_ref(),
+            128,
+        ),
+        Err(FlatSegmentError::Corrupt("query continuation scope"))
+    ));
+
+    let mut continuation = None;
+    let mut reverse_event_ids = Vec::new();
+    loop {
+        let page = reader.query_exact_page_reverse(
+            "repo",
+            &family,
+            "needle",
+            continuation.as_ref(),
+            128,
+        )?;
+        reverse_event_ids.extend(
+            page.records
+                .iter()
+                .map(|record| record.event_owner.event_id.clone()),
+        );
+        continuation = page.continuation;
+        if continuation.is_none() {
+            break;
+        }
+    }
+    assert_eq!(reverse_event_ids.len(), MAX_QUERY_RESULTS + 1);
+    assert_eq!(
+        reverse_event_ids.first().map(String::as_str),
+        Some("event-0256")
+    );
+    assert_eq!(
+        reverse_event_ids.last().map(String::as_str),
+        Some("event-0000")
+    );
+
     let mut continuation = None;
     let mut prefix_event_ids = Vec::new();
     loop {
@@ -368,6 +420,7 @@ fn v2_tombstone_membership_is_exact_and_page_bounded() -> Result<(), Box<dyn std
         tombstones[1_249].key(),
     ];
     let planned = reader.tombstone_query_work(&requested)?;
+    assert!((3..=5).contains(&planned.probes));
     assert!((1..=3).contains(&planned.pages));
     assert!(planned.page_bytes <= 3 * MAX_TOMBSTONE_PAGE_BYTES as u64);
     assert!(planned.checked_chunks > 0);
@@ -376,6 +429,14 @@ fn v2_tombstone_membership_is_exact_and_page_bounded() -> Result<(), Box<dyn std
         reader.tombstone_membership(&requested)?,
         vec![true, false, true, false, true]
     );
+    let cached_page_keys = vec![tombstones[2_499].key()];
+    let cached_plan = reader.tombstone_query_work(&cached_page_keys)?;
+    assert!(cached_plan.probes > 0);
+    assert_eq!(cached_plan.pages, 0);
+    assert_eq!(cached_plan.page_bytes, 0);
+    assert_eq!(cached_plan.checked_chunks, 0);
+    assert_eq!(cached_plan.checked_bytes, 0);
+    assert_eq!(reader.tombstone_membership(&cached_page_keys)?, vec![true]);
     let after = reader.observability();
     assert_eq!(after.bytes_read - before.bytes_read, planned.page_bytes);
     assert!(after.flat_cache_entries <= 1);

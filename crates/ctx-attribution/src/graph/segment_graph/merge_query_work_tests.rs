@@ -2,6 +2,7 @@ use super::*;
 
 fn exact_tombstone_ceiling() -> TombstoneQueryWork {
     TombstoneQueryWork {
+        probes: MAX_GRAPH_TOMBSTONE_PROBES,
         pages: MAX_GRAPH_TOMBSTONE_PAGES,
         page_bytes: MAX_GRAPH_TOMBSTONE_PAGE_BYTES,
         checked_chunks: MAX_GRAPH_TOMBSTONE_AUTHENTICATED_CHUNKS,
@@ -17,11 +18,8 @@ fn aggregate_tombstone_work_accepts_the_exact_release_ceiling() {
             .is_ok()
     );
     assert!(
-        work.charge_tombstones(
-            usize::try_from(MAX_GRAPH_TOMBSTONE_PROBES).unwrap(),
-            exact_tombstone_ceiling(),
-        )
-        .is_ok()
+        work.charge_tombstones(MAX_GRAPH_TOMBSTONE_PROBES, exact_tombstone_ceiling(),)
+            .is_ok()
     );
 }
 
@@ -51,7 +49,7 @@ fn aggregate_tombstone_work_rejects_every_one_over_before_membership() {
     assert!(
         QueryWork::new()
             .charge_tombstones(
-                usize::try_from(MAX_GRAPH_TOMBSTONE_PROBES + 1).unwrap(),
+                MAX_GRAPH_TOMBSTONE_PROBES + 1,
                 TombstoneQueryWork::default(),
             )
             .is_err()
@@ -61,4 +59,34 @@ fn aggregate_tombstone_work_rejects_every_one_over_before_membership() {
             .charge_candidates(usize::try_from(MAX_GRAPH_QUERY_CANDIDATES + 1).unwrap())
             .is_err()
     );
+}
+
+#[test]
+fn graph_work_overflow_is_typed_as_a_query_bound() {
+    assert!(matches!(
+        QueryWork::new()
+            .charge_candidates(usize::try_from(MAX_GRAPH_QUERY_CANDIDATES + 1).unwrap()),
+        Err(QueryError::Bounds)
+    ));
+    assert!(matches!(
+        QueryWork::new().charge_tombstones(
+            MAX_GRAPH_TOMBSTONE_PROBES + 1,
+            TombstoneQueryWork::default(),
+        ),
+        Err(QueryError::Bounds)
+    ));
+}
+
+#[test]
+fn flat_storage_bounds_are_typed_as_query_bounds() {
+    assert!(matches!(
+        SegmentGraph::map_storage_error(PinnedFlatGenerationError::Flat(FlatSegmentError::Bound(
+            "test"
+        ))),
+        QueryError::Bounds
+    ));
+    assert!(matches!(
+        SegmentGraph::map_storage_error(PinnedFlatGenerationError::Corrupt("test")),
+        QueryError::Backend(_)
+    ));
 }

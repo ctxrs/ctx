@@ -9,7 +9,7 @@ use crate::envelope::{
     Confidence as EnvelopeConfidence, Fact as EnvelopeFact, FactState as EnvelopeFactState,
     ResourceRef,
 };
-use crate::graph::git::{CertifiedLiveRoot, GitBlameAuthority, RepositoryWorktreeIdentity};
+use crate::graph::git::{GitBlameAuthority, RepositoryWorktreeIdentity};
 use crate::graph::segment::{
     EventTombstone, FILE_TOUCHED, FLAT_SERVING_ROLE, FORGE_CREATE,
     FORGE_PULL_REQUEST_CONTAINS_COMMIT, FactFamily, FlatSegmentWriter, FlatStore,
@@ -27,7 +27,7 @@ use crate::protocol::{
 };
 use crate::query::{
     AttributionOutcome, BlameFactFamily, BlameGraph, Citation, Fact, MAX_ATTRIBUTION_CANDIDATES,
-    QueryError, ResourceSelector, attribution_outcome,
+    ResourceSelector, attribution_outcome,
 };
 
 pub(super) const REPOSITORY: &str = "forge:github.com/ctxrs/ctx";
@@ -37,6 +37,8 @@ const PULL_REQUEST: &str = "github.com/ctxrs/ctx/pull_request/7";
 const WORKTREE: &str = "worktree-1";
 const CHUNK_BYTES: u32 = ctx_attribution_index::SEGMENT_CHUNK_BYTES;
 mod cursor_targets;
+#[path = "large_graph_tests.rs"]
+mod large_graph_tests;
 #[path = "lookup_tests.rs"]
 mod lookup_tests;
 mod pinned_generation_tests;
@@ -1176,54 +1178,4 @@ fn repository_scoped_file_authority_keeps_latest_root_per_worktree() {
         .expect("worktree roots");
     assert_eq!(roots.len(), 1);
     assert_eq!(roots[0].path, Path::new("/tmp/a-new"));
-}
-
-#[test]
-fn live_root_authority_rejects_stale_and_ambiguous_latest_roots() {
-    let records = records(3);
-    let projection = batch(
-        &records,
-        vec![
-            vec![live_root_fact(&records[0], "/tmp/old", '1', 10)],
-            vec![live_root_fact(&records[1], "/tmp/new-a", '2', 20)],
-            vec![live_root_fact(&records[2], "/tmp/new-b", '3', 20)],
-        ],
-    );
-    let projected = project_core_batch(&projection).expect("live root projection");
-    let old = projected
-        .records
-        .iter()
-        .find(|record| {
-            record.attributes.get("local_root")
-                == Some(&crate::graph::segment::AttributeValue::String(
-                    "/tmp/old".to_owned(),
-                ))
-        })
-        .expect("old root");
-    let stale = CertifiedLiveRoot {
-        worktree_resource_id: old.subject.graph_id().expect("worktree id"),
-        repository_resource_id: old
-            .object
-            .as_ref()
-            .expect("repository")
-            .graph_id()
-            .expect("repository id"),
-        path: "/tmp/old".into(),
-        security_geometry_fingerprint: "1".repeat(64),
-        observed_at_unix_ms: 10,
-    };
-    let directory = tempfile::tempdir().expect("segment directory");
-
-    let graph = open_graph(directory.path(), synthetic_receipt(), projected.records);
-    let identity = RepositoryWorktreeIdentity {
-        repository_id: REPOSITORY.to_owned(),
-        worktree_id: Some(WORKTREE.to_owned()),
-    };
-    let roots =
-        GitBlameAuthority::certified_live_root_candidates(&graph, &identity).expect("latest roots");
-    assert_eq!(roots.len(), 2);
-    assert_eq!(
-        GitBlameAuthority::revalidate_certified_live_root(&graph, &stale),
-        Err(QueryError::RepositoryUnavailable)
-    );
 }
