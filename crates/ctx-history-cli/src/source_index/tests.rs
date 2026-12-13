@@ -86,7 +86,10 @@ fn search_projection_keeps_machine_and_verbose_ids_full() {
 #[cfg(unix)]
 #[test]
 fn daemon_cached_cli_search_matches_cold_json_and_observation() {
-    let temp = tempdir().unwrap();
+    let temp = tempfile::Builder::new()
+        .prefix("ctx-cs-")
+        .tempdir_in(fs::canonicalize("/tmp").unwrap())
+        .unwrap();
     write_test_generation(temp.path());
     let mut args = lexical_search_args();
     args.format = JsonOutputFormat::Json;
@@ -110,6 +113,9 @@ fn daemon_cached_cli_search_matches_cold_json_and_observation() {
     let daemon_root = temp.path().join("daemon");
     fs::create_dir_all(&daemon_root).unwrap();
     fs::set_permissions(&daemon_root, fs::Permissions::from_mode(0o700)).unwrap();
+    let _owner = ctx_daemon_cli::DaemonLock::acquire(temp.path())
+        .unwrap()
+        .expect("persistent daemon lock");
     let socket_path = daemon_root.join("search-parity.sock");
     let listener = UnixListener::bind(&socket_path).unwrap();
     let token = "search-parity-test-token-0123456789012345";

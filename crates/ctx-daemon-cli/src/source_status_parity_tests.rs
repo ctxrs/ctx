@@ -14,6 +14,12 @@ use std::{
 };
 
 fn populated_core_publication_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+    #[cfg(unix)]
+    let temp = tempfile::Builder::new()
+        .prefix("ctx-sp-")
+        .tempdir_in(std::fs::canonicalize("/tmp").unwrap())
+        .unwrap();
+    #[cfg(not(unix))]
     let temp = tempfile::tempdir().unwrap();
     let data_root = temp.path().join("data");
     let source = SourceKey::derive(
@@ -116,6 +122,9 @@ fn populated_status_matches_a_live_daemon_ipc_snapshot() {
     let cold_health = cold.health.as_ref().expect("populated status health");
     let daemon_root = ctx_daemon_runtime::daemon_root_path(&data_root);
     std::fs::create_dir_all(&daemon_root).unwrap();
+    let _owner = ctx_daemon_runtime::DaemonLock::acquire(&data_root)
+        .unwrap()
+        .expect("persistent daemon lock");
     let socket_path = daemon_root.join("status-parity.sock");
     let listener = UnixListener::bind(&socket_path).unwrap();
     let endpoint = ctx_daemon_service::DaemonQueryEndpoint::Unix {
@@ -170,4 +179,36 @@ fn populated_status_matches_a_live_daemon_ipc_snapshot() {
     for key in ["lexical", "history_epoch", "catalog", "semantic"] {
         assert_eq!(cold.report[key], warm.report[key], "status field {key}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn populated_status_does_not_probe_finite_worker_socket() {
+    let (_temp, data_root) = populated_core_publication_fixture();
+    let daemon_root = ctx_daemon_runtime::daemon_root_path(&data_root);
+    std::fs::create_dir_all(&daemon_root).unwrap();
+    let _finite_owner = ctx_daemon_runtime::DaemonLock::acquire_for_finite_worker(&data_root)
+        .unwrap()
+        .expect("finite worker daemon lock");
+    let socket_path = daemon_root.join("finite-status.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = ctx_daemon_service::DaemonQueryEndpoint::Unix {
+        path: socket_path,
+        token: "finite-status-test-token-0123456789012345".to_owned(),
+    };
+    ctx_daemon_service::testing::write_daemon_service_endpoint(
+        &data_root,
+        ctx_daemon_service::DaemonIpcService::SourceRefresh,
+        &endpoint,
+    )
+    .unwrap();
+
+    let status = source_epoch_status_report(&data_root, &DaemonRuntimeConfig::default()).unwrap();
+    assert_eq!(status.indexed_events, Some(1));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "status read must not contact a finite worker's source-refresh socket"
+    );
 }
