@@ -242,12 +242,12 @@ if contains_group "${selected_groups}" typescript; then
       cp sdks/typescript/package-lock.json \
         "${typescript_root}/sdks/typescript/"
     fi
-    cp -R \
+    cp -RL \
       sdks/typescript/examples \
       sdks/typescript/src \
       sdks/typescript/test \
       "${typescript_root}/sdks/typescript/"
-    cp -R \
+    cp -RL \
       contracts/agent-history-v2 \
       "${typescript_root}/contracts/"
     run npm --version
@@ -266,8 +266,9 @@ if contains_group "${selected_groups}" python; then
     unavailable python 'python3 unavailable'
   elif check_version python Python 3.10 "$(python3 --version 2>&1)"; then
     python_root="${tmp_dir}/python-repo"
-    mkdir -p "${python_root}/sdks"
-    cp -R sdks/python "${python_root}/sdks/"
+    mkdir -p "${python_root}/contracts" "${python_root}/sdks"
+    cp -RL sdks/python "${python_root}/sdks/"
+    cp -RL contracts/agent-history-v2 "${python_root}/contracts/"
     run_in_dir "${python_root}" env PYTHONDONTWRITEBYTECODE=1 \
       python3 -m unittest discover -s sdks/python/tests
   fi
@@ -302,8 +303,9 @@ if contains_group "${selected_groups}" jvm; then
   if [[ -n "${jvm_test}" ]] \
     && check_version jvm Java 11.0 "$(javac -version 2>&1)"; then
     jvm_root="${tmp_dir}/jvm-repo"
-    mkdir -p "${jvm_root}/sdks"
-    cp -R sdks/jvm "${jvm_root}/sdks/"
+    mkdir -p "${jvm_root}/contracts" "${jvm_root}/sdks"
+    cp -RL sdks/jvm "${jvm_root}/sdks/"
+    cp -RL contracts/agent-history-v2 "${jvm_root}/contracts/"
     run_in_dir "${jvm_root}" "${jvm_test}"
   fi
 fi
@@ -326,8 +328,9 @@ if contains_group "${selected_groups}" dotnet; then
     unavailable dotnet 'dotnet unavailable'
   elif check_version dotnet .NET 8.0 "$(dotnet --version 2>&1)"; then
     dotnet_root="${tmp_dir}/dotnet-repo"
-    mkdir -p "${dotnet_root}/sdks"
-    cp -R sdks/dotnet "${dotnet_root}/sdks/"
+    mkdir -p "${dotnet_root}/contracts" "${dotnet_root}/sdks"
+    cp -RL sdks/dotnet "${dotnet_root}/sdks/"
+    cp -RL contracts/agent-history-v2 "${dotnet_root}/contracts/"
     dotnet_tests_tmp="${dotnet_root}/${dotnet_tests}"
     run dotnet build "${dotnet_tests_tmp}" --configuration Release --nologo
     run dotnet run --project "${dotnet_tests_tmp}" --configuration Release --no-build
