@@ -568,6 +568,7 @@ pub(crate) fn run_cli() -> Result<()> {
                 .search_mut(),
             ctx_history_cli::HistoryCliConfig {
                 daemon_enabled: config.indexing_runs_daemon(),
+                scheduled_indexing: config.indexing.mode == ctx_app_config::IndexingMode::Scheduled,
                 semantic_search_enabled: config.semantic_search_enabled(),
                 semantic_executor: config.semantic_embedding_executor().clone(),
                 local_usage_enabled: config.local_usage.enabled,

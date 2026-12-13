@@ -8,6 +8,7 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryCliConfig {
     pub daemon_enabled: bool,
+    pub scheduled_indexing: bool,
     pub semantic_search_enabled: bool,
     pub semantic_executor: ctx_daemon_cli::SemanticEmbeddingExecutorConfig,
     pub local_usage_enabled: bool,
@@ -50,6 +51,7 @@ impl<T: HistoryConfigPort + ?Sized> HistoryConfigSnapshotPort for T {
 #[derive(Debug, Clone)]
 pub(crate) struct AppConfig {
     pub(crate) daemon: DaemonConfig,
+    pub(crate) scheduled_indexing: bool,
     pub(crate) local_usage: LocalUsageConfig,
     semantic_enabled: bool,
     semantic_executor: ctx_daemon_cli::SemanticEmbeddingExecutorConfig,
@@ -71,6 +73,7 @@ impl AppConfig {
             daemon: DaemonConfig {
                 enabled: config.daemon_enabled,
             },
+            scheduled_indexing: config.scheduled_indexing,
             // Usage persistence is final-binary-owned; this only permits the
             // existing bounded draft computation before that adapter decides
             // whether to retain it.
@@ -139,6 +142,7 @@ mod tests {
         let mut port = TestConfigPort {
             snapshot: HistoryCliConfig {
                 daemon_enabled: true,
+                scheduled_indexing: false,
                 semantic_search_enabled: false,
                 semantic_executor: ctx_daemon_cli::SemanticEmbeddingExecutorConfig::builtin(),
                 local_usage_enabled: true,
@@ -160,6 +164,7 @@ mod tests {
     fn snapshot_preserves_disabled_local_usage() {
         let config = AppConfig::from_snapshot(HistoryCliConfig {
             daemon_enabled: false,
+            scheduled_indexing: false,
             semantic_search_enabled: true,
             semantic_executor: ctx_daemon_cli::SemanticEmbeddingExecutorConfig::http(
                 "http://127.0.0.1:9",
@@ -185,6 +190,7 @@ mod tests {
     fn snapshot_preserves_enabled_local_usage() {
         let config = AppConfig::from_snapshot(HistoryCliConfig {
             daemon_enabled: true,
+            scheduled_indexing: false,
             semantic_search_enabled: false,
             semantic_executor: ctx_daemon_cli::SemanticEmbeddingExecutorConfig::builtin(),
             local_usage_enabled: true,

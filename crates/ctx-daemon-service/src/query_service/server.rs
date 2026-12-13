@@ -1,3 +1,5 @@
+mod core_search;
+mod core_status;
 mod dispatch;
 mod semantic_scan;
 

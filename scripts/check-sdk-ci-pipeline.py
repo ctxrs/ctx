@@ -16,11 +16,8 @@ def require(condition: bool, message: str) -> None:
         raise SDKRouteError(message)
 
 
-LINUX_SDK_INVOCATION = (
-    "bash scripts/check-sdks.sh "
-    "--groups=contracts,typescript,python,go,jvm,dotnet "
-    "--required-groups=contracts,typescript,python,go,jvm,dotnet"
-)
+LINUX_SDK_INVOCATION = "run_parallel_sdk_checks"
+LINUX_SDK_CALL = "\nrun_parallel_sdk_checks\nemit_normal_ci_receipt"
 REQUIRED_COMMANDS = (
     "bash",
     "cc",
@@ -107,6 +104,27 @@ def validate_linux_route(source: str) -> None:
         "Linux CI worker capability inventory changed",
     )
     require(
+        source.count(
+            "bash scripts/check-sdks.sh \\\n    --groups=contracts,typescript,python,jvm,dotnet \\\n    --required-groups=contracts,typescript,python,jvm,dotnet &"
+        )
+        == 1,
+        "Linux CI must retain the parallel non-Bazel SDK lane",
+    )
+    require(
+        len(
+            re.findall(
+                r"(?m)^[ \t]*bash scripts/check-sdks\.sh --groups=go --required-groups=go[ \t]*$",
+                source,
+            )
+        )
+        == 1,
+        "Linux CI must retain one standalone required Go SDK lane",
+    )
+    require(
+        source.count('bash scripts/check.sh "${check_args[@]}"') == 1,
+        "Linux CI must retain the main check gate",
+    )
+    require(
         top_level_commands(source)
         == [
             "init_buildkite_job_tool_env",
@@ -115,7 +133,6 @@ def validate_linux_route(source: str) -> None:
             "configure_bazelisk",
             "print_tool_versions",
             LINUX_SDK_INVOCATION,
-            'bash scripts/check.sh "${check_args[@]}"',
             "emit_normal_ci_receipt",
         ],
         "Linux CI must retain its exact fail-closed execution sequence",
@@ -127,16 +144,20 @@ def validate_sdk_runner(source: str) -> None:
         'all_groups="contracts,typescript,python,go,jvm,swift,dotnet"',
         "check_version typescript Node.js 20.0",
         'run_in_dir "${typescript_root}" npm test --prefix sdks/typescript',
-        "run python3 -m unittest discover -s sdks/python/tests",
+        'python_root="${tmp_dir}/python-repo"',
+        'run_in_dir "${python_root}" env PYTHONDONTWRITEBYTECODE=1 \\\n      python3 -m unittest discover -s sdks/python/tests',
         "//sdks/go:go_sdk_tests",
         "check_version jvm Java 11.0",
         "jvm_test='sdks/jvm/scripts/test'",
-        'run "${jvm_test}"',
+        'jvm_root="${tmp_dir}/jvm-repo"',
+        'run_in_dir "${jvm_root}" "${jvm_test}"',
         'run swift test --package-path sdks/swift --scratch-path "$tmp_dir/swift-build"',
         "check_swift_version 5.9",
         "check_version dotnet .NET 8.0",
-        'run dotnet build "${dotnet_tests}" --configuration Release --nologo',
-        'run dotnet run --project "${dotnet_tests}" --configuration Release --no-build',
+        'dotnet_root="${tmp_dir}/dotnet-repo"',
+        'dotnet_tests_tmp="${dotnet_root}/${dotnet_tests}"',
+        'run dotnet build "${dotnet_tests_tmp}" --configuration Release --nologo',
+        'run dotnet run --project "${dotnet_tests_tmp}" --configuration Release --no-build',
     )
     for required_command in required_commands:
         require(
@@ -176,11 +197,11 @@ def main() -> None:
     ]
     validate(public_ci, sdk_runner)
 
-    sequence = 'bash scripts/check.sh "${check_args[@]}"\nemit_normal_ci_receipt'
+    sequence = "run_parallel_sdk_checks\nemit_normal_ci_receipt"
     expect_rejection(
         "normal CI receipt emitted before checks",
         replace_once(public_ci, sequence,
-                     'emit_normal_ci_receipt\nbash scripts/check.sh "${check_args[@]}"'),
+            "emit_normal_ci_receipt\nrun_parallel_sdk_checks"),
         sdk_runner,
     )
     expect_rejection(
@@ -205,28 +226,31 @@ def main() -> None:
     for name, replacement in (
         ("Linux SDK failures ignored", f"{LINUX_SDK_INVOCATION} || true"),
         ("Linux SDK bypassed by early exit", f"exit 0\n{LINUX_SDK_INVOCATION}"),
-        (
-            "Linux SDK groups made optional",
-            LINUX_SDK_INVOCATION.replace(
-                " --required-groups=contracts,typescript,python,go,jvm,dotnet", ""
-            ),
-        ),
     ):
         expect_rejection(
             name,
-            replace_once(public_ci, LINUX_SDK_INVOCATION, replacement),
+            replace_once(public_ci, LINUX_SDK_CALL, "\n" + replacement + "\nemit_normal_ci_receipt"),
             sdk_runner,
         )
+    expect_rejection(
+        "Linux SDK groups made optional",
+        replace_once(
+            public_ci,
+            "--required-groups=contracts,typescript,python,jvm,dotnet",
+            "",
+        ),
+        sdk_runner,
+    )
     for name, exact_command in (
         ("JVM canonical script replaced", "jvm_test='sdks/jvm/scripts/test'"),
-        ("JVM test removed", 'run "${jvm_test}"'),
+        ("JVM test removed", 'run_in_dir "${jvm_root}" "${jvm_test}"'),
         (
             "Swift test removed",
             'run swift test --package-path sdks/swift --scratch-path "$tmp_dir/swift-build"',
         ),
         (
             ".NET build removed",
-            'run dotnet build "${dotnet_tests}" --configuration Release --nologo',
+            'run dotnet build "${dotnet_tests_tmp}" --configuration Release --nologo',
         ),
     ):
         expect_rejection(

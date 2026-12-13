@@ -135,6 +135,15 @@ pub(crate) use publication::{
     ActiveGenerationPointer, CandidateActivationFence, CandidatePhysicalProof, GenerationSlot,
     PointerPublicationOutcome, GENERATION_WRITER_LOCK_FILE, INDEX_GENERATIONS_DIRECTORY,
 };
+pub fn active_generation_id_from_pointer(root: &std::path::Path) -> Result<Option<String>> {
+    Ok(publication::load_active_generation_pointer(root)?
+        .map(|pointer| pointer.active().generation_id().to_owned()))
+}
+
+pub fn active_generation_has_previous_from_pointer(root: &std::path::Path) -> Result<bool> {
+    Ok(publication::load_active_generation_pointer(root)?
+        .is_some_and(|pointer| pointer.previous().is_some()))
+}
 #[cfg(test)]
 pub(crate) use publication::{
     load_publication_for_metas, manifest_path, physical_integrity_digest, write_manifest,

@@ -29,6 +29,8 @@ use super::super::{
     transport::{daemon_service_endpoint_path, DaemonIpcService, DaemonQueryEndpoint},
     DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION,
 };
+use super::core_search;
+use super::core_status;
 use super::semantic_scan::{self, DaemonSemanticScanCache};
 use super::{
     start_ipc_service_with_request_timeout, AuthenticatedRequest, AuthenticatedRequestHandler,
@@ -408,6 +410,16 @@ impl CtxAuthenticatedRequestHandler {
     }
 
     fn handle_source_refresh(&self, request: &Value) -> Result<SourceRefreshResponse> {
+        if request.get("op").and_then(Value::as_str) == Some("core_search") {
+            return Ok(SourceRefreshResponse::Value(
+                core_search::handle_core_search(&self.data_root, &self.scan_cache, request)?,
+            ));
+        }
+        if request.get("op").and_then(Value::as_str) == Some("core_status") {
+            return Ok(SourceRefreshResponse::Value(
+                core_status::handle_core_status(&self.data_root, &self.scan_cache, request)?,
+            ));
+        }
         if let Some(response) =
             wire::handle_ipc_request(&self.source_refresh, &self.data_root, request)?
         {

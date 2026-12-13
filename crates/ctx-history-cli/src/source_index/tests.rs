@@ -5,14 +5,19 @@ mod semantic_fallback;
 mod semantic_passage;
 mod show_lineage;
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::net::UnixListener;
 use std::{
     cell::Cell,
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
+    thread,
 };
 
 use ctx_daemon_cli::SourceBackedRefreshMode;
@@ -78,9 +83,105 @@ fn search_projection_keeps_machine_and_verbose_ids_full() {
     assert!(!super::search::compact_search_projection(true, true));
 }
 
+#[cfg(unix)]
+#[test]
+fn daemon_cached_cli_search_matches_cold_json_and_observation() {
+    let temp = tempdir().unwrap();
+    write_test_generation(temp.path());
+    let mut args = lexical_search_args();
+    args.format = JsonOutputFormat::Json;
+    args.provider = None;
+    args.include_current_session = false;
+
+    let (mut cold_ui, cold_stdout) = test_ui();
+    let mut cold_usage = CliUsage::excluded();
+    let mut cold_observation = None;
+    run_search(
+        args.clone(),
+        temp.path().to_path_buf(),
+        history_snapshot(false, false),
+        &mut cold_usage,
+        &mut cold_ui,
+        |observation| cold_observation = Some(observation),
+    )
+    .unwrap();
+    let cold_value: Value = serde_json::from_slice(&cold_stdout.bytes()).unwrap();
+
+    let daemon_root = temp.path().join("daemon");
+    fs::create_dir_all(&daemon_root).unwrap();
+    fs::set_permissions(&daemon_root, fs::Permissions::from_mode(0o700)).unwrap();
+    let socket_path = daemon_root.join("search-parity.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    let token = "search-parity-test-token-0123456789012345";
+    let endpoint = daemon_root.join("source-refresh-endpoint.json");
+    fs::write(
+        &endpoint,
+        serde_json::json!({
+            "schema_version": 1,
+            "transport": "unix",
+            "path": socket_path,
+            "token": token,
+            "pid": std::process::id(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+    let response = serde_json::json!({
+        "ok": true,
+        "cached": true,
+        "value": cold_value,
+    });
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = String::new();
+        stream.read_to_string(&mut request).unwrap();
+        assert!(request.contains("core_search"));
+        writeln!(stream, "{}", response).unwrap();
+    });
+
+    // Remove the on-disk active generation pointer so a silent fallback to disk fails.
+    let active_pointer =
+        ctx_history_refresh::source_backed_index_root(temp.path()).join("active-generation.json");
+    if active_pointer.exists() {
+        fs::remove_file(&active_pointer).unwrap();
+    }
+    let (mut warm_ui, warm_stdout) = test_ui();
+    let mut warm_usage = CliUsage::excluded();
+    let mut warm_observation = None;
+    run_search(
+        args,
+        temp.path().to_path_buf(),
+        history_snapshot(true, false),
+        &mut warm_usage,
+        &mut warm_ui,
+        |observation| warm_observation = Some(observation),
+    )
+    .unwrap();
+    server.join().unwrap();
+
+    assert_eq!(
+        serde_json::from_slice::<Value>(&warm_stdout.bytes()).unwrap(),
+        cold_value
+    );
+    let cold_observation = cold_observation.unwrap();
+    let warm_observation = warm_observation.unwrap();
+    assert_eq!(
+        warm_observation.backend_effective,
+        cold_observation.backend_effective
+    );
+    assert_eq!(warm_observation.result_count, cold_observation.result_count);
+    assert_eq!(
+        warm_observation.citation_count,
+        cold_observation.citation_count
+    );
+    assert_eq!(warm_observation.zero_result, cold_observation.zero_result);
+}
+
 fn history_config(daemon_enabled: bool, semantic_search_enabled: bool) -> config::AppConfig {
     config::AppConfig::from_snapshot(HistoryCliConfig {
         daemon_enabled,
+        scheduled_indexing: false,
         semantic_search_enabled,
         semantic_executor: ctx_daemon_cli::SemanticEmbeddingExecutorConfig::builtin(),
         local_usage_enabled: false,
@@ -92,6 +193,7 @@ fn history_config(daemon_enabled: bool, semantic_search_enabled: bool) -> config
 fn history_snapshot(daemon_enabled: bool, semantic_search_enabled: bool) -> HistoryCliConfig {
     HistoryCliConfig {
         daemon_enabled,
+        scheduled_indexing: false,
         semantic_search_enabled,
         semantic_executor: ctx_daemon_cli::SemanticEmbeddingExecutorConfig::builtin(),
         local_usage_enabled: false,

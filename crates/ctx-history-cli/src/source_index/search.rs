@@ -1,3 +1,4 @@
+mod daemon_cache;
 mod snapshot;
 pub use snapshot::{cli_snapshot_search, mcp_search_with_compact, normalize_mcp_search_request};
 
@@ -52,6 +53,7 @@ use ctx_history_read_application::{RetainedPeerRead, SearchBackend};
 pub(in crate::source_index) use hydration::SearchPresentation;
 use observation::{
     initial_search_observation, observed_refresh_for_search, search_existing_generation_with_port,
+    search_refresh_status,
 };
 #[cfg(test)]
 pub(super) use query::resolve_source_search_backend;
@@ -418,6 +420,27 @@ fn run_search_inner<P: HistorySemanticPort>(
         semantic_weight,
         policy.semantic,
     );
+    if !needs_semantic && refresh_mode != RefreshArg::Wait {
+        if let Some((value, context)) = daemon_cached_lexical_search(
+            request,
+            requested_backend,
+            &data_root,
+            json_output,
+            verbose,
+            &config,
+            refresh_mode,
+        )? {
+            return render_daemon_cached_search(
+                value,
+                json_output,
+                verbose,
+                local_usage,
+                ui,
+                observation,
+                context,
+            );
+        }
+    }
     if should_wait_for_daemon_query_service(refresh_mode, config.daemon.enabled) && needs_semantic {
         let _ = wait_for_daemon_query_service_cancellable(&data_root, Duration::from_secs(3))?;
     }
@@ -552,6 +575,8 @@ fn run_search_inner<P: HistorySemanticPort>(
     local_usage.set_measured_output_bytes(output_bytes);
     Ok(())
 }
+
+use daemon_cache::{daemon_cached_lexical_search, render_daemon_cached_search};
 
 pub(super) fn search_needs_semantic_evidence(
     request: &SourceSearchRequest,

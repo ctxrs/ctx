@@ -30,6 +30,7 @@ impl HistoryConfigSnapshotPort for CliHistoryConfigSnapshot<'_> {
     fn snapshot(&self) -> HistoryCliConfig {
         HistoryCliConfig {
             daemon_enabled: self.config.indexing_runs_daemon(),
+            scheduled_indexing: self.config.indexing.mode == config::IndexingMode::Scheduled,
             semantic_search_enabled: self.config.semantic_search_enabled(),
             semantic_executor: self.config.semantic_embedding_executor().clone(),
             local_usage_enabled: self.config.local_usage.enabled,

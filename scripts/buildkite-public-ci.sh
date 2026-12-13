@@ -208,6 +208,28 @@ print_tool_versions() {
   zip --version
 }
 
+run_parallel_sdk_checks() {
+  local sdk_status=0
+  local ci_status=0
+  bash scripts/check-sdks.sh \
+    --groups=contracts,typescript,python,jvm,dotnet \
+    --required-groups=contracts,typescript,python,jvm,dotnet &
+  local sdk_pid=$!
+  if bash scripts/check.sh "${check_args[@]}"; then
+    ci_status=0
+  else
+    ci_status=$?
+  fi
+  if wait "${sdk_pid}"; then
+    sdk_status=0
+  else
+    sdk_status=$?
+  fi
+  (( ci_status == 0 )) || return "${ci_status}"
+  (( sdk_status == 0 )) || return "${sdk_status}"
+  bash scripts/check-sdks.sh --groups=go --required-groups=go
+}
+
 emit_normal_ci_receipt() {
 if [[ "${check_args[*]}" == "--mode=ci" || "${check_args[*]}" == "--mode ci" ]]; then
   python3 - <<'CI_RECEIPT'
@@ -228,9 +250,9 @@ preflight_release_test_authority
 require_preinstalled_tools
 configure_bazelisk
 print_tool_versions
-bash scripts/check-sdks.sh --groups=contracts,typescript,python,go,jvm,dotnet --required-groups=contracts,typescript,python,go,jvm,dotnet
 # Rust SDK compilation and tests remain authoritative native targets in every
-# check.sh mode; the direct gate above owns the other Linux SDK toolchains,
-# including the Linux-specific .NET process-tree implementation.
-bash scripts/check.sh "${check_args[@]}"
+# check.sh mode. The non-Bazel SDK checks are independent of the workspace
+# build, so run them beside the main gate. The Go SDK remains in the Bazel
+# lane because it shares the Bazel output base with check.sh.
+run_parallel_sdk_checks
 emit_normal_ci_receipt
