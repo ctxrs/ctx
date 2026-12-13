@@ -265,7 +265,11 @@ if contains_group "${selected_groups}" python; then
   elif ! command -v python3 >/dev/null 2>&1; then
     unavailable python 'python3 unavailable'
   elif check_version python Python 3.10 "$(python3 --version 2>&1)"; then
-    run python3 -m unittest discover -s sdks/python/tests
+    python_root="${tmp_dir}/python-repo"
+    mkdir -p "${python_root}/sdks"
+    cp -R sdks/python "${python_root}/sdks/"
+    run_in_dir "${python_root}" env PYTHONDONTWRITEBYTECODE=1 \
+      python3 -m unittest discover -s sdks/python/tests
   fi
 fi
 
@@ -297,7 +301,10 @@ if contains_group "${selected_groups}" jvm; then
   fi
   if [[ -n "${jvm_test}" ]] \
     && check_version jvm Java 11.0 "$(javac -version 2>&1)"; then
-    run "${jvm_test}"
+    jvm_root="${tmp_dir}/jvm-repo"
+    mkdir -p "${jvm_root}/sdks"
+    cp -R sdks/jvm "${jvm_root}/sdks/"
+    run_in_dir "${jvm_root}" "${jvm_test}"
   fi
 fi
 
@@ -318,8 +325,12 @@ if contains_group "${selected_groups}" dotnet; then
   elif ! command -v dotnet >/dev/null 2>&1; then
     unavailable dotnet 'dotnet unavailable'
   elif check_version dotnet .NET 8.0 "$(dotnet --version 2>&1)"; then
-    run dotnet build "${dotnet_tests}" --configuration Release --nologo
-    run dotnet run --project "${dotnet_tests}" --configuration Release --no-build
+    dotnet_root="${tmp_dir}/dotnet-repo"
+    mkdir -p "${dotnet_root}/sdks"
+    cp -R sdks/dotnet "${dotnet_root}/sdks/"
+    dotnet_tests_tmp="${dotnet_root}/${dotnet_tests}"
+    run dotnet build "${dotnet_tests_tmp}" --configuration Release --nologo
+    run dotnet run --project "${dotnet_tests_tmp}" --configuration Release --no-build
   fi
 fi
 

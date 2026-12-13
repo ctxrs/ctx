@@ -12,52 +12,22 @@ use serde_json::{json, Value};
 
 use crate::{compact_json, composition::DaemonRuntimeConfig};
 
+mod daemon_cache;
 mod diagnostics;
+use daemon_cache::{
+    attach_catch_up_status, builtin_throttling_report, cached_core_status, catalog_report,
+    refresh_diagnostic_totals, source_daemon_report, typed_unavailable_with_error,
+    validate_public_semantic_counter, PublicSemanticDocumentCounts,
+};
 use diagnostics::refresh_diagnostics_report;
 
 use super::paths_status::{
-    daemon_core_refresh_job_path, daemon_report_with_config, daemon_semantic_job_path,
-    read_daemon_job_status,
+    daemon_core_refresh_job_path, daemon_semantic_job_path, read_daemon_job_status,
 };
 
 const SEARCH_DIRECTORY: &str = "search";
 const LEXICAL_DIRECTORY: &str = "lexical";
 const MAX_SAFE_PUBLIC_JSON_COUNTER: u64 = (1_u64 << 53) - 1;
-
-#[derive(Clone, Copy)]
-struct PublicSemanticDocumentCounts {
-    semantic_documents: u64,
-    projected_documents: u64,
-    filtered_documents: u64,
-}
-
-impl PublicSemanticDocumentCounts {
-    fn new(semantic_documents: u64, projected_documents: u64) -> Result<Self> {
-        let semantic_documents =
-            validate_public_semantic_counter("semantic_documents", semantic_documents)?;
-        let projected_documents =
-            validate_public_semantic_counter("projected_documents", projected_documents)?;
-        let filtered_documents = semantic_documents
-            .checked_sub(projected_documents)
-            .ok_or_else(|| anyhow::anyhow!("projected_documents exceeds semantic_documents"))?;
-        let filtered_documents =
-            validate_public_semantic_counter("filtered_documents", filtered_documents)?;
-        Ok(Self {
-            semantic_documents,
-            projected_documents,
-            filtered_documents,
-        })
-    }
-}
-
-fn validate_public_semantic_counter(field: &'static str, value: u64) -> Result<u64> {
-    if value > MAX_SAFE_PUBLIC_JSON_COUNTER {
-        return Err(anyhow::anyhow!(
-            "{field} exceeds maximum {MAX_SAFE_PUBLIC_JSON_COUNTER}"
-        ));
-    }
-    Ok(value)
-}
 
 pub struct SourceEpochStatus {
     pub initialized: bool,
@@ -78,13 +48,45 @@ pub fn source_epoch_status_report(
     let current_policy = current_source_generation_policy();
     let current_policy_hash = current_source_generation_policy_hash()?;
     let refresh_job = read_daemon_job_status(&daemon_core_refresh_job_path(data_root));
-    let (lexical, index) = lexical_report(
+    let current_policy = serde_json::to_value(&current_policy)?;
+    let cached = cached_core_status(
         data_root,
-        refresh_job.as_ref(),
+        config,
+        &current_policy,
         &current_policy_hash,
-        serde_json::to_value(&current_policy)?,
-        config.daemon.enabled,
+        refresh_job.as_ref(),
     );
+    let (mut lexical, index) = if let Some(cached) = cached.as_ref() {
+        (cached.lexical.clone(), None)
+    } else {
+        lexical_report(
+            data_root,
+            refresh_job.as_ref(),
+            &current_policy_hash,
+            current_policy,
+            config.daemon.enabled,
+        )
+    };
+    if cached.is_some() {
+        let request_state = refresh_job
+            .as_ref()
+            .and_then(|job| job.get("request_state"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let published_generation = refresh_job
+            .as_ref()
+            .and_then(|job| job.get("published_generation"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        lexical["request_state"] = request_state;
+        lexical["published_generation"] = published_generation.clone();
+        lexical["generation_matches"] = lexical
+            .get("generation_id")
+            .and_then(Value::as_str)
+            .zip(published_generation.as_str())
+            .map(|(generation, published)| generation == published)
+            .map_or(Value::Null, Value::Bool);
+    }
     let admitted_index = matches!(
         lexical.get("status").and_then(Value::as_str),
         Some("ready" | "rebuilding" | "awaiting_upgrade")
@@ -92,21 +94,51 @@ pub fn source_epoch_status_report(
     .then_some(index.as_ref())
     .flatten();
     let history_epoch = history_epoch_report(&lexical, admitted_index);
-    let initialized = admitted_index.is_some();
+    let initialized = admitted_index.is_some()
+        || lexical
+            .get("generation_id")
+            .and_then(Value::as_str)
+            .is_some();
     let archive_sources_only = admitted_index
         .map(VerifiedIndex::try_manifest)
         .transpose()?
-        .is_some_and(|manifest| {
+        .map(|manifest| {
             manifest
                 .sources
                 .iter()
                 .all(|source| source.observation().source().source_format() == "ctx_archive_v1")
+        })
+        .or_else(|| cached.as_ref().map(|cached| cached.archive_sources_only))
+        .unwrap_or(false);
+    let generation_id = index
+        .as_ref()
+        .map(|index| index.generation_id().to_owned())
+        .or_else(|| {
+            lexical
+                .get("generation_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
         });
-    let generation_id = index.as_ref().map(|index| index.generation_id().to_owned());
-    let admitted_generation_id = admitted_index.map(|index| index.generation_id().to_owned());
+    let admitted_generation_id = admitted_index
+        .map(|index| index.generation_id().to_owned())
+        .or_else(|| {
+            lexical
+                .get("generation_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        });
     let daemon = source_daemon_report(data_root, config);
-    let catalog = catalog_report(admitted_generation_id.as_deref(), admitted_index);
-    let mut semantic = semantic_report(data_root, config, admitted_index);
+    let mut catalog = catalog_report(admitted_generation_id.as_deref(), admitted_index);
+    if let Some(cached) = cached.as_ref() {
+        catalog["certified_sources"] = json!(cached.indexed_sources);
+    }
+    let mut semantic = semantic_report(
+        data_root,
+        config,
+        admitted_index,
+        lexical.get("generation_id").and_then(Value::as_str),
+        cached.as_ref().map(|cached| cached.semantic_documents),
+    );
     // Projection readiness and a background failure are independent facts.
     // Keep the projection inventory, but do not call a failed startup progress.
     if semantic.get("enabled").and_then(Value::as_bool) == Some(true) {
@@ -134,18 +166,34 @@ pub fn source_epoch_status_report(
         &daemon,
         semantic_job.as_ref(),
     );
-    let mut health = admitted_index.map(history_health_report).transpose()?;
+    let mut health = if let Some(cached) = cached.as_ref() {
+        Some(cached.health.clone())
+    } else {
+        admitted_index.map(history_health_report).transpose()?
+    };
     if let Some(health) = health.as_mut() {
         let (source_failures, rejected_records) = refresh_diagnostic_totals(&refresh);
         health.record_refresh_diagnostics(source_failures, rejected_records);
     }
 
-    let indexed_items = admitted_index.map(VerifiedIndex::document_count);
-    let indexed_events = indexed_items;
-    let indexed_sources = admitted_index.map(|index| index.certified_source_count() as u64);
-    let indexed_sessions = admitted_index
-        .map(|index| index.session_count())
-        .transpose()?;
+    let indexed_items = cached
+        .as_ref()
+        .map(|cached| cached.indexed_items)
+        .or_else(|| admitted_index.map(VerifiedIndex::document_count));
+    let indexed_events = cached
+        .as_ref()
+        .map(|cached| cached.indexed_events)
+        .or(indexed_items);
+    let indexed_sources = cached
+        .as_ref()
+        .map(|cached| cached.indexed_sources)
+        .or_else(|| admitted_index.map(|index| index.certified_source_count() as u64));
+    let indexed_sessions = match cached.as_ref().map(|cached| cached.indexed_sessions) {
+        Some(indexed_sessions) => Some(indexed_sessions),
+        None => admitted_index
+            .map(VerifiedIndex::session_count)
+            .transpose()?,
+    };
 
     let mut report = compact_json(json!({
         "schema_version": 3,
@@ -196,34 +244,6 @@ pub fn source_epoch_status_report(
         archive_sources_only,
         report,
     })
-}
-
-fn refresh_diagnostic_totals(refresh: &Value) -> (u64, u64) {
-    let diagnostics = refresh.get("diagnostics");
-    (
-        diagnostics
-            .and_then(|value| value.get("source_failure_total"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        diagnostics
-            .and_then(|value| value.get("rejected_record_total"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-    )
-}
-
-fn attach_catch_up_status(report: &mut Value, status: Option<Value>) {
-    if let Some(status) = status {
-        report["catch_up"] = status;
-    }
-}
-
-fn source_daemon_report(data_root: &Path, config: &DaemonRuntimeConfig) -> Value {
-    let mut daemon = daemon_report_with_config(data_root, true, config);
-    if let Some(jobs) = daemon.get_mut("jobs").and_then(Value::as_object_mut) {
-        jobs.retain(|name, _| matches!(name.as_str(), "core_refresh" | "semantic_index"));
-    }
-    daemon
 }
 
 #[cfg(test)]
@@ -451,7 +471,7 @@ fn history_epoch_report(lexical: &Value, index: Option<&VerifiedIndex>) -> Value
         "status": lexical.get("status"),
         "reason": lexical.get("reason"),
         "activation_authority": "verified_lexical_generation",
-        "lexical_generation_id": index.map(VerifiedIndex::generation_id),
+        "lexical_generation_id": index.map(VerifiedIndex::generation_id).or_else(|| lexical.get("generation_id").and_then(Value::as_str)),
         "generation_path": lexical.get("path"),
     }))
 }
@@ -744,26 +764,38 @@ fn lexical_upgrade_report(
     value
 }
 
-fn catalog_report(generation_id: Option<&str>, index: Option<&VerifiedIndex>) -> Value {
-    compact_json(json!({
-        "status": if generation_id.is_some() { "ready" } else { "pending" },
-        "reason": if generation_id.is_some() { None } else { Some("core_generation_pending") },
-        "authority": "automatic_provider_registry",
-        "explicit_import_authority": "request_scoped_overlay",
-        "persisted_explicit_roots": false,
-        "generation_id": generation_id,
-        "certified_sources": index.map(VerifiedIndex::certified_source_count),
-    }))
-}
-
 fn semantic_report(
     data_root: &Path,
     config: &DaemonRuntimeConfig,
     index: Option<&VerifiedIndex>,
+    generation_id: Option<&str>,
+    semantic_documents: Option<u64>,
 ) -> Value {
     let enabled = config.semantic_search_enabled();
     let path = source_backed_semantic_vector_path(data_root);
-    let Some(index) = index else {
+    let generation_id = index.map(VerifiedIndex::generation_id).or(generation_id);
+    let semantic_documents = match index
+        .map(VerifiedIndex::semantic_eligible_event_count)
+        .transpose()
+    {
+        Ok(Some(semantic_documents)) => Some(semantic_documents),
+        Ok(None) => semantic_documents,
+        Err(error) => {
+            return compact_json(json!({
+                "status": "unavailable",
+                "reason": "semantic_count_failed",
+                "enabled": enabled,
+                "config_source": config.semantic_search_source(),
+                "builtin_throttling": builtin_throttling_report(config),
+                "flat_f32": typed_unavailable_with_error(
+                    "semantic_count_failed",
+                    path,
+                    error.into(),
+                ),
+            }));
+        }
+    };
+    if index.is_none() && semantic_documents.is_none() {
         return compact_json(json!({
             "status": if enabled { "pending" } else { "disabled" },
             "reason": if enabled {
@@ -780,7 +812,7 @@ fn semantic_report(
                 "path": path,
             },
         }));
-    };
+    }
     if !path.exists() {
         return compact_json(json!({
             "status": if enabled { "pending" } else { "disabled" },
@@ -800,7 +832,7 @@ fn semantic_report(
                     "semantic_disabled"
                 },
                 "path": path,
-                "core_generation_id": index.generation_id(),
+                "core_generation_id": generation_id,
             },
         }));
     }
@@ -825,11 +857,11 @@ fn semantic_report(
         }
     };
     let flat_f32 = match SemanticVectorStore::open_read_only(&path, &contract) {
-        Ok(Some(store)) => match index.semantic_eligible_event_count() {
-            Ok(semantic_documents) => {
+        Ok(Some(store)) => match semantic_documents {
+            Some(semantic_documents) => {
                 match validate_public_semantic_counter("semantic_documents", semantic_documents) {
                     Ok(semantic_documents) => match store.source_backed_generation_readiness_exact(
-                        index.generation_id(),
+                        generation_id.unwrap_or_default(),
                         semantic_documents,
                     ) {
                         Ok(SourceBackedGenerationReadiness::Ready {
@@ -852,7 +884,7 @@ fn semantic_report(
                                     "status": "ready",
                                     "reason": Value::Null,
                                     "path": path,
-                                    "core_generation_id": index.generation_id(),
+                                    "core_generation_id": generation_id,
                                     "semantic_documents": counts.semantic_documents,
                                     "projected_documents": counts.projected_documents,
                                     "filtered_documents": counts.filtered_documents,
@@ -875,7 +907,7 @@ fn semantic_report(
                                     "status": "ready",
                                     "reason": Value::Null,
                                     "path": path,
-                                    "core_generation_id": index.generation_id(),
+                                    "core_generation_id": generation_id,
                                     "semantic_documents": counts.semantic_documents,
                                     "projected_documents": counts.projected_documents,
                                     "filtered_documents": counts.filtered_documents,
@@ -896,7 +928,7 @@ fn semantic_report(
                             "status": "pending",
                             "reason": "generation_not_acknowledged",
                             "path": path,
-                            "core_generation_id": index.generation_id(),
+                            "core_generation_id": generation_id,
                             "semantic_documents": semantic_documents,
                         })),
                         Err(error) => {
@@ -908,13 +940,18 @@ fn semantic_report(
                     }
                 }
             }
-            Err(error) => typed_unavailable_with_error("semantic_count_failed", path, error.into()),
+            None => compact_json(json!({
+                "status": "pending",
+                "reason": "semantic_count_unavailable",
+                "path": path,
+                "core_generation_id": generation_id,
+            })),
         },
         Ok(None) => compact_json(json!({
             "status": "pending",
             "reason": "projection_control_missing",
             "path": path,
-            "core_generation_id": index.generation_id(),
+            "core_generation_id": generation_id,
         })),
         Err(error) => typed_unavailable_with_error("flat_f32_open_failed", path, error),
     };
@@ -940,28 +977,9 @@ fn semantic_report(
     }))
 }
 
-fn builtin_throttling_report(config: &DaemonRuntimeConfig) -> Value {
-    json!({
-        "configured": config.semantic_builtin_throttling_configured(),
-        "effective": config.semantic_builtin_throttling_effective(),
-        "config_source": config.semantic_builtin_throttling_source(),
-        "reason": config.semantic_builtin_throttling_reason(),
-    })
-}
-
+#[cfg(test)]
+#[path = "source_status_parity_tests.rs"]
+mod parity_tests;
 #[cfg(test)]
 #[path = "source_status_tests.rs"]
 mod tests;
-
-fn typed_unavailable_with_error(
-    reason: &'static str,
-    path: impl AsRef<Path>,
-    error: anyhow::Error,
-) -> Value {
-    compact_json(json!({
-        "status": "unavailable",
-        "reason": reason,
-        "path": path.as_ref(),
-        "last_error": format!("{error:#}"),
-    }))
-}

@@ -77,6 +77,7 @@ impl HistoryConfigSnapshotPort for Config {
     fn snapshot(&self) -> HistoryCliConfig {
         HistoryCliConfig {
             daemon_enabled: false,
+            scheduled_indexing: false,
             semantic_search_enabled: false,
             semantic_executor: Default::default(),
             local_usage_enabled: false,

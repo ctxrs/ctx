@@ -119,6 +119,19 @@ impl<'index> PinnedHistoryQuery<'index> {
             presentations,
         })
     }
+
+    /// Executes a query for an outer process that does not need the internal
+    /// work receipt. The daemon uses this boundary to keep its IPC adapter
+    /// independent from CLI observation details.
+    pub fn search_for_daemon<P: HistorySemanticPort>(
+        &self,
+        plan: PlannedSearch,
+        active_session: Option<&ActiveSessionExclusion>,
+        semantic_port: &P,
+    ) -> anyhow::Result<SearchQueryResult> {
+        self.search(plan, active_session, semantic_port)
+            .map_err(|error| anyhow::anyhow!("{}", error.error))
+    }
 }
 
 #[derive(Debug, Clone)]

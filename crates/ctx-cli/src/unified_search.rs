@@ -275,6 +275,7 @@ fn history_query(args: SearchArgs, data_root: Option<PathBuf>) -> Result<Value> 
         &root,
         ctx_history_cli::HistoryCliConfig {
             daemon_enabled: false,
+            scheduled_indexing: false,
             semantic_search_enabled: false,
             semantic_executor: config.semantic_embedding_executor().clone(),
             local_usage_enabled: false,

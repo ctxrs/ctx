@@ -18,6 +18,10 @@ pub fn utc_now() -> DateTime<Utc> {
     DateTime::<Utc>::from(SystemTime::now())
 }
 
+pub fn utc_now_rfc3339_millis() -> String {
+    utc_now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
 pub fn compute_payload_hash(
     payload: &serde_json::Value,
 ) -> std::result::Result<String, serde_json::Error> {

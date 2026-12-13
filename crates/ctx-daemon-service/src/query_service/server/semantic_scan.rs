@@ -5,6 +5,7 @@ use std::{
 
 use anyhow::{anyhow, Result};
 use ctx_history_index::{
+    active_generation_has_previous_from_pointer, active_generation_id_from_pointer,
     CompiledSearchFilter, EventSearchFilters, SemanticFilterProjection, VerifiedIndex,
 };
 use ctx_history_refresh::source_backed_index_root;
@@ -27,6 +28,28 @@ struct CachedGenerationState {
     core_generation_id: String,
     index: Arc<VerifiedIndex>,
     projections: Vec<(EventSearchFilters, Arc<SemanticFilterProjection>)>,
+    indexed_sessions: u64,
+    indexed_events: u64,
+    indexed_messages: u64,
+    indexed_tool_calls: u64,
+    semantic_documents: u64,
+    certified_sources: usize,
+    archive_provenance_required: bool,
+    archive_sources_only: bool,
+    manifest: Arc<ctx_history_index::GenerationManifest>,
+}
+
+#[derive(Clone)]
+pub(super) struct CachedGenerationMetadata {
+    pub(super) indexed_sessions: u64,
+    pub(super) indexed_events: u64,
+    pub(super) indexed_messages: u64,
+    pub(super) indexed_tool_calls: u64,
+    pub(super) semantic_documents: u64,
+    pub(super) certified_sources: usize,
+    pub(super) archive_provenance_required: bool,
+    pub(super) archive_sources_only: bool,
+    pub(super) manifest: Arc<ctx_history_index::GenerationManifest>,
 }
 
 impl DaemonSemanticScanCache {
@@ -39,7 +62,7 @@ impl DaemonSemanticScanCache {
             .map(|state| state.core_generation_id.clone())
     }
 
-    fn index_for_generation(
+    pub(super) fn index_for_generation(
         &self,
         data_root: &Path,
         core_generation_id: &str,
@@ -79,6 +102,23 @@ impl DaemonSemanticScanCache {
             return Ok(None);
         }
         let index = Arc::new(opened);
+        let manifest = index.try_manifest()?;
+        let metadata =
+            CachedGenerationMetadata {
+                indexed_sessions: index.session_count()?,
+                indexed_events: index.document_count(),
+                indexed_messages: index.event_type_count("message")?,
+                indexed_tool_calls: index.event_type_count("tool_call")?,
+                semantic_documents: index.semantic_eligible_event_count()?,
+                certified_sources: manifest.sources.len(),
+                archive_provenance_required: manifest.sources.iter().any(|source| {
+                    source.observation().source().source_format() == "ctx_archive_v1"
+                }),
+                archive_sources_only: manifest.sources.iter().all(|source| {
+                    source.observation().source().source_format() == "ctx_archive_v1"
+                }),
+                manifest: Arc::new(manifest.clone()),
+            };
         let mut guard = self
             .state
             .lock()
@@ -93,8 +133,53 @@ impl DaemonSemanticScanCache {
             core_generation_id: core_generation_id.to_owned(),
             index: Arc::clone(&index),
             projections: Vec::new(),
+            indexed_sessions: metadata.indexed_sessions,
+            indexed_events: metadata.indexed_events,
+            indexed_messages: metadata.indexed_messages,
+            indexed_tool_calls: metadata.indexed_tool_calls,
+            semantic_documents: metadata.semantic_documents,
+            certified_sources: metadata.certified_sources,
+            archive_provenance_required: metadata.archive_provenance_required,
+            archive_sources_only: metadata.archive_sources_only,
+            manifest: Arc::clone(&metadata.manifest),
         });
         Ok(Some(index))
+    }
+
+    pub(super) fn active_generation_id(&self, data_root: &Path) -> Result<Option<String>> {
+        Ok(active_generation_id_from_pointer(
+            &source_backed_index_root(data_root),
+        )?)
+    }
+
+    pub(super) fn retained_peer_available(&self, data_root: &Path) -> Result<bool> {
+        Ok(active_generation_has_previous_from_pointer(
+            &source_backed_index_root(data_root),
+        )?)
+    }
+
+    pub(super) fn metadata_for_generation(
+        &self,
+        core_generation_id: &str,
+    ) -> Option<CachedGenerationMetadata> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard
+            .as_ref()
+            .filter(|state| state.core_generation_id == core_generation_id)?;
+        Some(CachedGenerationMetadata {
+            indexed_sessions: state.indexed_sessions,
+            indexed_events: state.indexed_events,
+            indexed_messages: state.indexed_messages,
+            indexed_tool_calls: state.indexed_tool_calls,
+            semantic_documents: state.semantic_documents,
+            certified_sources: state.certified_sources,
+            archive_provenance_required: state.archive_provenance_required,
+            archive_sources_only: state.archive_sources_only,
+            manifest: Arc::clone(&state.manifest),
+        })
     }
 
     fn filter_projection(

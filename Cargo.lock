@@ -1268,6 +1268,7 @@ dependencies = [
  "ctx-history-core",
  "ctx-history-index",
  "ctx-history-platform",
+ "ctx-history-read-application",
  "ctx-history-refresh",
  "ctx-history-sharing",
  "ctx-semantic-index",

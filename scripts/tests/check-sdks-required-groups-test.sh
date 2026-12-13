@@ -226,9 +226,9 @@ grep -Fxq 'npm test --prefix sdks/typescript' "${log}" \
   || fail 'positive run did not execute TypeScript tests'
 grep -Fq 'swift test --package-path sdks/swift --scratch-path ' "${log}" \
   || fail 'positive run did not execute Swift tests'
-grep -Fxq 'dotnet build sdks/dotnet/tests/Ctx.AgentHistory.Tests/Ctx.AgentHistory.Tests.csproj --configuration Release --nologo' "${log}" \
+grep -Eq '^dotnet build .*/sdks/dotnet/tests/Ctx.AgentHistory.Tests/Ctx.AgentHistory.Tests.csproj --configuration Release --nologo$' "${log}" \
   || fail 'positive run did not compile the .NET test project'
-grep -Fxq 'dotnet run --project sdks/dotnet/tests/Ctx.AgentHistory.Tests/Ctx.AgentHistory.Tests.csproj --configuration Release --no-build' "${log}" \
+grep -Eq '^dotnet run --project .*/sdks/dotnet/tests/Ctx.AgentHistory.Tests/Ctx.AgentHistory.Tests.csproj --configuration Release --no-build$' "${log}" \
   || fail 'positive run did not execute the compiled .NET tests'
 
 make_fixture optional-missing

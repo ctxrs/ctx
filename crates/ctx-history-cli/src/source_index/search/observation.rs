@@ -22,7 +22,7 @@ pub(super) fn initial_search_observation() -> SearchExecutionObservation {
     }
 }
 
-fn search_refresh_status(status: &str) -> SearchRefreshStatus {
+pub(super) fn search_refresh_status(status: &str) -> SearchRefreshStatus {
     match status {
         "existing_generation" => SearchRefreshStatus::ExistingGeneration,
         "daemon_background" => SearchRefreshStatus::DaemonBackground,
