@@ -121,6 +121,10 @@ pub(crate) fn protocol_error(error: &AdapterError) -> ProtocolError {
         AdapterError::Query(QueryError::InvalidBounds) => {
             ProtocolError::new(ErrorClass::Bounds, "query bounds are invalid")
         }
+        AdapterError::Query(QueryError::Bounds) => ProtocolError::new(
+            ErrorClass::Bounds,
+            "attribution query exceeded a hard bound",
+        ),
         AdapterError::Query(QueryError::AttributionLimitExceeded(_)) => ProtocolError::new(
             ErrorClass::Bounds,
             "one blame match exceeded the attribution bound",

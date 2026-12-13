@@ -1,5 +1,6 @@
 //! Local Git authority resolved from checked work-graph records.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -97,56 +98,47 @@ impl GitBlameAuthority for SegmentGraph {
         &self,
         repository: &RepositoryWorktreeIdentity,
     ) -> Result<Vec<CertifiedLiveRoot>, QueryError> {
-        let records = self.merged_records(
+        let repository_id = &repository.repository_id;
+        let worktree_id = repository.worktree_id.as_deref();
+        self.scan_live_roots(
             REPOSITORY_LIVE_ACCESS,
             Lookup::Exact {
                 repository: Some(&repository.repository_id),
                 term: &repository.repository_id,
             },
-        )?;
-        let mut roots = Vec::new();
-        for record in records {
-            if record.repository_id != repository.repository_id
-                || record.subject.repository_id.as_deref()
-                    != Some(repository.repository_id.as_str())
-                || repository.worktree_id.as_ref().is_some_and(|worktree_id| {
-                    record.subject.worktree_id.as_ref() != Some(worktree_id)
-                })
-            {
-                continue;
-            }
-            if let Some(root) = self.root_from_record(&record)? {
-                roots.push(root);
-            }
-        }
-        latest_roots(roots)
+            move |record| {
+                record.repository_id == *repository_id
+                    && record.subject.repository_id.as_deref() == Some(repository_id)
+                    && worktree_id.is_none_or(|worktree| {
+                        record.subject.worktree_id.as_deref() == Some(worktree)
+                    })
+            },
+        )
     }
 
     fn revalidate_certified_live_root(
         &self,
         authorization: &CertifiedLiveRoot,
     ) -> Result<(), QueryError> {
-        let records = self.merged_records(
+        let roots = self.scan_live_roots(
             REPOSITORY_LIVE_ACCESS,
             Lookup::Exact {
                 repository: None,
                 term: &authorization.worktree_resource_id,
             },
+            move |record| {
+                if graph_id(&record.subject).as_deref()
+                    != Ok(authorization.worktree_resource_id.as_str())
+                {
+                    return false;
+                }
+                match record.object.as_ref().map(graph_id) {
+                    Some(Ok(repository)) => repository == authorization.repository_resource_id,
+                    Some(Err(_)) => true,
+                    None => false,
+                }
+            },
         )?;
-        let mut roots = Vec::new();
-        for record in records {
-            if graph_id(&record.subject).as_deref()
-                != Ok(authorization.worktree_resource_id.as_str())
-                || record.object.as_ref().map(graph_id).transpose()?.as_deref()
-                    != Some(authorization.repository_resource_id.as_str())
-            {
-                continue;
-            }
-            if let Some(root) = self.root_from_record(&record)? {
-                roots.push(root);
-            }
-        }
-        let roots = latest_roots(roots)?;
         if roots.as_slice() == [authorization.clone()] {
             Ok(())
         } else {
@@ -156,6 +148,56 @@ impl GitBlameAuthority for SegmentGraph {
 }
 
 impl SegmentGraph {
+    fn scan_live_roots(
+        &self,
+        family_name: &str,
+        lookup: Lookup<'_>,
+        mut matches: impl FnMut(&ServingRecord) -> bool,
+    ) -> Result<Vec<CertifiedLiveRoot>, QueryError> {
+        let latest_observed = RefCell::new(BTreeMap::<(String, String), i64>::new());
+        let seen_roots = RefCell::new(BTreeMap::<RootKey, ()>::new());
+        let mut roots = Vec::new();
+        let mut work = super::merge::QueryWork::new();
+        let mut should_probe = |record: &ServingRecord| {
+            if !matches(record) || !record.grants_live_repository_access() {
+                return false;
+            }
+            let Some(key) = resource_key_from_record(record) else {
+                return true;
+            };
+            should_probe_root(
+                record,
+                latest_observed.borrow().get(&key).copied(),
+                &seen_roots,
+            )
+        };
+        self.scan_selected_records_reverse_with_work(
+            family_name,
+            lookup,
+            &mut work,
+            &mut should_probe,
+            &mut |record| {
+                if let Some(root) = self.root_from_record(&record)? {
+                    let key = (
+                        root.worktree_resource_id.clone(),
+                        root.repository_resource_id.clone(),
+                    );
+                    latest_observed
+                        .borrow_mut()
+                        .entry(key)
+                        .and_modify(|latest| *latest = (*latest).max(root.observed_at_unix_ms))
+                        .or_insert(root.observed_at_unix_ms);
+                    seen_roots
+                        .borrow_mut()
+                        .insert(root_key_from_record(&record, root.observed_at_unix_ms), ());
+                    roots.push(root);
+                }
+                Ok(super::merge::ScanControl::Continue)
+            },
+        )?;
+        latest_roots(roots)
+    }
+
     fn root_from_record(
         &self,
         record: &ServingRecord,
@@ -206,13 +248,59 @@ impl SegmentGraph {
     }
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct RootKey {
-    worktree_resource_id: String,
-    repository_resource_id: String,
-    path: PathBuf,
-    fingerprint: String,
-    observed_at_unix_ms: i64,
+type RootKey = (String, String, PathBuf, String, i64);
+
+fn observed_at(record: &ServingRecord) -> Option<i64> {
+    match record.attributes.get("observed_at_unix_ms") {
+        Some(AttributeValue::Integer(value)) => Some(*value),
+        _ => None,
+    }
+}
+
+fn resource_key_from_record(record: &ServingRecord) -> Option<(String, String)> {
+    Some((
+        graph_id(&record.subject).ok()?,
+        graph_id(record.object.as_ref()?).ok()?,
+    ))
+}
+
+fn should_probe_root(
+    record: &ServingRecord,
+    latest: Option<i64>,
+    seen: &RefCell<BTreeMap<RootKey, ()>>,
+) -> bool {
+    let Some(observed) = observed_at(record) else {
+        return true;
+    };
+    match latest {
+        None => true,
+        Some(latest) if observed > latest => true,
+        Some(latest) if observed < latest => false,
+        Some(_) => !seen
+            .borrow()
+            .contains_key(&root_key_from_record(record, observed)),
+    }
+}
+
+fn root_key_from_record(record: &ServingRecord, observed_at_unix_ms: i64) -> RootKey {
+    (
+        record.subject.graph_id().unwrap_or_default(),
+        record
+            .object
+            .as_ref()
+            .and_then(|resource| resource.graph_id().ok())
+            .unwrap_or_default(),
+        PathBuf::from(attribute_string(record, "local_root")),
+        attribute_string(record, "locator_fingerprint"),
+        observed_at_unix_ms,
+    )
+}
+
+fn attribute_string(record: &ServingRecord, key: &str) -> String {
+    match record.attributes.get(key) {
+        Some(AttributeValue::String(value)) => value.clone(),
+        _ => String::new(),
+    }
 }
 
 fn latest_roots(roots: Vec<CertifiedLiveRoot>) -> Result<Vec<CertifiedLiveRoot>, QueryError> {
@@ -235,13 +323,13 @@ fn latest_roots(roots: Vec<CertifiedLiveRoot>) -> Result<Vec<CertifiedLiveRoot>,
         if latest_by_worktree.get(&worktree) != Some(&root.observed_at_unix_ms) {
             continue;
         }
-        let key = RootKey {
-            worktree_resource_id: root.worktree_resource_id.clone(),
-            repository_resource_id: root.repository_resource_id.clone(),
-            path: root.path.clone(),
-            fingerprint: root.security_geometry_fingerprint.clone(),
-            observed_at_unix_ms: root.observed_at_unix_ms,
-        };
+        let key = (
+            root.worktree_resource_id.clone(),
+            root.repository_resource_id.clone(),
+            root.path.clone(),
+            root.security_geometry_fingerprint.clone(),
+            root.observed_at_unix_ms,
+        );
         unique.entry(key).or_insert(root);
     }
     Ok(unique.into_values().collect())

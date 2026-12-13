@@ -232,6 +232,19 @@ pub struct PinnedFlatPage {
     pub continuation: Option<PinnedFlatContinuation>,
 }
 
+pub enum PinnedFlatLookup<'a> {
+    Exact {
+        repository: Option<&'a str>,
+        family: &'a FactFamily,
+        term: &'a str,
+    },
+    Prefix {
+        repository: Option<&'a str>,
+        family: &'a FactFamily,
+        term: &'a str,
+    },
+}
+
 impl PinnedFlatGeneration {
     pub const fn graph_generation(&self) -> u64 {
         self.graph_generation
@@ -250,6 +263,13 @@ impl PinnedFlatGeneration {
         Ok(first_position(&layers))
     }
 
+    pub fn first_reader_reverse(
+        &self,
+    ) -> Result<Option<PinnedFlatPosition>, PinnedFlatGenerationError> {
+        let layers = self.lock_layers()?;
+        Ok(first_reverse_position(&layers))
+    }
+
     pub fn next_reader(
         &self,
         position: PinnedFlatPosition,
@@ -257,6 +277,15 @@ impl PinnedFlatGeneration {
         let layers = self.lock_layers()?;
         validate_position(&layers, position)?;
         Ok(next_position(&layers, position, layers.len()))
+    }
+
+    pub fn previous_reader(
+        &self,
+        position: PinnedFlatPosition,
+    ) -> Result<Option<PinnedFlatPosition>, PinnedFlatGenerationError> {
+        let layers = self.lock_layers()?;
+        validate_position(&layers, position)?;
+        Ok(previous_position(&layers, position))
     }
 
     pub fn scan_strictly_newer_tombstones<E>(
@@ -271,6 +300,9 @@ impl PinnedFlatGeneration {
         for layer in layers.iter_mut().take(position.layer_index) {
             for reader in &mut layer.readers {
                 let planned = reader.tombstone_query_work(owner_keys)?;
+                if planned.probes == 0 {
+                    continue;
+                }
                 if let Err(error) = charge_before_membership(planned) {
                     return Ok(Err(error));
                 }
@@ -301,6 +333,100 @@ impl PinnedFlatGeneration {
                 continuation,
                 super::MAX_QUERY_RESULTS,
             )
+        })
+    }
+
+    pub fn query_lookup_page(
+        &self,
+        position: PinnedFlatPosition,
+        lookup: PinnedFlatLookup<'_>,
+        continuation: Option<&PinnedFlatContinuation>,
+        reverse: bool,
+    ) -> Result<PinnedFlatPage, PinnedFlatGenerationError> {
+        self.query_page(position, continuation, |reader, continuation| {
+            match (lookup, reverse) {
+                (
+                    PinnedFlatLookup::Exact {
+                        repository: Some(repository),
+                        family,
+                        term,
+                    },
+                    false,
+                ) => reader.query_exact_page(
+                    repository,
+                    family,
+                    term,
+                    continuation,
+                    super::MAX_QUERY_RESULTS,
+                ),
+                (
+                    PinnedFlatLookup::Exact {
+                        repository: Some(repository),
+                        family,
+                        term,
+                    },
+                    true,
+                ) => reader.query_exact_page_reverse(
+                    repository,
+                    family,
+                    term,
+                    continuation,
+                    super::MAX_QUERY_RESULTS,
+                ),
+                (
+                    PinnedFlatLookup::Exact {
+                        repository: None,
+                        family,
+                        term,
+                    },
+                    false,
+                ) => reader.query_exact_unscoped_page(
+                    family,
+                    term,
+                    continuation,
+                    super::MAX_QUERY_RESULTS,
+                ),
+                (
+                    PinnedFlatLookup::Exact {
+                        repository: None,
+                        family,
+                        term,
+                    },
+                    true,
+                ) => reader.query_exact_unscoped_page_reverse(
+                    family,
+                    term,
+                    continuation,
+                    super::MAX_QUERY_RESULTS,
+                ),
+                (
+                    PinnedFlatLookup::Prefix {
+                        repository: Some(repository),
+                        family,
+                        term,
+                    },
+                    _,
+                ) => reader.query_prefix_page(
+                    repository,
+                    family,
+                    term,
+                    continuation,
+                    super::MAX_QUERY_RESULTS,
+                ),
+                (
+                    PinnedFlatLookup::Prefix {
+                        repository: None,
+                        family,
+                        term,
+                    },
+                    _,
+                ) => reader.query_prefix_unscoped_page(
+                    family,
+                    term,
+                    continuation,
+                    super::MAX_QUERY_RESULTS,
+                ),
+            }
         })
     }
 
@@ -381,6 +507,14 @@ fn first_position(layers: &[FlatSegmentLayer]) -> Option<PinnedFlatPosition> {
     })
 }
 
+fn first_reverse_position(layers: &[FlatSegmentLayer]) -> Option<PinnedFlatPosition> {
+    let reader_index = layers.first()?.readers.len().checked_sub(1)?;
+    Some(PinnedFlatPosition {
+        layer_index: 0,
+        reader_index,
+    })
+}
+
 fn next_position(
     layers: &[FlatSegmentLayer],
     position: PinnedFlatPosition,
@@ -397,6 +531,24 @@ fn next_position(
     (next_layer < layer_limit).then_some(PinnedFlatPosition {
         layer_index: next_layer,
         reader_index: 0,
+    })
+}
+
+fn previous_position(
+    layers: &[FlatSegmentLayer],
+    position: PinnedFlatPosition,
+) -> Option<PinnedFlatPosition> {
+    if position.reader_index > 0 {
+        return Some(PinnedFlatPosition {
+            layer_index: position.layer_index,
+            reader_index: position.reader_index - 1,
+        });
+    }
+    let layer_index = position.layer_index + 1;
+    let layer = layers.get(layer_index)?;
+    Some(PinnedFlatPosition {
+        layer_index,
+        reader_index: layer.readers.len().checked_sub(1)?,
     })
 }
 

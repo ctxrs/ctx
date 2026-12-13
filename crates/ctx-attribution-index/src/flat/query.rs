@@ -54,7 +54,11 @@ impl QueryState {
         self.results.push(record);
     }
 
-    pub fn into_page(self, next: Option<(usize, Option<Vec<u8>>, usize)>) -> FlatQueryPage {
+    pub fn into_page(
+        self,
+        next: Option<(usize, Option<Vec<u8>>, usize)>,
+        reverse: bool,
+    ) -> FlatQueryPage {
         let continuation =
             next.map(
                 |(shard_index, key, next_posting_index)| FlatQueryContinuation {
@@ -62,6 +66,7 @@ impl QueryState {
                     key,
                     next_posting_index,
                     postings_scanned: self.postings_scanned,
+                    reverse,
                     first_repository_id: self.first_repository_id.clone(),
                     repository_ambiguous: self.repository_ambiguous,
                 },

@@ -361,6 +361,7 @@ impl QueryBounds {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueryError {
     InvalidBounds,
+    Bounds,
     InvalidRequest(String),
     TargetNotFound(ResourceKind),
     RepositorySelectorNotFound,

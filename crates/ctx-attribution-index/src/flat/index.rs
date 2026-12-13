@@ -153,6 +153,13 @@ pub fn first_candidate_shard(directory: &Directory, key: &[u8]) -> Option<usize>
     (index < directory.fst_shards.len()).then_some(index)
 }
 
+pub fn last_candidate_shard(directory: &Directory, key: &[u8]) -> Option<usize> {
+    directory
+        .fst_shards
+        .partition_point(|shard| shard.first_key.as_slice() <= key)
+        .checked_sub(1)
+}
+
 pub fn shard_intersects(descriptor: &FstShardDescriptor, prefix: &[u8], exact: bool) -> bool {
     if exact {
         descriptor.first_key.as_slice() <= prefix && prefix <= descriptor.last_key.as_slice()

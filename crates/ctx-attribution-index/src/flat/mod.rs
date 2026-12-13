@@ -28,9 +28,9 @@ mod writer;
 #[cfg(test)]
 use codec::{add_frame_bytes, canonical_json};
 use codec::{
-    canonical_record_order, index_key, index_key_prefix, read_posting_page, tracked_read,
-    unscoped_index_key, unscoped_index_key_prefix, validate_limit, validate_repository_scope,
-    write_canonical_frame,
+    canonical_record_order, index_key, index_key_prefix, read_posting_page,
+    read_posting_page_reverse, tracked_read, unscoped_index_key, unscoped_index_key_prefix,
+    validate_limit, validate_repository_scope, write_canonical_frame,
 };
 use format::{
     Directory, FstShardDescriptor, Header, Layout, read_u32, read_u64, write_u32, write_u64,
@@ -59,6 +59,7 @@ pub struct FlatRecordWork {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TombstoneQueryWork {
+    pub probes: u64,
     pub pages: u64,
     pub page_bytes: u64,
     pub checked_chunks: u64,
@@ -143,6 +144,7 @@ pub struct FlatQueryContinuation {
     key: Option<Vec<u8>>,
     next_posting_index: usize,
     postings_scanned: usize,
+    reverse: bool,
     first_repository_id: Option<String>,
     repository_ambiguous: bool,
 }
@@ -280,11 +282,24 @@ impl FlatSegmentReader {
         if keys.len() > MAX_QUERY_RESULTS {
             return Err(FlatSegmentError::Bound("tombstone membership keys"));
         }
-        let page_indices = keys
-            .iter()
-            .filter_map(|key| find_tombstone_page(&self.directory, key))
-            .collect::<BTreeSet<_>>();
+        let mut page_indices = BTreeSet::new();
+        let mut probes = 0_u64;
+        for key in keys {
+            if let Some(page_index) = find_tombstone_page(&self.directory, key) {
+                probes = probes
+                    .checked_add(1)
+                    .ok_or(FlatSegmentError::Bound("tombstone query probes"))?;
+                page_indices.insert(page_index);
+            }
+        }
+        let cached_page = self.tombstone_cache.as_ref().map(|(page, _, _)| *page);
+        if let Some(cached_page) = cached_page
+            && page_indices.first().copied() == Some(cached_page)
+        {
+            page_indices.remove(&cached_page);
+        }
         let mut work = TombstoneQueryWork {
+            probes,
             pages: u64::try_from(page_indices.len())
                 .map_err(|_| FlatSegmentError::Bound("tombstone query pages"))?,
             ..TombstoneQueryWork::default()
@@ -433,6 +448,35 @@ impl FlatSegmentReader {
         self.query_page(&key, term.len(), true, &selector, continuation, limit)
     }
 
+    pub fn query_exact_page_reverse(
+        &mut self,
+        repository_id: &str,
+        fact_family: &FactFamily,
+        term: &str,
+        continuation: Option<&FlatQueryContinuation>,
+        limit: usize,
+    ) -> Result<FlatQueryPage, FlatSegmentError> {
+        let key = index_key(repository_id, fact_family, term)?;
+        let selector = QuerySelector::Exact {
+            repository_id,
+            fact_family,
+            term,
+        };
+        self.query_page_reverse(&key, term.len(), &selector, continuation, limit)
+    }
+
+    pub fn query_exact_unscoped_page_reverse(
+        &mut self,
+        fact_family: &FactFamily,
+        term: &str,
+        continuation: Option<&FlatQueryContinuation>,
+        limit: usize,
+    ) -> Result<FlatQueryPage, FlatSegmentError> {
+        let key = unscoped_index_key(fact_family, term)?;
+        let selector = QuerySelector::ExactUnscoped { fact_family, term };
+        self.query_page_reverse(&key, term.len(), &selector, continuation, limit)
+    }
+
     pub fn query_prefix_page(
         &mut self,
         repository_id: &str,
@@ -514,6 +558,7 @@ impl FlatSegmentReader {
                     .key
                     .as_ref()
                     .is_some_and(|key| !key.starts_with(prefix) || (exact && key != prefix))
+                || value.reverse
                 || (value.key.is_none() && (exact || value.next_posting_index != 0)))
         {
             return Err(FlatSegmentError::Corrupt("query continuation scope"));
@@ -522,7 +567,7 @@ impl FlatSegmentReader {
             .map(|value| value.shard_index)
             .or_else(|| first_candidate_shard(&self.directory, prefix))
         else {
-            return Ok(state.into_page(None));
+            return Ok(state.into_page(None, false));
         };
         let mut resume_key = continuation.and_then(|value| value.key.as_deref());
         let mut shards_read = 0_usize;
@@ -537,7 +582,7 @@ impl FlatSegmentReader {
                 break;
             }
             if shards_read == MAX_QUERY_FST_SHARDS_PER_PAGE {
-                return Ok(state.into_page(Some((shard_index, None, 0))));
+                return Ok(state.into_page(Some((shard_index, None, 0)), false));
             }
             shards_read = shards_read
                 .checked_add(1)
@@ -594,7 +639,7 @@ impl FlatSegmentReader {
                             .map(|next| (next, None, 0))
                     };
                     self.store_fst_cache(shard_index, index);
-                    return Ok(state.into_page(next));
+                    return Ok(state.into_page(next, false));
                 }
             }
             if continuation_pending {
@@ -610,7 +655,80 @@ impl FlatSegmentReader {
             shard_index = next;
             resume_key = None;
         }
-        Ok(state.into_page(None))
+        Ok(state.into_page(None, false))
+    }
+
+    fn query_page_reverse(
+        &mut self,
+        key: &[u8],
+        term_bytes: usize,
+        selector: &QuerySelector<'_>,
+        continuation: Option<&FlatQueryContinuation>,
+        limit: usize,
+    ) -> Result<FlatQueryPage, FlatSegmentError> {
+        validate_limit(limit)?;
+        let term_offset = key
+            .len()
+            .checked_sub(term_bytes)
+            .ok_or(FlatSegmentError::Corrupt("query key term offset"))?;
+        let mut state = QueryState::resume(continuation);
+        state.validate_continuation()?;
+        if let Some(value) = continuation
+            && (!value.reverse
+                || value.shard_index >= self.directory.fst_shards.len()
+                || value.key.as_deref() != Some(key)
+                || value.next_posting_index == 0)
+        {
+            return Err(FlatSegmentError::Corrupt("query continuation scope"));
+        }
+        let shard_index = continuation
+            .map(|value| value.shard_index)
+            .or_else(|| index::last_candidate_shard(&self.directory, key));
+        let Some(shard_index) = shard_index else {
+            return Ok(state.into_page(None, true));
+        };
+        let descriptor = self
+            .directory
+            .fst_shards
+            .get(shard_index)
+            .ok_or(FlatSegmentError::Corrupt("FST shard index"))?
+            .clone();
+        if !shard_intersects(&descriptor, key, true) {
+            return if continuation.is_none() {
+                Ok(state.into_page(None, true))
+            } else {
+                Err(FlatSegmentError::Corrupt("query continuation scope"))
+            };
+        }
+        let index = self.load_fst_shard(shard_index, &descriptor)?;
+        let Some(posting_offset) = index.get(key) else {
+            return if continuation.is_none() {
+                Ok(state.into_page(None, true))
+            } else {
+                Err(FlatSegmentError::Corrupt("query exact key"))
+            };
+        };
+        let indexed_term = std::str::from_utf8(
+            key.get(term_offset..)
+                .ok_or(FlatSegmentError::Corrupt("query key term"))?,
+        )
+        .map_err(|_| FlatSegmentError::Corrupt("query key term"))?;
+        let posting_index = continuation.map_or(usize::MAX, |value| value.next_posting_index);
+        let next_posting_index = read_posting_page_reverse(
+            &mut self.file,
+            &mut self.read_bytes,
+            &mut self.range_reads,
+            &self.layout,
+            posting_offset,
+            posting_index,
+            indexed_term,
+            selector,
+            limit,
+            &mut state,
+        )?;
+        self.store_fst_cache(shard_index, index);
+        let next = next_posting_index.map(|next| (shard_index, Some(key.to_vec()), next));
+        Ok(state.into_page(next, true))
     }
 
     fn load_fst_shard(

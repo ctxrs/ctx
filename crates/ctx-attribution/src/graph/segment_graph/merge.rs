@@ -1,5 +1,6 @@
 //! Bounded newest-first merging across checked Flat layers.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,9 +10,9 @@ use crate::query::{Citation, Fact, QueryError, Resource, ResourceId, ResourceSel
 use super::SegmentGraph;
 use crate::graph::segment::model::{ServingRecordQueryExt as _, ServingResourceQueryExt as _};
 use crate::graph::segment::{
-    FactFamily, GIT_REMOTE_ALIAS, SCHEMA_CRITICAL_FACT_FAMILIES, ServingCitation,
-    ServingConfidence, ServingRecord, ServingResource, TombstoneQueryWork,
-    logical_repository_graph_id,
+    FactFamily, FlatSegmentError, GIT_REMOTE_ALIAS, PinnedFlatGenerationError, PinnedFlatLookup,
+    SCHEMA_CRITICAL_FACT_FAMILIES, ServingCitation, ServingConfidence, ServingRecord,
+    ServingResource, TombstoneQueryWork, logical_repository_graph_id,
 };
 
 const MAX_BACKEND_ROWS: usize = 501;
@@ -49,7 +50,7 @@ impl QueryWork {
     fn charge_candidates(&mut self, candidates: usize) -> Result<(), QueryError> {
         self.candidates = bounded_add(
             self.candidates,
-            u64::try_from(candidates).map_err(|_| SegmentGraph::query_error())?,
+            u64::try_from(candidates).map_err(|_| QueryError::Bounds)?,
             MAX_GRAPH_QUERY_CANDIDATES,
         )?;
         Ok(())
@@ -71,14 +72,10 @@ impl QueryWork {
 
     fn charge_tombstones(
         &mut self,
-        probes: usize,
+        probes: u64,
         planned: TombstoneQueryWork,
     ) -> Result<(), QueryError> {
-        let probes = bounded_add(
-            self.tombstone_probes,
-            u64::try_from(probes).map_err(|_| SegmentGraph::query_error())?,
-            MAX_GRAPH_TOMBSTONE_PROBES,
-        )?;
+        let probes = bounded_add(self.tombstone_probes, probes, MAX_GRAPH_TOMBSTONE_PROBES)?;
         let pages = bounded_add(
             self.tombstone_pages,
             planned.pages,
@@ -109,12 +106,8 @@ impl QueryWork {
 }
 
 fn bounded_add(current: u64, additional: u64, maximum: u64) -> Result<u64, QueryError> {
-    let next = current
-        .checked_add(additional)
-        .ok_or_else(SegmentGraph::query_error)?;
-    (next <= maximum)
-        .then_some(next)
-        .ok_or_else(SegmentGraph::query_error)
+    let next = current.checked_add(additional).ok_or(QueryError::Bounds)?;
+    (next <= maximum).then_some(next).ok_or(QueryError::Bounds)
 }
 
 #[derive(Clone, Copy)]
@@ -165,7 +158,7 @@ impl SegmentGraph {
         self.scan_records_with_work(family_name, lookup, work, &mut |record| {
             records.push(record);
             if records.len() > MAX_MERGED_RECORDS {
-                return Err(Self::query_error());
+                return Err(QueryError::Bounds);
             }
             Ok(ScanControl::Continue)
         })?;
@@ -180,11 +173,51 @@ impl SegmentGraph {
         work: &mut QueryWork,
         visit: &mut impl FnMut(ServingRecord) -> Result<ScanControl, QueryError>,
     ) -> Result<ScanControl, QueryError> {
+        self.scan_selected_records_with_work(family_name, lookup, work, &mut |_| true, visit)
+    }
+
+    pub(super) fn scan_selected_records_with_work(
+        &self,
+        family_name: &str,
+        lookup: Lookup<'_>,
+        work: &mut QueryWork,
+        should_probe: &mut impl FnMut(&ServingRecord) -> bool,
+        visit: &mut impl FnMut(ServingRecord) -> Result<ScanControl, QueryError>,
+    ) -> Result<ScanControl, QueryError> {
+        self.scan_selected_records_in_order(family_name, lookup, work, should_probe, visit, false)
+    }
+
+    pub(super) fn scan_selected_records_reverse_with_work(
+        &self,
+        family_name: &str,
+        lookup: Lookup<'_>,
+        work: &mut QueryWork,
+        should_probe: &mut impl FnMut(&ServingRecord) -> bool,
+        visit: &mut impl FnMut(ServingRecord) -> Result<ScanControl, QueryError>,
+    ) -> Result<ScanControl, QueryError> {
+        self.scan_selected_records_in_order(family_name, lookup, work, should_probe, visit, true)
+    }
+
+    fn scan_selected_records_in_order(
+        &self,
+        family_name: &str,
+        lookup: Lookup<'_>,
+        work: &mut QueryWork,
+        should_probe: &mut impl FnMut(&ServingRecord) -> bool,
+        visit: &mut impl FnMut(ServingRecord) -> Result<ScanControl, QueryError>,
+        reverse: bool,
+    ) -> Result<ScanControl, QueryError> {
         let family = FactFamily::new(family_name).map_err(|_| Self::query_error())?;
         let mut position = self
             .storage
             .first_reader()
-            .map_err(|_| Self::query_error())?;
+            .map_err(Self::map_storage_error)?;
+        if reverse {
+            position = self
+                .storage
+                .first_reader_reverse()
+                .map_err(Self::map_storage_error)?;
+        }
         while let Some(current) = position {
             // Same-publication chunks are one temporal layer. Candidate
             // tombstone membership is checked only in strictly newer layers,
@@ -192,56 +225,34 @@ impl SegmentGraph {
             // suppress ownership in older rows.
             let mut continuation = None;
             loop {
-                let page = match lookup {
-                    Lookup::Exact {
-                        repository: Some(repository),
-                        term,
-                    } => self.storage.query_exact_page(
-                        current,
+                let lookup = match lookup {
+                    Lookup::Exact { repository, term } => PinnedFlatLookup::Exact {
                         repository,
-                        &family,
+                        family: &family,
                         term,
-                        continuation.as_ref(),
-                    ),
-                    Lookup::Exact {
-                        repository: None,
-                        term,
-                    } => self.storage.query_exact_unscoped_page(
-                        current,
-                        &family,
-                        term,
-                        continuation.as_ref(),
-                    ),
-                    Lookup::Prefix {
-                        repository: Some(repository),
-                        term,
-                    } => self.storage.query_prefix_page(
-                        current,
+                    },
+                    Lookup::Prefix { repository, term } => PinnedFlatLookup::Prefix {
                         repository,
-                        &family,
+                        family: &family,
                         term,
-                        continuation.as_ref(),
-                    ),
-                    Lookup::Prefix {
-                        repository: None,
-                        term,
-                    } => self.storage.query_prefix_unscoped_page(
-                        current,
-                        &family,
-                        term,
-                        continuation.as_ref(),
-                    ),
-                }
-                .map_err(|_| Self::query_error())?;
-                // Charge every physical candidate before survivor filtering,
-                // then every candidate/strictly-newer-reader membership probe
-                // before the checked tombstone lookup. Thus a fully
-                // shadowed corpus cannot evade the graph-wide bound.
-                work.charge_candidates(page.records.len())?;
+                    },
+                };
+                let page = self
+                    .storage
+                    .query_lookup_page(current, lookup, continuation.as_ref(), reverse)
+                    .map_err(Self::map_storage_error)?;
+                let selected = page
+                    .records
+                    .iter()
+                    .map(&mut *should_probe)
+                    .collect::<Vec<_>>();
+                work.charge_candidates(selected.iter().filter(|selected| **selected).count())?;
                 let owner_keys = page
                     .records
                     .iter()
-                    .map(|record| record.event_owner.key())
+                    .enumerate()
+                    .filter(|(index, _)| selected[*index])
+                    .map(|(_, record)| record.event_owner.key())
                     .collect::<Vec<_>>();
                 let mut shadowed = vec![false; owner_keys.len()];
                 if !owner_keys.is_empty() {
@@ -249,7 +260,7 @@ impl SegmentGraph {
                         .scan_strictly_newer_tombstones(
                             current,
                             &owner_keys,
-                            |planned| work.charge_tombstones(owner_keys.len(), planned),
+                            |planned| work.charge_tombstones(planned.probes, planned),
                             |membership| {
                                 for (shadowed, member) in shadowed.iter_mut().zip(membership) {
                                     *shadowed |= member;
@@ -257,9 +268,14 @@ impl SegmentGraph {
                                 Ok(shadowed.iter().all(|shadowed| *shadowed))
                             },
                         )
-                        .map_err(|_| Self::query_error())??;
+                        .map_err(Self::map_storage_error)??;
                 }
-                for (record, shadowed) in page.records.into_iter().zip(shadowed) {
+                let mut shadowed = shadowed.into_iter();
+                for (index, record) in page.records.into_iter().enumerate() {
+                    if !selected[index] {
+                        continue;
+                    }
+                    let shadowed = shadowed.next().unwrap_or(true);
                     if !shadowed && visit(record)? == ScanControl::Stop {
                         return Ok(ScanControl::Stop);
                     }
@@ -269,12 +285,24 @@ impl SegmentGraph {
                     break;
                 }
             }
-            position = self
-                .storage
-                .next_reader(current)
-                .map_err(|_| Self::query_error())?;
+            position = if reverse {
+                self.storage
+                    .previous_reader(current)
+                    .map_err(Self::map_storage_error)?
+            } else {
+                self.storage
+                    .next_reader(current)
+                    .map_err(Self::map_storage_error)?
+            };
         }
         Ok(ScanControl::Continue)
+    }
+
+    fn map_storage_error(error: PinnedFlatGenerationError) -> QueryError {
+        match error {
+            PinnedFlatGenerationError::Flat(FlatSegmentError::Bound(_)) => QueryError::Bounds,
+            _ => Self::query_error(),
+        }
     }
 
     pub(super) fn scan_records_for_families_with_work(
@@ -302,7 +330,7 @@ impl SegmentGraph {
         for family in families {
             records.extend(self.merged_records_with_work(family, lookup, work)?);
             if records.len() > MAX_MERGED_RECORDS {
-                return Err(Self::query_error());
+                return Err(QueryError::Bounds);
             }
         }
         Ok(records)
@@ -567,27 +595,31 @@ impl SegmentGraph {
         let Some(repository) = repository.filter(|_| kind != ResourceKind::Repository) else {
             return Ok(None);
         };
-        let mut scopes = BTreeSet::from([repository.to_owned()]);
+        let scopes = RefCell::new(BTreeSet::from([repository.to_owned()]));
         if let Some(forge) = repository.strip_prefix("forge:") {
             for remote in [format!("https://{forge}"), format!("ssh://{forge}")] {
-                for record in self.merged_records_with_work(
+                let mut should_probe = |record: &ServingRecord| {
+                    record.state == crate::graph::segment::ServingFactState::Asserted
+                        && record.subject.typed_kind().ok() == Some(ResourceKind::Remote)
+                        && record.subject.display().as_deref() == Ok(remote.as_str())
+                        && !scopes.borrow().contains(&record.repository_id)
+                };
+                self.scan_selected_records_with_work(
                     GIT_REMOTE_ALIAS,
                     Lookup::Exact {
                         repository: None,
                         term: &remote,
                     },
                     work,
-                )? {
-                    if record.state == crate::graph::segment::ServingFactState::Asserted
-                        && record.subject.typed_kind().ok() == Some(ResourceKind::Remote)
-                        && record.subject.display().as_deref() == Ok(remote.as_str())
-                    {
-                        scopes.insert(record.repository_id);
-                    }
-                }
+                    &mut should_probe,
+                    &mut |record| {
+                        scopes.borrow_mut().insert(record.repository_id);
+                        Ok(ScanControl::Continue)
+                    },
+                )?;
             }
         }
-        Ok(Some(scopes.into_iter().map(Some).collect()))
+        Ok(Some(scopes.into_inner().into_iter().map(Some).collect()))
     }
 }
 
