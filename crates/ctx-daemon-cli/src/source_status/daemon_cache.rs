@@ -66,7 +66,7 @@ pub(super) fn cached_core_status(
     // Semantic status still joins generation-owned vector metadata that is
     // not part of this compact IPC contract. Preserve that exact report until
     // a semantic snapshot is available too.
-    if !config.daemon.enabled {
+    if !config.daemon.enabled || !crate::persistent_daemon_owner_is_active(data_root) {
         return None;
     }
     let response = crate::daemon_source_refresh_request(

@@ -27,7 +27,7 @@ pub(super) fn daemon_cached_lexical_search(
     config: &config::AppConfig,
     refresh_mode: RefreshArg,
 ) -> SourceSearchResult<Option<(Value, SearchContextObservation)>> {
-    if !config.daemon.enabled {
+    if !config.daemon.enabled || !ctx_daemon_cli::persistent_daemon_owner_is_active(data_root) {
         return Ok(None);
     }
     let has_filters = request.provider.is_some()
@@ -257,7 +257,13 @@ mod tests {
             thread,
         };
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::Builder::new()
+            .prefix("ctx-sc-")
+            .tempdir_in(fs::canonicalize("/tmp").unwrap())
+            .unwrap();
+        let _owner = ctx_daemon_cli::DaemonLock::acquire(temp.path())
+            .unwrap()
+            .expect("persistent daemon lock");
         let daemon_root = temp.path().join("daemon");
         fs::create_dir_all(&daemon_root).unwrap();
         fs::set_permissions(&daemon_root, fs::Permissions::from_mode(0o700)).unwrap();
@@ -341,6 +347,84 @@ mod tests {
 
         assert_eq!(value["freshness"]["mode"], "background");
         assert_eq!(value["freshness"]["status"], "existing_generation");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finite_worker_lock_skips_daemon_search_cache_ipc() {
+        use std::{
+            fs,
+            os::unix::{fs::PermissionsExt, net::UnixListener},
+        };
+
+        let temp = tempfile::Builder::new()
+            .prefix("ctx-fw-")
+            .tempdir_in(fs::canonicalize("/tmp").unwrap())
+            .unwrap();
+        let _finite_owner = ctx_daemon_cli::DaemonLock::acquire_for_finite_worker(temp.path())
+            .unwrap()
+            .expect("finite worker daemon lock");
+        let daemon_root = temp.path().join("daemon");
+        fs::create_dir_all(&daemon_root).unwrap();
+        fs::set_permissions(&daemon_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let socket_path = daemon_root.join("finite-search.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = daemon_root.join("source-refresh-endpoint.json");
+        fs::write(
+            &endpoint,
+            serde_json::json!({
+                "schema_version": 1,
+                "transport": "unix",
+                "path": socket_path,
+                "token": "finite-search-test-token-0123456789012345",
+                "pid": std::process::id(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let request = SourceSearchRequest {
+            query: "std::io".to_owned(),
+            terms: Vec::new(),
+            limit: 5,
+            provider: None,
+            history_source: None,
+            provider_key: None,
+            source_id: None,
+            source_format: None,
+            source_roots: Vec::new(),
+            source_groups: Vec::new(),
+            workspace: None,
+            since: None,
+            primary_only: false,
+            content_scope: ctx_history_index::SearchContentScope::All,
+            event_type: None,
+            file: None,
+            session: None,
+            exclude_sessions: Vec::new(),
+            include_current_session: false,
+            events: false,
+            backend: Some(SearchBackend::Lexical),
+            semantic_weight: 0.0,
+        };
+        let result = daemon_cached_lexical_search(
+            &request,
+            SearchBackend::Lexical,
+            temp.path(),
+            true,
+            false,
+            &config(true),
+            RefreshArg::Background,
+        )
+        .unwrap();
+        assert!(result.is_none());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "lexical search cache must not contact a finite worker's source-refresh socket"
+        );
     }
 
     #[test]
