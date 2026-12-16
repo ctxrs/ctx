@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -7,6 +7,7 @@ use std::{
 use ctx_history_archive::{ArchiveIdentity, Manifest, Selection, SessionMember};
 use ctx_history_core::LiteralFactKind;
 use ctx_history_index::VerifiedIndex;
+use sha2::{Digest, Sha256};
 
 use crate::{
     Error, PublicationMode, Result, SelectionDecision, SessionScope, SharingPolicy, SharingStore,
@@ -99,6 +100,7 @@ pub fn preview_committed(
         destination,
         identity,
         selections,
+        None,
         &mut visit,
         &AtomicBool::new(false),
     )
@@ -108,14 +110,13 @@ pub(crate) fn open_index(data_root: &Path) -> Result<VerifiedIndex> {
     VerifiedIndex::open_pinned(data_root.join("search/lexical")).map_err(|_| Error::Archive)
 }
 
-pub(crate) fn export_index_control(
+/// Source tokens named by a sharing policy in this generation. The empty set is
+/// rejected: the archive treats it as "all", which is never an implicit
+/// sharing selection.
+pub(crate) fn selected_sources(
     index: &VerifiedIndex,
-    destination: &Path,
-    identity: ArchiveIdentity,
     selections: &[SourceSelection],
-    visit: &mut impl FnMut(&SessionMember, &SessionScope) -> Result<()>,
-    stop: &AtomicBool,
-) -> Result<Manifest> {
+) -> Result<BTreeSet<String>> {
     let manifest = index.try_manifest().map_err(|_| Error::Archive)?;
     let mut sources = BTreeSet::new();
     for selection in selections {
@@ -140,6 +141,91 @@ pub(crate) fn export_index_control(
     if sources.is_empty() {
         return Err(Error::PolicyDenied);
     }
+    Ok(sources)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Source sets passed to each archive export on this thread, for tests.
+    pub(crate) static EXPORTED: std::cell::RefCell<Vec<BTreeSet<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Bumped whenever the fingerprint inputs change meaning.
+const SOURCE_FINGERPRINT_VERSION: u32 = 1;
+
+/// A digest of everything in the committed manifest that can change the
+/// exported members of one source or their selection scope: the certified
+/// source snapshot (observation, parser revision, content digest, counts), the
+/// commutative Core-record aggregate over the exact encoded records, the
+/// provider roots that own the source, and the archive/Core encoding
+/// contracts. Equal fingerprints mean a re-export would produce the same
+/// members, so capture can skip the source.
+pub(crate) fn source_fingerprints(
+    index: &VerifiedIndex,
+    sources: &BTreeSet<String>,
+) -> Result<BTreeMap<String, String>> {
+    let manifest = index.try_manifest().map_err(|_| Error::Archive)?;
+    let mut roots: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for root in manifest.provider_roots() {
+        for token in manifest
+            .provider_root_source_tokens(&[root.definition().id.clone()], &[])
+            .map_err(|_| Error::Archive)?
+        {
+            if sources.contains(&token) {
+                roots
+                    .entry(token)
+                    .or_default()
+                    .push(root.definition().path.clone());
+            }
+        }
+    }
+    let aggregates: BTreeMap<_, _> = manifest
+        .core_record_aggregates
+        .iter()
+        .map(|aggregate| (aggregate.source_identity_digest(), aggregate))
+        .collect();
+    let mut fingerprints = BTreeMap::new();
+    for certificate in &manifest.sources {
+        let token = hex(&certificate.observation().source().identity().digest());
+        if !sources.contains(&token) {
+            continue;
+        }
+        let bytes = serde_json::to_vec(&(
+            SOURCE_FINGERPRINT_VERSION,
+            ctx_history_archive::ARCHIVE_VERSION,
+            ctx_history_archive::CORE_MAPPING,
+            &manifest.core_record_contract_fingerprint,
+            certificate,
+            aggregates.get(token.as_str()),
+            roots.get(&token),
+        ))
+        .map_err(|_| Error::Archive)?;
+        fingerprints.insert(token, hex(&Sha256::digest(bytes)));
+    }
+    Ok(fingerprints)
+}
+
+/// Export the policy's selected sources, or only `only` (a subset of them)
+/// when given, and visit every exported member with its selection scope.
+pub(crate) fn export_index_control(
+    index: &VerifiedIndex,
+    destination: &Path,
+    identity: ArchiveIdentity,
+    selections: &[SourceSelection],
+    only: Option<&BTreeSet<String>>,
+    visit: &mut impl FnMut(&SessionMember, &SessionScope) -> Result<()>,
+    stop: &AtomicBool,
+) -> Result<Manifest> {
+    let mut sources = selected_sources(index, selections)?;
+    if let Some(only) = only {
+        sources.retain(|source| only.contains(source));
+        if sources.is_empty() {
+            return Err(Error::PolicyDenied);
+        }
+    }
+    #[cfg(test)]
+    EXPORTED.with(|exported| exported.borrow_mut().push(sources.clone()));
     let manifest = ctx_history_archive::export_with_control(
         index,
         destination,

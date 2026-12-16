@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -40,16 +40,54 @@ pub(crate) struct CaptureStamp {
     policy: u64,
     complete: bool,
     counts: Option<BTreeMap<SelectionDecision, u64>>,
+    /// Per-source capture state keyed by source token. Stamps written before
+    /// this field existed deserialize empty and force one full capture.
+    #[serde(default)]
+    sources: BTreeMap<String, SourceStamp>,
+}
+
+/// What the last capture saw for one source. A source is skipped while its
+/// committed fingerprint is unchanged and nothing it was waiting on cleared.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SourceStamp {
+    fingerprint: String,
+    counts: BTreeMap<SelectionDecision, u64>,
+    /// A selected member could not be queued because an older revision of
+    /// the same publication was still unresolved.
+    blocked: bool,
 }
 
 impl CaptureStamp {
-    pub(crate) fn invalidate(root: &Path) -> Result<()> {
+    /// Force recapture of `source` (every source when `None`) on the next
+    /// tick, even if its committed fingerprint is unchanged.
+    pub(crate) fn invalidate(root: &Path, source: Option<&str>) -> Result<()> {
         let path = root.join("capture.json");
         if let Some(mut stamp) = private_file::read_optional::<Self>(&path)? {
             // Identical pending bytes may have completed capture during
             // settlement backoff. Retiring that key must permit recapture.
             stamp.complete = false;
+            for (token, source_stamp) in &mut stamp.sources {
+                if source.is_none_or(|s| s == token) {
+                    source_stamp.fingerprint.clear();
+                }
+            }
             private_file::write(&path, &stamp)?;
+        }
+        Ok(())
+    }
+
+    /// A blocked source may now queue its successor revision. Unblocked
+    /// sources already had every selected revision durably captured.
+    pub(crate) fn unblock(root: &Path, source: &str) -> Result<()> {
+        let path = root.join("capture.json");
+        if let Some(mut stamp) = private_file::read_optional::<Self>(&path)? {
+            if let Some(source_stamp) = stamp.sources.get_mut(source) {
+                if source_stamp.blocked {
+                    source_stamp.fingerprint.clear();
+                    stamp.complete = false;
+                    private_file::write(&path, &stamp)?;
+                }
+            }
         }
         Ok(())
     }
@@ -64,6 +102,21 @@ impl CaptureStamp {
             counts: self.counts?,
         })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Reference mode for differential tests: export every selected source
+    /// whenever capture runs, as before incremental capture.
+    pub(crate) static FORCE_FULL_CAPTURE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+fn force_full_capture() -> bool {
+    #[cfg(test)]
+    return FORCE_FULL_CAPTURE.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
 }
 
 impl Collector {
@@ -206,66 +259,102 @@ impl Collector {
             return Ok(TickOutcome::Idle);
         }
         let index = capture::open_index(&self.data_root)?;
-        let mut stamp = CaptureStamp {
-            generation: index.generation_id().to_owned(),
-            policy: policy.revision,
-            complete: true,
-            counts: Some(BTreeMap::new()),
-        };
+        let generation = index.generation_id().to_owned();
         let stamp_path = self.store.root().join("capture.json");
-        if private_file::read_optional::<CaptureStamp>(&stamp_path)?.is_some_and(|previous| {
-            previous.generation == stamp.generation
-                && previous.policy == stamp.policy
+        let previous = private_file::read_optional::<CaptureStamp>(&stamp_path)?
+            .filter(|previous| previous.policy == policy.revision && previous.counts.is_some());
+        if previous.as_ref().is_some_and(|previous| {
+            previous.generation == generation
                 && previous.complete
-                && previous.counts.is_some()
+                && previous.sources.values().all(|s| !s.fingerprint.is_empty())
         }) {
             return Ok(TickOutcome::Idle);
         }
-        let temporary = tempfile::Builder::new()
-            .prefix(".capture-")
-            .tempdir_in(self.store.root())
-            .map_err(|_| Error::State)?;
-        let archive = temporary.path().join("archive");
-        let mut counts = BTreeMap::new();
+        let selected = capture::selected_sources(&index, &policy.sources)?;
+        let fingerprints = capture::source_fingerprints(&index, &selected)?;
+        let previous_sources = previous.map(|p| p.sources).unwrap_or_default();
+        // Only sources whose committed content, scope, or blocking state
+        // changed are exported again. Everything else keeps its last result.
+        let mut sources: BTreeMap<String, SourceStamp> = BTreeMap::new();
+        let mut changed = BTreeSet::new();
+        for (token, fingerprint) in &fingerprints {
+            match previous_sources.get(token) {
+                Some(old) if &old.fingerprint == fingerprint && !force_full_capture() => {
+                    sources.insert(token.clone(), old.clone());
+                }
+                _ => {
+                    changed.insert(token.clone());
+                    sources.insert(
+                        token.clone(),
+                        SourceStamp {
+                            fingerprint: fingerprint.clone(),
+                            ..SourceStamp::default()
+                        },
+                    );
+                }
+            }
+        }
         let mut queued = false;
-        capture::export_index_control(
-            &index,
-            &archive,
-            policy.archive_identity.clone(),
-            &policy.sources,
-            &mut |member, scope| {
-                if stop.load(Ordering::Acquire) {
-                    return Err(Error::PolicyDenied);
-                }
-                let current = self.store.settings()?.ok_or(Error::NotConnected)?;
-                let Some(current_policy) = current.policy else {
-                    return Err(Error::PolicyDenied);
-                };
-                if current.paused || current_policy.revision != policy.revision {
-                    return Err(Error::PolicyDenied);
-                }
-                let decision = current_policy.select(scope);
-                *counts.entry(decision).or_insert(0) += 1;
-                if decision == SelectionDecision::Selected {
-                    let enqueued =
-                        self.store
-                            .enqueue(&archive, member, scope, &current_policy, stop)?;
-                    stamp.complete &= enqueued != Enqueued::Pending;
-                    queued |= enqueued == Enqueued::New;
-                    if enqueued == Enqueued::New {
-                        self.observe(SharingObservation::Queued {
-                            bytes: member.bytes,
-                            records: member.records,
-                        });
+        if !changed.is_empty() {
+            let temporary = tempfile::Builder::new()
+                .prefix(".capture-")
+                .tempdir_in(self.store.root())
+                .map_err(|_| Error::State)?;
+            let archive = temporary.path().join("archive");
+            capture::export_index_control(
+                &index,
+                &archive,
+                policy.archive_identity.clone(),
+                &policy.sources,
+                Some(&changed),
+                &mut |member, scope| {
+                    if stop.load(Ordering::Acquire) {
+                        return Err(Error::PolicyDenied);
                     }
-                }
-                Ok(())
-            },
-            stop,
-        )?;
+                    let current = self.store.settings()?.ok_or(Error::NotConnected)?;
+                    let Some(current_policy) = current.policy else {
+                        return Err(Error::PolicyDenied);
+                    };
+                    if current.paused || current_policy.revision != policy.revision {
+                        return Err(Error::PolicyDenied);
+                    }
+                    let decision = current_policy.select(scope);
+                    let source = sources.entry(scope.source_id.clone()).or_default();
+                    *source.counts.entry(decision).or_insert(0) += 1;
+                    if decision == SelectionDecision::Selected {
+                        let enqueued =
+                            self.store
+                                .enqueue(&archive, member, scope, &current_policy, stop)?;
+                        source.blocked |= enqueued == Enqueued::Pending;
+                        queued |= enqueued == Enqueued::New;
+                        if enqueued == Enqueued::New {
+                            self.observe(SharingObservation::Queued {
+                                bytes: member.bytes,
+                                records: member.records,
+                            });
+                        }
+                    }
+                    Ok(())
+                },
+                stop,
+            )?;
+        }
+        let mut counts = BTreeMap::new();
+        for source in sources.values() {
+            for (&decision, &count) in &source.counts {
+                *counts.entry(decision).or_insert(0) += count;
+            }
+        }
+        let stamp = CaptureStamp {
+            generation,
+            policy: policy.revision,
+            complete: sources.values().all(|s| !s.blocked),
+            counts: Some(counts),
+            sources,
+        };
         // Observation is useful even when an older unresolved operation blocks
-        // a selected successor. Only a complete capture can skip a later scan.
-        stamp.counts = Some(counts);
+        // a selected successor. A blocked source is recaptured once the
+        // operation it waits on is accepted or settled, not on every tick.
         private_file::write(&stamp_path, &stamp)?;
         if let Some(counts) = &stamp.counts {
             for (&decision, &count) in counts {
