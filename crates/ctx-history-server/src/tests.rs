@@ -19,6 +19,7 @@ mod access_migration;
 mod cancellation;
 mod cancellation_recovery;
 mod credentials;
+mod density;
 mod enrollment_expiry;
 mod inventory;
 mod predecessors;
