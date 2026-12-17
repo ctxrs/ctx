@@ -13,6 +13,7 @@ use tempfile::tempdir;
 
 use super::*;
 
+mod incremental;
 mod maintenance;
 pub(crate) mod mock;
 mod observation;
@@ -94,13 +95,17 @@ fn seed(data_root: &Path) -> CoreRecord {
 }
 
 pub(super) fn synthetic_record(session: &str, text: &str) -> CoreRecord {
+    synthetic_record_in("source-one", session, text)
+}
+
+pub(super) fn synthetic_record_in(source: &str, session: &str, text: &str) -> CoreRecord {
     let source = SourceKey::derive_provider_native(
         "codex",
         "codex_session_jsonl",
         "session",
         1,
         "synthetic",
-        TypedKey::utf8("source-one").unwrap(),
+        TypedKey::utf8(source).unwrap(),
     )
     .unwrap();
     let native = NativeSessionKey::native_id("session", TypedKey::utf8(session).unwrap()).unwrap();
@@ -129,6 +134,56 @@ pub(super) fn synthetic_record(session: &str, text: &str) -> CoreRecord {
         text,
     )
     .unwrap()
+}
+
+/// Commit one generation that replaces every source present in `records`,
+/// grouped by source, each certified with `generation` as its revision.
+pub(super) fn commit_sources(data_root: &Path, records: &[CoreRecord], generation: u8) {
+    let mut groups: Vec<(SourceKey, Vec<CoreRecord>)> = Vec::new();
+    for record in records {
+        match groups
+            .iter_mut()
+            .find(|(source, _)| *source == record.source)
+        {
+            Some((_, group)) => group.push(record.clone()),
+            None => groups.push((record.source.clone(), vec![record.clone()])),
+        }
+    }
+    let mut writer = GenerationWriter::open(
+        data_root.join("search/lexical"),
+        WriterOptions {
+            indexer_threads: 1,
+            memory_bytes: 64 * 1024 * 1024,
+        },
+    )
+    .unwrap()
+    .into_writer()
+    .unwrap();
+    for (source, group) in groups {
+        writer.begin_source(source.clone()).unwrap();
+        for record in &group {
+            writer.add_core_record(record.clone()).unwrap();
+        }
+        let observation = SourceObservation::new(source, "synthetic-v1", vec![generation]).unwrap();
+        writer
+            .certify_source(
+                CertifiedSource::certify(
+                    observation.clone(),
+                    observation,
+                    "synthetic-v1",
+                    [generation; 32],
+                    ScannedSourceCounts {
+                        complete_records: group.len() as u64,
+                        retained_records: group.len() as u64,
+                        indexed_documents: group.len() as u64,
+                        ..ScannedSourceCounts::default()
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    writer.commit(|_| true).unwrap();
 }
 
 pub(super) fn commit_records(data_root: &Path, records: &[CoreRecord], generation: u8) {

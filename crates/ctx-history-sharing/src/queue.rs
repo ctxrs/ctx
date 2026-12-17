@@ -244,6 +244,10 @@ impl SharingStore {
 
     pub(crate) fn accepted(&self, path: &Path, pending: &Pending, receipt: Receipt) -> Result<()> {
         self.record_receipt(pending, &receipt)?;
+        // A successor revision of this publication may have been held back
+        // while this operation was unresolved. Before retirement, so a failed
+        // stamp write leaves the accepted entry to be handled again.
+        CaptureStamp::unblock(self.root(), &pending.scope.source_id)?;
         let retired = self.retire_accepted(path)?;
         // Cleanup failure cannot undo acceptance. The next tick retries only
         // cleanup; this directory can no longer be treated as pending work.
@@ -292,7 +296,7 @@ impl SharingStore {
         response: &CancelPublishResponse,
     ) -> Result<()> {
         self.record_settlement(pending, request, response)?;
-        CaptureStamp::invalidate(self.root())?;
+        CaptureStamp::invalidate(self.root(), Some(&pending.scope.source_id))?;
         let retired = self.retire(path, ".settled-")?;
         let _ = fs::remove_dir_all(retired);
         Ok(())
