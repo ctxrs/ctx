@@ -84,6 +84,17 @@ impl HistoryServer {
                 .searchable_sequence
                 .saturating_add(maximum_operations),
         );
+        #[cfg(test)]
+        if let Some(limit) = self.hooks.density_limit() {
+            if target - status.searchable_sequence > limit {
+                return Err(Error::Index(
+                    ctx_history_index::IndexError::CandidateDeletionDensityExceeded {
+                        deleted_documents: 3,
+                        max_documents: 4,
+                    },
+                ));
+            }
+        }
         // At most two revisions per accepted operation. Receipts own the
         // transition history, including A -> B -> A; immutable revision rows
         // and event locators are reused rather than assigned one lifetime.
@@ -304,6 +315,27 @@ impl HistoryServer {
         Ok(values)
     }
 
+    /// Index up to `maximum_operations`, halving the batch while the candidate
+    /// is rejected for deletion density. Replacing many revisions of the same
+    /// publications in one generation can leave a fresh segment mostly
+    /// deleted; the same operations succeed in smaller prefixes, and retrying
+    /// the identical batch can never make progress.
+    pub(crate) fn index_bounded(
+        &self,
+        collection: &str,
+        maximum_operations: u64,
+    ) -> Result<CollectionStatus> {
+        let mut budget = maximum_operations;
+        loop {
+            match self.index_pending(collection, budget) {
+                Err(Error::Index(
+                    ctx_history_index::IndexError::CandidateDeletionDensityExceeded { .. },
+                )) if budget > 1 => budget /= 2,
+                result => return result,
+            }
+        }
+    }
+
     pub(crate) fn index_sweep(&self, after: &mut String) -> Result<()> {
         let mut failed = false;
         let collections = self.pending_collections(after)?;
@@ -316,7 +348,7 @@ impl HistoryServer {
         }
         for collection in collections {
             // One corrupt collection must not starve other accepted work.
-            failed |= self.index_pending(&collection, 16).is_err();
+            failed |= self.index_bounded(&collection, 16).is_err();
         }
         if failed {
             Err(Error::Unavailable)

@@ -1,4 +1,15 @@
 use crate::*;
+
+const INDEX_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
+const INDEX_FAILURE_BACKOFF_CEILING: Duration = Duration::from_secs(60);
+
+fn next_index_delay(current: Duration, failed: bool) -> Duration {
+    if failed {
+        (current * 2).min(INDEX_FAILURE_BACKOFF_CEILING)
+    } else {
+        INDEX_SWEEP_INTERVAL
+    }
+}
 use std::{
     net::SocketAddr,
     sync::Arc,
@@ -87,10 +98,11 @@ pub async fn serve_with_hooks(
     let indexer = tokio::spawn(async move {
         let mut reported_failure = false;
         let mut after = String::new();
+        let mut delay = INDEX_SWEEP_INTERVAL;
         loop {
             tokio::select! {
                 _=stopped.changed()=>break,
-                _=tokio::time::sleep(Duration::from_millis(250))=>{}
+                _=tokio::time::sleep(delay)=>{}
             }
             let server = index_server.clone();
             let mut cursor = std::mem::take(&mut after);
@@ -107,6 +119,9 @@ pub async fn serve_with_hooks(
                 Err(_) => Some(ServerFailure::Unavailable),
             };
             let failed = failure.is_some();
+            // A persistent failure rebuilds and discards a whole candidate
+            // generation per attempt; back off instead of rewriting it 4x/s.
+            delay = next_index_delay(delay, failed);
             if failed != reported_failure {
                 index_server.observe(ServerObservation::IndexerHealth { failure });
             }
@@ -205,4 +220,23 @@ async fn shutdown_signal() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod index_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn index_failures_back_off_to_a_ceiling_and_success_resets() {
+        let mut delay = INDEX_SWEEP_INTERVAL;
+        for _ in 0..20 {
+            delay = next_index_delay(delay, true);
+        }
+        assert_eq!(delay, INDEX_FAILURE_BACKOFF_CEILING);
+        assert_eq!(next_index_delay(delay, false), INDEX_SWEEP_INTERVAL);
+        assert_eq!(
+            next_index_delay(INDEX_SWEEP_INTERVAL, true),
+            INDEX_SWEEP_INTERVAL * 2
+        );
+    }
 }

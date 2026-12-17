@@ -14,9 +14,19 @@ pub(crate) enum Stage {
 type Hook = Arc<dyn Fn(Stage) + Send + Sync>;
 
 #[derive(Default)]
-pub(crate) struct Hooks(Mutex<Option<Hook>>);
+pub(crate) struct Hooks(Mutex<Option<Hook>>, Mutex<Option<u64>>);
 
 impl Hooks {
+    /// Simulates candidates rejected for deletion density above this many
+    /// operations per generation.
+    pub(crate) fn density_limit(&self) -> Option<u64> {
+        *self.1.lock().unwrap()
+    }
+
+    pub(crate) fn set_density_limit(&self, limit: Option<u64>) {
+        *self.1.lock().unwrap() = limit;
+    }
+
     pub(crate) fn run(&self, stage: Stage) {
         let hook = self.0.lock().unwrap().clone();
         if let Some(hook) = hook {
