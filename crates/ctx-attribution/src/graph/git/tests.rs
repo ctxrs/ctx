@@ -375,15 +375,24 @@ fn fake_authority_rejects_truly_divergent_live_worktrees() -> Result<(), Box<dyn
         None,
     );
 
-    assert!(matches!(
-        blame_with_authority(
-            &authority,
-            &file_id,
-            Some(LineRange { start: 1, end: 1 }),
-            None,
-        ),
-        Err(QueryError::AmbiguousRepositoryCandidates(details)) if details.candidates.is_empty()
-    ));
+    let error = blame_with_authority(
+        &authority,
+        &file_id,
+        Some(LineRange { start: 1, end: 1 }),
+        None,
+    )
+    .expect_err("divergent worktrees must remain ambiguous");
+    let diagnostic =
+        crate::diagnostic::from_adapter_error(&crate::errors::AdapterError::from(error));
+    assert_eq!(
+        diagnostic.message,
+        "More than one worktree of this repository has a different HEAD commit."
+    );
+    assert_eq!(
+        diagnostic.reason,
+        crate::protocol::BlameDiagnosticReason::RepositoryAmbiguous
+    );
+    assert!(diagnostic.candidates.is_empty());
     assert_eq!(authority.revalidations.get(), 0);
     Ok(())
 }

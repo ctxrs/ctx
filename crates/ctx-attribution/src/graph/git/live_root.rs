@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::git_executable::GitExecutable;
 use crate::protocol::CORE_REPOSITORY_LOCAL_ROOT_AUTHORIZATION_FINGERPRINT_DOMAIN;
-use crate::query::{AmbiguityCandidates, QueryError};
+use crate::query::QueryError;
 use crate::repository_path::BoundRepositoryRoot;
 
 use super::authority::{CertifiedLiveRoot, GitBlameAuthority, RepositoryWorktreeIdentity};
@@ -43,9 +43,7 @@ pub(super) fn unique_root<A: GitBlameAuthority + ?Sized>(
         return Err(QueryError::RepositoryUnavailable);
     };
     if heads.next().is_some() {
-        return Err(QueryError::AmbiguousRepositoryCandidates(
-            AmbiguityCandidates::undisclosed(),
-        ));
+        return Err(QueryError::AmbiguousWorktreeHeads);
     }
     equivalent.sort_by(|left, right| {
         right
