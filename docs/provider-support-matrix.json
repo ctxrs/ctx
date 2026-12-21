@@ -2170,13 +2170,14 @@
           "source_format": "rovodev_session_json_tree",
           "fidelity": "imported",
           "notes": [
-            "Reads Rovo Dev session_context.json files under ~/.rovodev/sessions or an explicit sessions/session path.",
+            "Reads Rovo Dev session_context.json files under ~/.rovodev/sessions (Rovo Dev CLI), ~/.rovo/sessions (Rovo CLI), or an explicit sessions/session path.",
             "Imports message_history/messages entries, tool-use/tool-result parts, workspace metadata, and parent-session metadata when present."
           ]
         }
       ],
       "history_locations": [
-        "Winner: safe `sessions.persistenceDir` from `~/.rovodev/config.yml`, otherwise `~/.rovodev/sessions` when absent."
+        "Winner: safe `sessions.persistenceDir` from `~/.rovodev/config.yml`, otherwise `~/.rovodev/sessions` when absent.",
+        "Rovo CLI fallback, only when that root does not exist and `~/.rovo` does: safe `sessions.persistenceDir` from `~/.rovo/config.yml`, otherwise `~/.rovo/sessions` when absent."
       ],
       "imports_existing_history": true,
       "captures_new_runs_passively": false,

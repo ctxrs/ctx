@@ -342,6 +342,32 @@ fn gemini_default_source_is_empty_until_chat_transcripts_exist() {
 }
 
 #[test]
+fn rovodev_default_discovery_falls_back_to_rovo_cli_sessions() {
+    let temp = tempdir();
+    let rovo_cli_sessions = temp.path().join(".rovo/sessions");
+    let session = rovo_cli_sessions.join("rovo-cli-session");
+    std::fs::create_dir_all(&session).unwrap();
+    std::fs::write(session.join("metadata.json"), "{}\n").unwrap();
+    let rovo_cli_source = |home: &std::path::Path| {
+        discover_provider_sources(home)
+            .into_iter()
+            .find(|source| {
+                source.provider == CaptureProvider::RovoDev && source.path == rovo_cli_sessions
+            })
+            .unwrap()
+    };
+
+    let source = rovo_cli_source(temp.path());
+    assert_eq!(source.status, ProviderSourceStatus::Empty);
+    assert_eq!(source.source_format, "rovodev_session_json_tree");
+
+    std::fs::write(session.join("session_context.json"), "{}\n").unwrap();
+    let source = rovo_cli_source(temp.path());
+    assert_eq!(source.status, ProviderSourceStatus::Available);
+    assert_eq!(source.import_support, ProviderImportSupport::Native);
+}
+
+#[test]
 fn tabnine_default_source_is_empty_until_chat_transcripts_exist() {
     let temp = tempdir();
     let tabnine = temp.path().join(".tabnine/agent");

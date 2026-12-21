@@ -638,6 +638,63 @@ fn rovodev_official_root_policy_replaces_default_and_suppresses_unreconstructibl
 }
 
 #[test]
+fn rovodev_selects_rovo_cli_sessions_only_without_rovo_dev_cli_sessions() {
+    let temp = tempdir();
+    let home = temp.path().join("home");
+    let cwd = temp.path().join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let rovo_dev_cli = home.join(".rovodev/sessions");
+    let rovo_cli = home.join(".rovo/sessions");
+
+    let report = resolve(&context(&home, &cwd), spec(CaptureProvider::RovoDev));
+    assert_eq!(source_paths(&report), vec![rovo_dev_cli.clone()]);
+    assert_eq!(report.sources[0].status, ProviderSourceStatus::Missing);
+
+    write(&rovo_cli.join("new/session_context.json"), "{}");
+    let report = resolve(&context(&home, &cwd), spec(CaptureProvider::RovoDev));
+    assert_eq!(source_paths(&report), vec![rovo_cli]);
+    assert_eq!(report.sources[0].status, ProviderSourceStatus::Available);
+    assert!(report.issues.is_empty());
+
+    write(&rovo_dev_cli.join("old/session_context.json"), "{}");
+    let report = resolve(&context(&home, &cwd), spec(CaptureProvider::RovoDev));
+    assert_eq!(source_paths(&report), vec![rovo_dev_cli]);
+    assert!(report.issues.is_empty());
+}
+
+#[test]
+fn rovodev_reads_rovo_cli_persistence_dir_without_rovo_dev_cli_sessions() {
+    let temp = tempdir();
+    let home = temp.path().join("home");
+    let cwd = temp.path().join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let custom = temp.path().join("rovo-cli-sessions");
+    write(&custom.join("one/session_context.json"), "{}");
+    write(
+        &home.join(".rovo/sessions/stale/session_context.json"),
+        "{}",
+    );
+    write(
+        &home.join(".rovo/config.yml"),
+        &format!(
+            "sessions:\n  persistenceDir: {}\n",
+            serde_json::to_string(custom.to_str().unwrap()).unwrap()
+        ),
+    );
+    let report = resolve(&context(&home, &cwd), spec(CaptureProvider::RovoDev));
+    assert_eq!(source_paths(&report), vec![custom]);
+    assert!(report.issues.is_empty());
+
+    write(
+        &home.join(".rovo/config.yml"),
+        "sessions:\n  persistenceDir: relative/path\n",
+    );
+    let blocked = resolve(&context(&home, &cwd), spec(CaptureProvider::RovoDev));
+    assert!(blocked.sources.is_empty());
+    assert_eq!(blocked.issues.len(), 1);
+}
+
+#[test]
 fn roo_code_official_root_policy_uses_jsonc_profiles_and_ignores_ctx_envs() {
     let temp = tempdir();
     let home = temp.path().join("home");
