@@ -370,6 +370,7 @@ pub enum QueryError {
     RepositoryUnavailable,
     GitUnavailable,
     AmbiguousRepositoryCandidates(AmbiguityCandidates),
+    AmbiguousWorktreeHeads,
     AmbiguousTarget(AmbiguityCandidates),
     AmbiguousCommitRewrite(AmbiguityCandidates),
     OperationUnavailable(QueryOperation),

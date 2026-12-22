@@ -1,5 +1,6 @@
 //! Diagnostic computation belongs to execution; the model contains only its data.
 use crate::errors::{AdapterError, protocol_error};
+use crate::query::QueryError;
 pub use ctx_attribution_model::{
     core_search_for, core_search_for_resolved, import_all, projection_diagnostic,
 };
@@ -7,6 +8,17 @@ use ctx_attribution_model::{new_diagnostic, *};
 use ctx_history_snapshot_reader::SnapshotError;
 
 pub(crate) fn from_adapter_error(error: &AdapterError) -> BlameDiagnostic {
+    if matches!(
+        error,
+        AdapterError::Query(QueryError::AmbiguousWorktreeHeads)
+    ) {
+        return new_diagnostic(
+            "ambiguous",
+            BlameDiagnosticReason::RepositoryAmbiguous,
+            "More than one worktree of this repository has a different HEAD commit.",
+            None,
+        );
+    }
     from_protocol_error(&protocol_error(error))
 }
 
