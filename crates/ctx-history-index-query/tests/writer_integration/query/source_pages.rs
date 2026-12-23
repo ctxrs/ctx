@@ -544,6 +544,41 @@ fn source_event_size_suffix_counts_structured_core_content() {
 }
 
 #[test]
+fn source_event_page_accepts_floats_that_need_exact_parsing() {
+    let temp = tempdir().unwrap();
+    let source = source("float-source-page.jsonl");
+    // Best-effort float parsing reads this back as 1234.567890123457, one byte
+    // shorter than the content size recorded in the order key.
+    let structured_content = serde_json::json!({ "n": 1234.5678901234567_f64 });
+    let mut writer = GenerationWriter::open(temp.path(), WriterOptions::default())
+        .unwrap()
+        .into_writer()
+        .unwrap();
+    writer.begin_source(source.clone()).unwrap();
+    writer
+        .add_core_record(with_annotation(
+            document(&source, 1, "normalized body"),
+            CoreRecordAnnotation {
+                structured_content: Some(structured_content.clone()),
+                ..CoreRecordAnnotation::default()
+            },
+        ))
+        .unwrap();
+    writer.certify_source(certificate(&source, 1, 1)).unwrap();
+    writer.commit(|_| true).unwrap();
+
+    // Background readers open pinned generations, without the full verification
+    // that would reject the record earlier.
+    let index = VerifiedIndex::open_pinned(temp.path()).unwrap();
+    let page = index.core_source_event_page(&source, None, 1).unwrap();
+    assert!(page.terminal);
+    assert_eq!(
+        page.items[0].core_record.content.structured_content,
+        Some(structured_content)
+    );
+}
+
+#[test]
 fn source_event_page_rejects_a_forged_order_size_suffix_before_returning_record() {
     let temp = tempdir().unwrap();
     let source = source("forged-source-order.jsonl");
