@@ -634,7 +634,7 @@ fn mixed_core_roles_build_and_pin_only_the_semantic_candidate() -> Result<()> {
     let mut builder = CoreBuilder::default();
     let mut embedder = MarkerEmbedder::default();
     let outcome = reconcile_all(&mut store, &index, &mut builder, &mut embedder)?;
-    assert_eq!(outcome.records_decoded, 2);
+    assert_eq!(outcome.records_decoded, 1);
     assert_eq!(outcome.records_embedded, 1);
     assert_eq!(outcome.records_filtered, 0);
     assert_eq!(builder.calls, vec![user.event_id.as_uuid()]);
@@ -759,7 +759,7 @@ fn role_policy_transition_rebuilds_semantic_state_without_reingesting_core() -> 
     )?;
     builder.calls.clear();
     let rebuilt = reconcile_generation(&mut store, &index, &revised, &mut builder, &mut embedder)?;
-    assert_eq!(rebuilt.records_decoded, 2);
+    assert_eq!(rebuilt.records_decoded, 1);
     assert_eq!(rebuilt.records_embedded, 1);
     assert_eq!(rebuilt.records_reused, 0);
     assert_eq!(builder.calls, vec![assistant.event_id.as_uuid()]);

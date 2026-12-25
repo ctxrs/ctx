@@ -252,6 +252,93 @@ impl VerifiedIndex {
         Ok(candidates)
     }
 
+    /// Walks one source's live documents in identity order and keeps the
+    /// semantic candidates. Stops after `limit` candidates or `document_limit`
+    /// documents, and only when another live document follows.
+    fn source_semantic_addresses_after(
+        &self,
+        source: &SourceKey,
+        after: Option<StableEntityId>,
+        policy: &SemanticGenerationPolicy,
+        limit: usize,
+        document_limit: u64,
+    ) -> Result<SourceSemanticAddresses> {
+        let fields = fields_from_schema(self.searcher.schema())?;
+        let other_policy;
+        let eligibility = if *policy == current_semantic_generation_policy() {
+            self.semantic_eligibility_postings()?
+        } else {
+            other_policy = self.semantic_policy_postings(policy)?;
+            &other_policy
+        };
+        let source_prefix = SourceEventOrderKey::source_prefix(source);
+        let range_end = SourceEventOrderKey::source_range_end(source);
+        let after_bound = after
+            .map(|identity| SourceEventOrderKey::source_after_bound(source, identity.digest()));
+        let segments = self.searcher.segment_readers();
+        let inverted_indexes = segments
+            .iter()
+            .map(|segment| segment.inverted_index(fields.source_event_order))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let streams = inverted_indexes
+            .iter()
+            .map(|inverted| {
+                let range = inverted.terms().range();
+                match after_bound.as_deref() {
+                    Some(bound) => range.gt(bound),
+                    None => range.ge(source_prefix),
+                }
+                .lt(&range_end)
+                .into_stream()
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let mut merged = TermMerger::new(streams);
+        let mut addresses = SourceSemanticAddresses {
+            candidates: Vec::new(),
+            documents: 0,
+            last: None,
+            terminal: true,
+        };
+        while merged.advance() {
+            #[cfg(any(test, feature = "test-support"))]
+            SOURCE_EVENT_ORDER_TERM_VISITS
+                .set(SOURCE_EVENT_ORDER_TERM_VISITS.get().saturating_add(1));
+            let order = SourceEventOrderKey::decode_for_source(source, merged.key())?;
+            let Some(address) = live_term_address(
+                &merged,
+                &inverted_indexes,
+                segments,
+                SOURCE_EVENT_ORDER_FIELD,
+            )?
+            else {
+                continue;
+            };
+            let candidate = EventAddressCandidate {
+                identity_digest: order.event_digest(),
+                address,
+                source_order: Some(order),
+            };
+            if addresses
+                .last
+                .is_some_and(|last| last.identity_digest == candidate.identity_digest)
+            {
+                return Err(IndexError::InvalidStoredDocumentField(
+                    SOURCE_EVENT_ORDER_FIELD,
+                ));
+            }
+            if addresses.candidates.len() == limit || addresses.documents == document_limit {
+                addresses.terminal = false;
+                break;
+            }
+            addresses.documents += 1;
+            addresses.last = Some(candidate);
+            if eligibility.includes(address)? {
+                addresses.candidates.push((candidate, addresses.documents));
+            }
+        }
+        Ok(addresses)
+    }
+
     fn semantic_event_addresses_after(
         &self,
         after: Option<StableEntityId>,
@@ -279,36 +366,12 @@ impl VerifiedIndex {
             SEMANTIC_EVENT_ORDER_TERM_VISITS
                 .set(SEMANTIC_EVENT_ORDER_TERM_VISITS.get().saturating_add(1));
             let order = SemanticEventOrderKey::decode(merged.key())?;
-            let mut address = None;
-            for (segment_ord, term_info) in merged.current_segment_ords_and_term_infos() {
-                let inverted = inverted_indexes.get(segment_ord).ok_or(
-                    IndexError::InvalidStoredDocumentField(SEMANTIC_EVENT_ORDER_FIELD),
-                )?;
-                let segment =
-                    segments
-                        .get(segment_ord)
-                        .ok_or(IndexError::InvalidStoredDocumentField(
-                            SEMANTIC_EVENT_ORDER_FIELD,
-                        ))?;
-                let mut postings =
-                    inverted.read_postings_from_terminfo(&term_info, IndexRecordOption::Basic)?;
-                let mut doc_id = postings.doc();
-                while doc_id != TERMINATED {
-                    if !segment.is_deleted(doc_id) {
-                        let segment_ord =
-                            u32::try_from(segment_ord).map_err(|_| IndexError::CountOverflow)?;
-                        if address
-                            .replace(DocAddress::new(segment_ord, doc_id))
-                            .is_some()
-                        {
-                            return Err(IndexError::InvalidStoredDocumentField(
-                                SEMANTIC_EVENT_ORDER_FIELD,
-                            ));
-                        }
-                    }
-                    doc_id = postings.advance();
-                }
-            }
+            let address = live_term_address(
+                &merged,
+                &inverted_indexes,
+                segments,
+                SEMANTIC_EVENT_ORDER_FIELD,
+            )?;
             if let Some(address) = address {
                 if eligibility.includes(address)? {
                     candidates.push(EventAddressCandidate {
@@ -326,73 +389,81 @@ impl VerifiedIndex {
         if let Some(postings) = self.semantic_eligibility_postings.get() {
             return Ok(postings);
         }
-        let fields = fields_from_schema(self.searcher.schema())?;
-        let mut total = 0_u64;
-        let mut selected_segments = Vec::with_capacity(self.searcher.segment_readers().len());
-        for segment in self.searcher.segment_readers() {
-            let max_doc =
-                usize::try_from(segment.max_doc()).map_err(|_| IndexError::CountOverflow)?;
-            let mut message_docs = vec![false; max_doc];
-            let mut discovery_eligible_docs = vec![false; max_doc];
-            let mut selected_docs = vec![false; max_doc];
-            let discovery_eligible = segment.inverted_index(fields.discovery_eligible)?;
-            if let Some(term_info) = discovery_eligible
-                .get_term_info(&Term::from_field_u64(fields.discovery_eligible, 1))?
-            {
-                let mut postings = discovery_eligible
-                    .read_postings_from_terminfo(&term_info, IndexRecordOption::Basic)?;
-                let mut doc_id = postings.doc();
-                while doc_id != TERMINATED {
-                    if !segment.is_deleted(doc_id) {
-                        discovery_eligible_docs[doc_id as usize] = true;
-                    }
-                    doc_id = postings.advance();
-                }
-            }
-            let event_types = segment.inverted_index(fields.event_type)?;
-            if let Some(term_info) =
-                event_types.get_term_info(&Term::from_field_text(fields.event_type, "message"))?
-            {
-                let mut postings = event_types
-                    .read_postings_from_terminfo(&term_info, IndexRecordOption::Basic)?;
-                let mut doc_id = postings.doc();
-                while doc_id != TERMINATED {
-                    if !segment.is_deleted(doc_id) {
-                        message_docs[doc_id as usize] = true;
-                    }
-                    doc_id = postings.advance();
-                }
-            }
-            let roles = segment.inverted_index(fields.role)?;
-            if let Some(term_info) =
-                roles.get_term_info(&Term::from_field_text(fields.role, "user"))?
-            {
-                let mut postings =
-                    roles.read_postings_from_terminfo(&term_info, IndexRecordOption::Basic)?;
-                let mut doc_id = postings.doc();
-                while doc_id != TERMINATED {
-                    if !segment.is_deleted(doc_id)
-                        && message_docs[doc_id as usize]
-                        && discovery_eligible_docs[doc_id as usize]
-                    {
-                        selected_docs[doc_id as usize] = true;
-                        total = total.checked_add(1).ok_or(IndexError::CountOverflow)?;
-                    }
-                    doc_id = postings.advance();
-                }
-            }
-            selected_segments.push(selected_docs);
-        }
-        let computed = SemanticEligibilityPostings {
-            total,
-            segments: selected_segments,
-        };
+        let computed = self.semantic_policy_postings(&current_semantic_generation_policy())?;
         let _ = self.semantic_eligibility_postings.set(computed);
         self.semantic_eligibility_postings
             .get()
             .ok_or(IndexError::WriterInvariant(
                 "semantic eligibility postings were not cached",
             ))
+    }
+
+    /// Selects the live documents one semantic policy admits, from indexed
+    /// metadata alone.
+    fn semantic_policy_postings(
+        &self,
+        policy: &SemanticGenerationPolicy,
+    ) -> Result<SemanticEligibilityPostings> {
+        let fields = fields_from_schema(self.searcher.schema())?;
+        let mut total = 0_usize;
+        let mut selected_segments = Vec::with_capacity(self.searcher.segment_readers().len());
+        let mut role_segments = Vec::with_capacity(self.searcher.segment_readers().len());
+        for segment in self.searcher.segment_readers() {
+            let max_doc =
+                usize::try_from(segment.max_doc()).map_err(|_| IndexError::CountOverflow)?;
+            let mut class_docs = vec![false; max_doc];
+            let mut discovery_eligible_docs = vec![false; max_doc];
+            let mut selected_docs = vec![false; max_doc];
+            visit_live_documents(
+                segment,
+                &Term::from_field_u64(fields.discovery_eligible, 1),
+                |doc| discovery_eligible_docs[doc] = true,
+            )?;
+            for class in policy.candidate_event_classes {
+                visit_live_documents(
+                    segment,
+                    &Term::from_field_text(fields.event_type, class.as_str()),
+                    |doc| class_docs[doc] = true,
+                )?;
+            }
+            for role in policy.candidate_roles {
+                visit_live_documents(
+                    segment,
+                    &Term::from_field_text(fields.role, role.as_str()),
+                    |doc| {
+                        if class_docs[doc] && discovery_eligible_docs[doc] {
+                            selected_docs[doc] = true;
+                        }
+                    },
+                )?;
+            }
+            let mut message_docs = vec![false; max_doc];
+            visit_live_documents(
+                segment,
+                &Term::from_field_text(fields.event_type, SourceEventClass::Message.as_str()),
+                |doc| message_docs[doc] = true,
+            )?;
+            let mut message_roles = vec![None; max_doc];
+            for role in [SourceEventRole::User, SourceEventRole::Assistant] {
+                visit_live_documents(
+                    segment,
+                    &Term::from_field_text(fields.role, role.as_str()),
+                    |doc| {
+                        if message_docs[doc] {
+                            message_roles[doc] = Some(role);
+                        }
+                    },
+                )?;
+            }
+            total += selected_docs.iter().filter(|selected| **selected).count();
+            selected_segments.push(selected_docs);
+            role_segments.push(message_roles);
+        }
+        Ok(SemanticEligibilityPostings {
+            total: u64::try_from(total).map_err(|_| IndexError::CountOverflow)?,
+            segments: selected_segments,
+            message_roles: role_segments,
+        })
     }
 
     fn event_record(&self, address: DocAddress, fields: Fields) -> Result<EventRecord> {
@@ -402,6 +473,64 @@ impl VerifiedIndex {
     fn core_event_record(&self, address: DocAddress, fields: Fields) -> Result<CoreEventRecord> {
         stored_core_event_record(&self.searcher, address, fields)
     }
+}
+
+/// Visits every live document of one segment that holds `term`.
+fn visit_live_documents(
+    segment: &SegmentReader,
+    term: &Term,
+    mut visit: impl FnMut(usize),
+) -> Result<()> {
+    let inverted = segment.inverted_index(term.field())?;
+    let Some(term_info) = inverted.get_term_info(term)? else {
+        return Ok(());
+    };
+    let mut postings =
+        inverted.read_postings_from_terminfo(&term_info, IndexRecordOption::Basic)?;
+    let mut doc_id = postings.doc();
+    while doc_id != TERMINATED {
+        if !segment.is_deleted(doc_id) {
+            visit(doc_id as usize);
+        }
+        doc_id = postings.advance();
+    }
+    Ok(())
+}
+
+/// Resolves the merged term's only live document across segments, or `None`
+/// when every posting is deleted.
+fn live_term_address(
+    merged: &TermMerger<'_>,
+    inverted_indexes: &[std::sync::Arc<InvertedIndexReader>],
+    segments: &[SegmentReader],
+    field: &'static str,
+) -> Result<Option<DocAddress>> {
+    let mut address = None;
+    for (segment_ord, term_info) in merged.current_segment_ords_and_term_infos() {
+        let inverted = inverted_indexes
+            .get(segment_ord)
+            .ok_or(IndexError::InvalidStoredDocumentField(field))?;
+        let segment = segments
+            .get(segment_ord)
+            .ok_or(IndexError::InvalidStoredDocumentField(field))?;
+        let mut postings =
+            inverted.read_postings_from_terminfo(&term_info, IndexRecordOption::Basic)?;
+        let mut doc_id = postings.doc();
+        while doc_id != TERMINATED {
+            if !segment.is_deleted(doc_id) {
+                let segment_ord =
+                    u32::try_from(segment_ord).map_err(|_| IndexError::CountOverflow)?;
+                if address
+                    .replace(DocAddress::new(segment_ord, doc_id))
+                    .is_some()
+                {
+                    return Err(IndexError::InvalidStoredDocumentField(field));
+                }
+            }
+            doc_id = postings.advance();
+        }
+    }
+    Ok(address)
 }
 
 /// Pulls one globally ordered page from traversal-scoped segment streams.

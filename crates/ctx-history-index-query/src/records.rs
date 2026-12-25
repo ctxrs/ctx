@@ -390,6 +390,16 @@ pub(super) struct EventAddressCandidate {
     pub(super) source_order: Option<SourceEventOrderKey>,
 }
 
+/// One source's semantic candidates in identity order, each with the number of
+/// live documents walked through it.
+pub(super) struct SourceSemanticAddresses {
+    pub(super) candidates: Vec<(EventAddressCandidate, u64)>,
+    pub(super) documents: u64,
+    /// Last walked document, candidate or not.
+    pub(super) last: Option<EventAddressCandidate>,
+    pub(super) terminal: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SessionEventAddressCandidate {
     pub(super) order: SessionEventOrderKey,

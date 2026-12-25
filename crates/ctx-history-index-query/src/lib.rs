@@ -24,7 +24,7 @@ pub(crate) use records::stored_event_record;
 use records::{
     core_event_fast_preflight, stored_core_event_record, stored_core_event_record_with_size,
     stored_core_event_record_with_source_json, CoreEventIdentityColumns, EventAddressCandidate,
-    SessionEventAddressCandidate,
+    SessionEventAddressCandidate, SourceSemanticAddresses,
 };
 use records::{ranked_event_ref_at_address, ranked_event_ref_at_address_with_order};
 
@@ -58,8 +58,9 @@ use tantivy::{
 use uuid::Uuid;
 
 use ctx_history_index_format::{
-    core_content_bytes, CompactIdentity, SemanticEventOrderKey, SessionEventOrderKey,
-    SourceEventOrderKey,
+    core_content_bytes, current_semantic_generation_policy, CompactIdentity, SemanticEventOrderKey,
+    SemanticGenerationPolicy, SessionEventOrderKey, SourceEventClass, SourceEventOrderKey,
+    SourceEventRole,
 };
 use ctx_history_index_format::{
     fields_from_schema, hex, source_token, Fields, MAX_DOCUMENT_METADATA_BYTES,
@@ -81,18 +82,29 @@ const SEMANTIC_EVENT_ORDER_FIELD: &str = "semantic_event_order";
 pub(crate) struct SemanticEligibilityPostings {
     total: u64,
     segments: Vec<Vec<bool>>,
+    message_roles: Vec<Vec<Option<SourceEventRole>>>,
 }
 
 impl SemanticEligibilityPostings {
     fn includes(&self, address: DocAddress) -> Result<bool> {
-        self.segments
-            .get(address.segment_ord as usize)
-            .and_then(|segment| segment.get(address.doc_id as usize))
-            .copied()
-            .ok_or(IndexError::InvalidStoredDocumentField(
-                SEMANTIC_EVENT_ORDER_FIELD,
-            ))
+        document_value(&self.segments, address)
     }
+
+    /// Returns the role of a user or assistant message, or `None` for any other
+    /// document.
+    fn message_role(&self, address: DocAddress) -> Result<Option<SourceEventRole>> {
+        document_value(&self.message_roles, address)
+    }
+}
+
+fn document_value<T: Copy>(segments: &[Vec<T>], address: DocAddress) -> Result<T> {
+    segments
+        .get(address.segment_ord as usize)
+        .and_then(|segment| segment.get(address.doc_id as usize))
+        .copied()
+        .ok_or(IndexError::InvalidStoredDocumentField(
+            SEMANTIC_EVENT_ORDER_FIELD,
+        ))
 }
 
 #[cfg(any(test, feature = "test-support"))]

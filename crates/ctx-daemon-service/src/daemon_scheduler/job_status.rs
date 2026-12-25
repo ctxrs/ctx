@@ -198,6 +198,10 @@ pub(super) fn daemon_semantic_job_did_work(value: &Value) -> bool {
             .get("source_records_decoded")
             .and_then(Value::as_u64)
             .is_some_and(|records| records > 0)
+        // Committed progress counts even when no source document needed decoding.
+        || value
+            .get("semantic_progress_sequence")
+            .is_some_and(Value::is_u64)
 }
 
 pub(super) fn write_daemon_job_status_unless_deadline_skip(
