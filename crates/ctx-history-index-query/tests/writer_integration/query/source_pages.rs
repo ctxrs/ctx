@@ -437,6 +437,139 @@ fn sparse_source_pages_visit_only_exact_source_terms_across_segments_and_reopen(
     );
 }
 
+/// Semantic catch-up used to decode every document of a changed source to find
+/// its few user messages, which took minutes for a chat with mostly tool output.
+#[test]
+fn source_semantic_pages_count_every_document_but_load_only_candidates() {
+    const BASE: u64 = 40;
+    const TOTAL: u64 = 60;
+
+    let temp = tempdir().unwrap();
+    let target = source("mostly-tool-output.jsonl");
+    let other = source("other-chat.jsonl");
+    let record = |sequence: u64| {
+        let mut record = document(&target, sequence, "body");
+        let role = if sequence.is_multiple_of(7) {
+            "user"
+        } else {
+            "assistant"
+        };
+        record.role = Some(role.to_owned());
+        if sequence == 14 {
+            record = retrieval_excluded(record);
+        }
+        record
+    };
+    let mut first = GenerationWriter::open(temp.path(), WriterOptions::default())
+        .unwrap()
+        .into_writer()
+        .unwrap();
+    first.test_disable_merges().unwrap();
+    first.begin_source(target.clone()).unwrap();
+    for sequence in 1..=BASE {
+        first.add_core_record(record(sequence)).unwrap();
+    }
+    first
+        .certify_source(appendable_certificate(&target, 1, BASE, 40))
+        .unwrap();
+    first.begin_source(other.clone()).unwrap();
+    first
+        .add_core_record(document(&other, 1, "other body"))
+        .unwrap();
+    first.certify_source(certificate(&other, 1, 1)).unwrap();
+    first.commit(|_| true).unwrap();
+    let mut append = GenerationWriter::open(temp.path(), WriterOptions::default())
+        .unwrap()
+        .into_writer()
+        .unwrap();
+    append.test_disable_merges().unwrap();
+    let base = append.begin_source_append(target.clone()).unwrap().clone();
+    for sequence in BASE + 1..=TOTAL {
+        append.add_core_record(record(sequence)).unwrap();
+    }
+    let proof = CertifiedSourceAppend::certify(
+        &base,
+        appendable_certificate(&target, 2, TOTAL, 60),
+        40,
+        [1; 32],
+    )
+    .unwrap();
+    append.certify_source_append(proof).unwrap();
+    append.commit(|_| true).unwrap();
+
+    let index = VerifiedIndex::open(temp.path()).unwrap();
+    let policy = current_semantic_generation_policy();
+    let every_document = index
+        .core_source_event_page(&target, None, MAX_SOURCE_EVENT_PAGE_ITEMS)
+        .unwrap()
+        .items;
+    assert_eq!(every_document.len() as u64, TOTAL);
+    let expected = every_document
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| {
+            record.core_record.content.is_discovery_eligible()
+                && policy.includes_event(&record.event.event_type, record.event.role.as_deref())
+        })
+        .map(|(position, record)| (position as u64 + 1, record.event_id))
+        .collect::<Vec<_>>();
+    assert_eq!(expected.len(), 7);
+
+    let default_budget = DEFAULT_CORE_EVENT_PAGE_BUDGET;
+    for (limit, document_limit, budget) in [
+        (MAX_SOURCE_EVENT_PAGE_ITEMS, u64::MAX, default_budget),
+        (expected.len(), u64::MAX, default_budget),
+        (2, u64::MAX, default_budget),
+        (2, 5, default_budget),
+        (MAX_SOURCE_EVENT_PAGE_ITEMS, 1, default_budget),
+        (
+            MAX_SOURCE_EVENT_PAGE_ITEMS,
+            20,
+            CoreEventPageBudget::new(1, 1),
+        ),
+    ] {
+        let case = format!("limit {limit}, documents {document_limit}, budget {budget:?}");
+        ctx_history_index_query::reset_stored_core_event_record_materializations();
+        let mut found = Vec::new();
+        let mut documents = 0;
+        let mut pages = 0;
+        let mut cursor = None;
+        loop {
+            let page = index
+                .core_source_semantic_event_page_with_limits(
+                    &target,
+                    cursor.as_ref(),
+                    &policy,
+                    limit,
+                    document_limit,
+                    budget,
+                )
+                .unwrap();
+            pages += 1;
+            assert!(page.items.len() <= limit, "{case}");
+            assert!(page.documents <= document_limit, "{case}");
+            found.extend(
+                page.documents_through
+                    .iter()
+                    .zip(&page.items)
+                    .map(|(through, record)| (documents + through, record.event_id)),
+            );
+            documents += page.documents;
+            if page.terminal {
+                assert!(page.next_cursor.is_none(), "{case}");
+                break;
+            }
+            assert!(page.documents > 0, "{case}: a page must advance");
+            cursor = page.next_cursor;
+        }
+        assert_eq!(found, expected, "{case}");
+        assert_eq!(documents, TOTAL, "{case}");
+        // Each page may load one more document for its cursor identity.
+        let loaded = ctx_history_index_query::stored_core_event_record_materializations();
+        assert!(loaded <= expected.len() + pages, "{case}: loaded {loaded}");
+    }
+}
+
 #[test]
 fn source_event_byte_budget_returns_large_singletons_without_skips_or_extra_decodes() {
     let temp = tempdir().unwrap();

@@ -484,10 +484,8 @@ fn ready_empty_v2_generation_is_observed_without_constructing_an_executor() -> R
 #[test]
 fn bounded_zero_eligible_reconciliation_advances_one_boundary_without_executor() -> Result<()> {
     let fixture = CoreFixture::new();
-    // The semantic page budget is512; the Core reader's larger maximum is
-    // not the selected semantic work-unit size.
-    const SEMANTIC_PAGE_RECORDS: usize = 512;
-    let record_count = SEMANTIC_PAGE_RECORDS + 1;
+    // One boundary walks past a full page of documents that need no decoding.
+    let record_count = 513;
     let mut records = Vec::with_capacity(record_count);
     for sequence in 0..record_count as u64 {
         let mut record = fixture.record(sequence, EventRole::User, "excluded retrieval result");
@@ -510,10 +508,7 @@ fn bounded_zero_eligible_reconciliation_advances_one_boundary_without_executor()
     )?;
     assert_eq!(first["status"], "budget_exhausted", "{first:#}");
     assert_eq!(first["semantic_progress_sequence"], 1, "{first:#}");
-    assert_eq!(
-        first["source_records_decoded"], SEMANTIC_PAGE_RECORDS,
-        "{first:#}"
-    );
+    assert_eq!(first["source_records_decoded"], 0, "{first:#}");
     assert!(runtime.semantic_executor.is_none());
 
     let second = run_daemon_semantic_job_one_durable_boundary(
@@ -527,21 +522,7 @@ fn bounded_zero_eligible_reconciliation_advances_one_boundary_without_executor()
     )?;
     assert_eq!(second["status"], "budget_exhausted", "{second:#}");
     assert_eq!(second["semantic_progress_sequence"], 2, "{second:#}");
-    assert_eq!(second["source_records_decoded"], 1, "{second:#}");
-    assert!(runtime.semantic_executor.is_none());
-
-    let third = run_daemon_semantic_job_one_durable_boundary(
-        fixture.temp.path(),
-        &source_generation,
-        &mut runtime,
-        None,
-        true,
-        &ARTIFACT,
-        &CONFIG,
-    )?;
-    assert_eq!(third["status"], "budget_exhausted", "{third:#}");
-    assert_eq!(third["semantic_progress_sequence"], 3, "{third:#}");
-    assert_eq!(third["source_records_decoded"], 0, "{third:#}");
+    assert_eq!(second["source_records_decoded"], 0, "{second:#}");
     assert!(runtime.semantic_executor.is_none());
 
     let ready = run_daemon_semantic_job_one_durable_boundary(
@@ -554,7 +535,7 @@ fn bounded_zero_eligible_reconciliation_advances_one_boundary_without_executor()
         &CONFIG,
     )?;
     assert_eq!(ready["status"], "ready", "{ready:#}");
-    assert_eq!(ready["semantic_progress_sequence"], 4, "{ready:#}");
+    assert_eq!(ready["semantic_progress_sequence"], 3, "{ready:#}");
     assert_eq!(ready["source_generation_ready"], true, "{ready:#}");
     assert!(runtime.semantic_executor.is_none());
     Ok(())

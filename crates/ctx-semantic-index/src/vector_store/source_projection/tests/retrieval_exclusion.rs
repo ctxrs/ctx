@@ -48,7 +48,7 @@ fn retrieval_excluded_events_never_enter_the_source_backed_semantic_projection()
     let mut builder = CoreBuilder::default();
     let mut embedder = MarkerEmbedder::default();
     let outcome = reconcile_all(&mut store, &index, &mut builder, &mut embedder)?;
-    assert_eq!(outcome.records_decoded, 1);
+    assert_eq!(outcome.records_decoded, 0);
     assert_eq!(outcome.records_embedded, 0);
     assert!(builder.calls.is_empty());
     assert_eq!(embedder.chunks, 0);

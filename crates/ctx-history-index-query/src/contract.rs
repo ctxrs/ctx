@@ -14,6 +14,10 @@ pub const MAX_SEMANTIC_PAIRING_PAGE_ITEMS: usize = 64;
 /// Maximum number of complete records retained for one exact source page.
 pub const MAX_SOURCE_EVENT_PAGE_ITEMS: usize = 4_096;
 
+/// Maximum number of source documents one semantic source page walks, loaded or
+/// not. Bounds how long a run without candidates can hold the caller.
+pub const MAX_SOURCE_SEMANTIC_PAGE_DOCUMENTS: u64 = 65_536;
+
 /// Maximum number of complete records retained for one exact session page.
 pub const MAX_SESSION_EVENT_PAGE_ITEMS: usize = 4_096;
 
@@ -156,6 +160,27 @@ pub struct CoreSourceEventPage {
     pub items: Vec<CoreEventRecord>,
     pub encoded_core_bytes: usize,
     pub content_bytes: usize,
+    pub next_cursor: Option<SourceEventCursor>,
+    pub terminal: bool,
+}
+
+/// One page of an exact source's semantic candidates, with the number of source
+/// documents it covers.
+///
+/// Documents that are not candidates are counted from the source order index and
+/// never loaded, so a page costs its candidates instead of the whole source.
+#[derive(Debug, Clone)]
+pub struct CoreSourceSemanticEventPage {
+    pub generation_id: String,
+    pub source: SourceKey,
+    pub items: Vec<CoreEventRecord>,
+    /// Live source documents from the cursor through each item, inclusive.
+    pub documents_through: Vec<u64>,
+    /// Live source documents from the cursor through the end of the page.
+    pub documents: u64,
+    pub encoded_core_bytes: usize,
+    pub content_bytes: usize,
+    /// Continues after the last covered document, candidate or not.
     pub next_cursor: Option<SourceEventCursor>,
     pub terminal: bool,
 }

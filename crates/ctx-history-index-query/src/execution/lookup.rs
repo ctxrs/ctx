@@ -101,6 +101,7 @@ impl VerifiedIndex {
             .collect::<std::io::Result<Vec<_>>>()?;
         let mut merged = TermMerger::new(streams);
 
+        let messages = self.semantic_eligibility_postings()?;
         let mut latest_assistant = None;
         loop {
             let candidates = session_event_address_page(
@@ -115,10 +116,20 @@ impl VerifiedIndex {
             }
 
             for candidate in candidates {
+                if candidate.order <= after {
+                    return Err(IndexError::InvalidStoredDocumentField(
+                        SESSION_EVENT_ORDER_FIELD,
+                    ));
+                }
+                after = candidate.order;
+                // Tool records make up most of a long session. Pass them by
+                // their indexed metadata and look up only the messages.
+                let Some(role) = messages.message_role(candidate.address)? else {
+                    continue;
+                };
                 let (event, _) =
                     ranked_event_ref_at_address(&self.searcher, candidate.address, fields)?;
-                if candidate.order <= after
-                    || event.session_id != session_id.as_uuid()
+                if event.session_id != session_id.as_uuid()
                     || event.source_owner_digest != session_id.source_digest()
                     || event.event_id != candidate.order.event_id()
                     || event.event_sequence != candidate.order.event_sequence()
@@ -128,33 +139,8 @@ impl VerifiedIndex {
                         SESSION_EVENT_ORDER_FIELD,
                     ));
                 }
-                after = candidate.order;
-                // These exact projections are audited at publication and pinned
-                // with the generation. Probe postings without loading Core bodies.
-                let has_term =
-                    |field, value: &str| -> Result<bool> {
-                        let segment = segments.get(candidate.address.segment_ord as usize).ok_or(
-                            IndexError::InvalidStoredDocumentField(SESSION_EVENT_ORDER_FIELD),
-                        )?;
-                        let inverted = segment.inverted_index(field)?;
-                        let term = Term::from_field_text(field, value);
-                        let Some(mut postings) =
-                            inverted.read_postings(&term, IndexRecordOption::Basic)?
-                        else {
-                            return Ok(false);
-                        };
-                        let doc = candidate.address.doc_id;
-                        Ok(postings.doc() == doc
-                            || (postings.doc() < doc && postings.seek(doc) == doc))
-                    };
-                if !has_term(fields.event_type, "message")? {
-                    continue;
-                }
-                if has_term(fields.role, "user")? {
+                if role == SourceEventRole::User {
                     return Ok(latest_assistant);
-                }
-                if !has_term(fields.role, "assistant")? {
-                    continue;
                 }
 
                 let Some(batch) = self.core_events_by_ids_with_strict_budget(

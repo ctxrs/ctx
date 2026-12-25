@@ -195,7 +195,14 @@ pub(super) struct SourceBackedSemanticPage {
     pub(super) source_identity_digest: String,
     /// Exclusive keyset cursor used to request this page.
     pub(super) after: Option<StableEntityId>,
+    /// Semantic candidates only. Other source documents are counted, not loaded.
     pub(super) records: Vec<CoreEventRecord>,
+    /// Source documents covered through each record.
+    pub(super) documents_through: Vec<u64>,
+    /// Source documents covered by the whole page.
+    pub(super) documents: u64,
+    /// Last covered document, which the next page continues after.
+    pub(super) last: Option<StableEntityId>,
     pub(super) terminal: bool,
 }
 
@@ -369,9 +376,10 @@ impl SemanticVectorStore {
                 after,
             )
         });
-        let core_page = index.core_source_event_page(
+        let core_page = index.core_source_semantic_event_page(
             &source.source,
             cursor.as_ref(),
+            &generation.semantic_policy,
             source_event_page_limit(&model_contract),
         )?;
         let record_bytes_decoded = u64::try_from(core_page.encoded_core_bytes)?;
@@ -379,7 +387,13 @@ impl SemanticVectorStore {
             core_generation_id: core_page.generation_id,
             source_identity_digest: source.aggregate.source_identity_digest().to_owned(),
             after,
+            last: core_page
+                .next_cursor
+                .map(|cursor| cursor.after())
+                .or_else(|| core_page.items.last().map(|record| record.event_id)),
             records: core_page.items,
+            documents_through: core_page.documents_through,
+            documents: core_page.documents,
             terminal: core_page.terminal,
         };
         validate_page(frontier, &page)?;
@@ -539,12 +553,16 @@ impl SemanticVectorStore {
             processed_page_records = processed_page_records.saturating_add(1);
         }
 
-        let page_was_truncated = processed_page_records < page.records.len();
-        page.records.truncate(processed_page_records);
-        if page_was_truncated {
+        if let Some(last) = processed_page_records
+            .checked_sub(1)
+            .filter(|_| processed_page_records < page.records.len())
+        {
+            page.records.truncate(processed_page_records);
+            page.documents = page.documents_through[last];
+            page.last = Some(page.records[last].event_id);
             page.terminal = false;
         }
-        let page_documents = u64::try_from(page.records.len())?;
+        let page_documents = page.documents;
         let processed_documents = frontier
             .processed_source_documents
             .checked_add(page_documents)
@@ -643,8 +661,8 @@ impl SemanticVectorStore {
         frontier.processed_source_documents = processed_documents;
         frontier.processed_source_semantic_documents = processed_semantic_documents;
         frontier.processed_source_filtered_documents = processed_filtered_documents;
-        if let Some(last) = page.records.last() {
-            frontier.after_identity = Some(last.event_id.encode_canonical()?.to_vec());
+        if let Some(last) = page.last {
+            frontier.after_identity = Some(last.encode_canonical()?.to_vec());
         }
         frontier.source_scan_complete = page.terminal;
         frontier.last_failure = None;

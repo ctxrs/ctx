@@ -87,6 +87,149 @@ impl VerifiedIndex {
         self.materialize_core_source_event_page(plan)
     }
 
+    /// Enumerates the documents of one exact source that `policy` selects, in
+    /// strict full `StableEntityId` order, counting every other live document
+    /// it passes.
+    ///
+    /// At most `limit` candidates are loaded. A page also ends after
+    /// [`MAX_SOURCE_SEMANTIC_PAGE_DOCUMENTS`] documents, so a long run without
+    /// candidates still returns to the caller.
+    pub fn core_source_semantic_event_page(
+        &self,
+        source: &SourceKey,
+        cursor: Option<&SourceEventCursor>,
+        policy: &SemanticGenerationPolicy,
+        limit: usize,
+    ) -> Result<CoreSourceSemanticEventPage> {
+        self.core_source_semantic_event_page_with_limits(
+            source,
+            cursor,
+            policy,
+            limit,
+            MAX_SOURCE_SEMANTIC_PAGE_DOCUMENTS,
+            DEFAULT_CORE_EVENT_PAGE_BUDGET,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn core_source_semantic_event_page_with_limits(
+        &self,
+        source: &SourceKey,
+        cursor: Option<&SourceEventCursor>,
+        policy: &SemanticGenerationPolicy,
+        limit: usize,
+        document_limit: u64,
+        budget: CoreEventPageBudget,
+    ) -> Result<CoreSourceSemanticEventPage> {
+        if !(1..=MAX_SOURCE_EVENT_PAGE_ITEMS).contains(&limit) {
+            return Err(IndexError::InvalidSourceEventPageSize {
+                requested: limit,
+                maximum: MAX_SOURCE_EVENT_PAGE_ITEMS,
+            });
+        }
+        validate_core_event_page_budget(budget)?;
+        source.validate_contract()?;
+        let after = cursor
+            .map(|cursor| self.validate_source_event_cursor(source, cursor))
+            .transpose()?;
+        self.validate_source_event_source(source)?;
+        let fields = fields_from_schema(self.searcher.schema())?;
+        let addresses =
+            self.source_semantic_addresses_after(source, after, policy, limit, document_limit)?;
+        let mut items = Vec::with_capacity(addresses.candidates.len());
+        let mut documents_through = Vec::with_capacity(addresses.candidates.len());
+        let mut encoded_core_bytes = 0_usize;
+        let mut content_bytes = 0_usize;
+        let mut budget_reached = false;
+        for (candidate, documents) in addresses.candidates {
+            let order = candidate
+                .source_order
+                .ok_or(IndexError::InvalidStoredDocumentField(
+                    SOURCE_EVENT_ORDER_FIELD,
+                ))?;
+            if !items.is_empty()
+                && !core_event_page_budget_admits(
+                    budget,
+                    encoded_core_bytes,
+                    content_bytes,
+                    order.encoded_core_bytes(),
+                    order.content_bytes(),
+                )
+            {
+                budget_reached = true;
+                break;
+            }
+            let (record, _) = self.load_source_event(source, candidate, fields)?;
+            if !policy.includes_event(&record.event.event_type, record.event.role.as_deref()) {
+                return Err(IndexError::InvalidStoredDocumentField(
+                    SOURCE_EVENT_ORDER_FIELD,
+                ));
+            }
+            encoded_core_bytes = encoded_core_bytes
+                .checked_add(order.encoded_core_bytes())
+                .ok_or(IndexError::CountOverflow)?;
+            content_bytes = content_bytes
+                .checked_add(order.content_bytes())
+                .ok_or(IndexError::CountOverflow)?;
+            items.push(record);
+            documents_through.push(documents);
+        }
+        let last_item = items.last().map(|record| record.event_id);
+        let (documents, last) = match (budget_reached, addresses.last) {
+            (true, _) => (documents_through.last().copied().unwrap_or(0), last_item),
+            (false, Some(last))
+                if !addresses.terminal
+                    && last_item.map(|item| item.digest()) != Some(last.identity_digest) =>
+            {
+                // Only the stored record holds the complete identity a cursor needs.
+                let (record, _) = self.load_source_event(source, last, fields)?;
+                (addresses.documents, Some(record.event_id))
+            }
+            (false, _) => (addresses.documents, last_item),
+        };
+        let terminal = addresses.terminal && !budget_reached;
+        let next_cursor = last
+            .filter(|_| !terminal)
+            .map(|last| SourceEventCursor::new(self.generation_id.clone(), source.clone(), last));
+        if !terminal && next_cursor.is_none() {
+            return Err(IndexError::InvalidStoredDocumentField(
+                SOURCE_EVENT_ORDER_FIELD,
+            ));
+        }
+        Ok(CoreSourceSemanticEventPage {
+            generation_id: self.generation_id.clone(),
+            source: source.clone(),
+            items,
+            documents_through,
+            documents,
+            encoded_core_bytes,
+            content_bytes,
+            next_cursor,
+            terminal,
+        })
+    }
+
+    /// Loads one selected source document and checks it against its order key.
+    fn load_source_event(
+        &self,
+        source: &SourceKey,
+        candidate: EventAddressCandidate,
+        fields: Fields,
+    ) -> Result<(CoreEventRecord, SourceEventOrderKey)> {
+        let (record, stored_core_bytes) =
+            stored_core_event_record_with_size(&self.searcher, candidate.address, fields)?;
+        let order = SourceEventOrderKey::for_core_record(&record.core_record, stored_core_bytes)?;
+        if candidate.source_order != Some(order)
+            || record.event_id.digest() != candidate.identity_digest
+            || !record.core_record.source.exact_descriptor_eq(source)
+        {
+            return Err(IndexError::InvalidStoredDocumentField(
+                SOURCE_EVENT_ORDER_FIELD,
+            ));
+        }
+        Ok((record, order))
+    }
+
     /// Enumerates one source page while retaining each record's exact stored
     /// Core JSON for digesting and byte-identical derived transport.
     pub fn stored_core_source_event_page(
@@ -200,24 +343,7 @@ impl VerifiedIndex {
         let mut actual_encoded_core_bytes = 0_usize;
         let mut actual_content_bytes = 0_usize;
         for candidate in plan.items {
-            let expected_order =
-                candidate
-                    .source_order
-                    .ok_or(IndexError::InvalidStoredDocumentField(
-                        SOURCE_EVENT_ORDER_FIELD,
-                    ))?;
-            let (record, stored_core_bytes) =
-                stored_core_event_record_with_size(&self.searcher, candidate.address, fields)?;
-            let actual_order =
-                SourceEventOrderKey::for_core_record(&record.core_record, stored_core_bytes)?;
-            if actual_order != expected_order
-                || record.event_id.digest() != candidate.identity_digest
-                || !record.core_record.source.exact_descriptor_eq(&plan.source)
-            {
-                return Err(IndexError::InvalidStoredDocumentField(
-                    SOURCE_EVENT_ORDER_FIELD,
-                ));
-            }
+            let (record, actual_order) = self.load_source_event(&plan.source, candidate, fields)?;
             actual_encoded_core_bytes = actual_encoded_core_bytes
                 .checked_add(actual_order.encoded_core_bytes())
                 .ok_or(IndexError::CountOverflow)?;

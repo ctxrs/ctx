@@ -56,26 +56,14 @@ impl SemanticGenerationPolicy {
     /// Core event. This decision is semantic-owned and never participates in
     /// Core generation compatibility or identity.
     pub fn includes_event(&self, event_type: &str, role: Option<&str>) -> bool {
-        let event_class = match event_type {
-            "message" => SourceEventClass::Message,
-            "tool_call" => SourceEventClass::ToolCall,
-            "tool_output" => SourceEventClass::ToolOutput,
-            "command_started" => SourceEventClass::CommandStarted,
-            "command_output" => SourceEventClass::CommandOutput,
-            "command_finished" => SourceEventClass::CommandFinished,
-            "file_touched" => SourceEventClass::FileTouched,
-            "vcs_change" => SourceEventClass::VcsChange,
-            "artifact" => SourceEventClass::Artifact,
-            "summary" => SourceEventClass::Summary,
-            "notice" => SourceEventClass::Notice,
-            _ => return false,
-        };
-        let role = match role {
-            Some("user") => SourceEventRole::User,
-            Some("assistant") => SourceEventRole::Assistant,
-            _ => return false,
-        };
-        self.candidate_event_classes.contains(&event_class) && self.candidate_roles.contains(&role)
+        self.candidate_event_classes
+            .iter()
+            .any(|class| class.as_str() == event_type)
+            && role.is_some_and(|role| {
+                self.candidate_roles
+                    .iter()
+                    .any(|candidate| candidate.as_str() == role)
+            })
     }
 
     pub fn includes_provider_native_event_copy(&self, _is_provider_native_copy: bool) -> bool {
@@ -186,6 +174,35 @@ pub enum SourceEventClass {
 pub enum SourceEventRole {
     User,
     Assistant,
+}
+
+impl SourceEventClass {
+    /// Returns the event type stored for this class.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Message => "message",
+            Self::ToolCall => "tool_call",
+            Self::ToolOutput => "tool_output",
+            Self::CommandStarted => "command_started",
+            Self::CommandOutput => "command_output",
+            Self::CommandFinished => "command_finished",
+            Self::FileTouched => "file_touched",
+            Self::VcsChange => "vcs_change",
+            Self::Artifact => "artifact",
+            Self::Summary => "summary",
+            Self::Notice => "notice",
+        }
+    }
+}
+
+impl SourceEventRole {
+    /// Returns the role stored for this value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
+    }
 }
 
 pub fn current_source_generation_policy() -> SourceGenerationPolicy {
