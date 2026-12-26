@@ -39,7 +39,7 @@ use super::{
     paths_status::{
         daemon_core_refresh_job_path, read_daemon_job_status, read_daemon_status, DaemonLock,
     },
-    query_service::{DaemonLifecycleState, DaemonQueryService},
+    query_service::{DaemonLifecycleState, DaemonQueryService, DaemonSemanticScanCache},
 };
 
 mod automatic_upgrade;
@@ -128,6 +128,7 @@ fn daemon_semantic_maintenance_requested(
 
 #[derive(Default)]
 pub(super) struct DaemonRuntime {
+    pub(super) query_cache: Arc<DaemonSemanticScanCache>,
     pub(super) semantic_runtime: SharedSemanticRuntime,
     pub(super) semantic_executor: Option<Arc<SemanticEmbeddingExecutorHandle>>,
     pub(super) source_refresh_coordinator: Option<Arc<CoreRefreshEngine>>,
@@ -677,6 +678,8 @@ where
                     observation: ports.observation,
                 },
             )?;
+            // Both IPC endpoints can be idle across many Core publications.
+            runtime.query_cache.evict_stale(data_root);
             let continue_immediately = iteration.continue_immediately;
             let cycle_duration = cycle_started.elapsed();
             let iteration_events =

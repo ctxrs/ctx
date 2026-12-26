@@ -219,7 +219,7 @@ pub(crate) struct CtxAuthenticatedRequestHandler {
     wakeup: Arc<DaemonWakeup>,
     config: &'static dyn DaemonConfigPort,
     lifecycle: Arc<DaemonLifecycleState>,
-    scan_cache: DaemonSemanticScanCache,
+    scan_cache: Arc<DaemonSemanticScanCache>,
 }
 
 #[cfg(test)]
@@ -232,7 +232,7 @@ pub(crate) fn ctx_authenticated_request_handler(
 ) -> Arc<CtxAuthenticatedRequestHandler> {
     ctx_authenticated_request_handler_with_lifecycle(
         data_root,
-        runtime.clone(),
+        Arc::default(),
         Some(Arc::new(
             SemanticEmbeddingExecutorHandle::build(
                 Default::default(),
@@ -250,7 +250,7 @@ pub(crate) fn ctx_authenticated_request_handler(
 
 pub(crate) fn ctx_authenticated_request_handler_with_lifecycle(
     data_root: &Path,
-    _runtime: SharedSemanticRuntime,
+    scan_cache: Arc<DaemonSemanticScanCache>,
     semantic_executor: Option<Arc<SemanticEmbeddingExecutorHandle>>,
     source_refresh: Arc<CoreRefreshEngine>,
     wakeup: Arc<DaemonWakeup>,
@@ -264,7 +264,7 @@ pub(crate) fn ctx_authenticated_request_handler_with_lifecycle(
         wakeup,
         config,
         lifecycle,
-        scan_cache: DaemonSemanticScanCache::default(),
+        scan_cache,
     })
 }
 
@@ -704,7 +704,7 @@ mod tests {
         );
         let handler = ctx_authenticated_request_handler_with_lifecycle(
             temp.path(),
-            runtime.clone(),
+            Arc::default(),
             Some(Arc::clone(&executor)),
             Arc::new(crate::source_backed_refresh_adapter::refresh_engine(
                 &crate::test_support::CONFIG,

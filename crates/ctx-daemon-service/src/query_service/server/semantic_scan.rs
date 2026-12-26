@@ -20,7 +20,7 @@ const MAX_SCAN_EMBEDDINGS: usize = 32;
 const MAX_SCAN_CANDIDATE_LIMIT: usize = 4_096;
 
 #[derive(Default)]
-pub(super) struct DaemonSemanticScanCache {
+pub(crate) struct DaemonSemanticScanCache {
     state: Mutex<Option<CachedGenerationState>>,
 }
 
@@ -60,6 +60,21 @@ impl DaemonSemanticScanCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map(|state| state.core_generation_id.clone())
+    }
+
+    pub(crate) fn evict_stale(&self, data_root: &Path) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = guard.as_ref() else {
+            return;
+        };
+        // A missing or unreadable pointer also makes the cache disposable.
+        let active = self.active_generation_id(data_root).ok().flatten();
+        if active.as_ref() != Some(&state.core_generation_id) {
+            *guard = None;
+        }
     }
 
     pub(super) fn index_for_generation(
@@ -128,6 +143,11 @@ impl DaemonSemanticScanCache {
             .filter(|state| state.core_generation_id == core_generation_id)
         {
             return Ok(Some(Arc::clone(&state.index)));
+        }
+        // A refresh may have finished and evicted this generation while we
+        // built its metadata. Check under the same lock before repopulating.
+        if self.active_generation_id(data_root)?.as_deref() != Some(core_generation_id) {
+            return Ok(None);
         }
         *guard = Some(CachedGenerationState {
             core_generation_id: core_generation_id.to_owned(),
@@ -785,6 +805,48 @@ mod tests {
                 .as_str()
                 .is_some_and(|err| err.contains("embeddings_hex count must be between 1 and 32")));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn idle_cache_releases_old_generation_without_invalidating_active_reader() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let cache = DaemonSemanticScanCache::default();
+        let docs = [
+            ("/ws/alpha", "first doc"),
+            ("/ws/beta", "second doc"),
+            ("/ws/gamma", "third doc"),
+            ("/ws/delta", "fourth doc"),
+        ];
+        let first = publish_generation(root, &docs[..1])?;
+        let first_dir =
+            std::fs::read_dir(source_backed_index_root(root).join("index-generations"))?
+                .next()
+                .expect("first generation")?
+                .path();
+        let reader = cache
+            .index_for_generation(root, first.generation_id())?
+            .unwrap();
+        drop(first);
+        cache.evict_stale(root);
+        assert_eq!(
+            cache.cached_generation_id().as_deref(),
+            Some(reader.generation_id())
+        );
+
+        drop(publish_generation(root, &docs[..2])?);
+        cache.evict_stale(root);
+        assert_eq!(cache.cached_generation_id(), None);
+        drop(publish_generation(root, &docs[..3])?);
+        // The first generation is now outside both recovery slots.
+        assert!(first_dir.is_dir());
+        assert_eq!(reader.event_type_count("message")?, 1);
+        drop(reader);
+
+        // An ordinary writer should reclaim it without another query.
+        drop(publish_generation(root, &docs)?);
+        assert!(!first_dir.try_exists()?);
         Ok(())
     }
 

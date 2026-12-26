@@ -13,7 +13,7 @@ pub(crate) use server::{
 pub(crate) use server::{
     ctx_authenticated_request_handler_with_lifecycle, start_daemon_query_service,
     start_daemon_source_refresh_service, DaemonLifecycleState, DaemonQueryActivity,
-    DaemonQueryService,
+    DaemonQueryService, DaemonSemanticScanCache,
 };
 pub(crate) use transport::daemon_source_refresh_request_with_cancellation;
 #[cfg(all(feature = "test-support", not(test)))]

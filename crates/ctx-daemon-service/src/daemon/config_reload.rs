@@ -299,7 +299,7 @@ where
         };
         let handler = ctx_authenticated_request_handler_with_lifecycle(
             data_root,
-            runtime.semantic_runtime.clone(),
+            Arc::clone(&runtime.query_cache),
             None,
             source_refresh,
             Arc::clone(wakeup),
@@ -390,7 +390,7 @@ where
         };
         let handler = ctx_authenticated_request_handler_with_lifecycle(
             data_root,
-            runtime.semantic_runtime.clone(),
+            Arc::clone(&runtime.query_cache),
             selected_executor.clone(),
             source_refresh,
             Arc::clone(wakeup),

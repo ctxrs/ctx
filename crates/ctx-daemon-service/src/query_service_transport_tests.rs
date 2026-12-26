@@ -93,12 +93,12 @@ fn start_test_query_service_with_executor_and_auth(
     let executor = Arc::new(SemanticEmbeddingExecutorHandle::build_with_auth(
         config,
         auth,
-        runtime.clone(),
+        runtime,
         crate::test_support::CONFIG.semantic_model_config(data_root),
     )?);
     let handler = ctx_authenticated_request_handler_with_lifecycle(
         data_root,
-        runtime,
+        Arc::default(),
         Some(executor),
         Arc::new(super::source_backed_refresh_adapter::refresh_engine(
             &crate::test_support::CONFIG,

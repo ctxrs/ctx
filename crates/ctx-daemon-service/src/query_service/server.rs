@@ -3,6 +3,8 @@ mod core_status;
 mod dispatch;
 mod semantic_scan;
 
+pub(crate) use semantic_scan::DaemonSemanticScanCache;
+
 // Preserve the former parent-module paths for semantic-internal callers.
 #[cfg(unix)]
 #[allow(unused_imports)]
